@@ -1,0 +1,987 @@
+import fs from "node:fs";
+import path from "node:path";
+import { DatabaseSync, type SQLInputValue } from "node:sqlite";
+import { z } from "zod";
+import {
+  AssetCategory,
+  AssetCategorySchema,
+  AssetRecord,
+  ExampleRecord,
+  NoteSectionRecord,
+  PackId,
+  PackIdSchema,
+  PdfSubtype,
+  PdfSubtypeSchema,
+  RegisterField,
+  RegisterFieldSchema,
+  RegisterRecord,
+  SymbolKind,
+  SymbolKindSchema,
+  SymbolRecord,
+} from "../domain/types.js";
+
+const CURRENT_SCHEMA_VERSION = 1;
+
+const MIGRATION_V1_SQL = `
+CREATE TABLE IF NOT EXISTS assets (
+  id INTEGER PRIMARY KEY,
+  pack_id TEXT NOT NULL,
+  category TEXT NOT NULL,
+  rel_path TEXT NOT NULL,
+  abs_path TEXT NOT NULL,
+  size_bytes INTEGER NOT NULL,
+  mtime_ms INTEGER NOT NULL,
+  content_hash TEXT NOT NULL,
+  pdf_subtype TEXT,
+  summary TEXT,
+  origin TEXT NOT NULL,
+  UNIQUE(pack_id, rel_path)
+);
+
+CREATE INDEX IF NOT EXISTS idx_assets_pack_category ON assets(pack_id, category);
+
+CREATE TABLE IF NOT EXISTS symbols (
+  id INTEGER PRIMARY KEY,
+  pack_id TEXT NOT NULL,
+  asset_id INTEGER NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  peripheral TEXT,
+  signature TEXT NOT NULL,
+  doc_comment TEXT,
+  body_preview TEXT,
+  rel_path TEXT NOT NULL,
+  start_line INTEGER NOT NULL,
+  end_line INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_symbols_pack_name ON symbols(pack_id, name);
+CREATE INDEX IF NOT EXISTS idx_symbols_asset ON symbols(asset_id);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS symbols_fts USING fts5(
+  name,
+  peripheral,
+  signature,
+  doc_comment,
+  content='symbols',
+  content_rowid='id'
+);
+
+CREATE TRIGGER IF NOT EXISTS symbols_ai AFTER INSERT ON symbols BEGIN
+  INSERT INTO symbols_fts(rowid, name, peripheral, signature, doc_comment)
+  VALUES (new.id, new.name, new.peripheral, new.signature, new.doc_comment);
+END;
+
+CREATE TRIGGER IF NOT EXISTS symbols_ad AFTER DELETE ON symbols BEGIN
+  INSERT INTO symbols_fts(symbols_fts, rowid, name, peripheral, signature, doc_comment)
+  VALUES ('delete', old.id, old.name, old.peripheral, old.signature, old.doc_comment);
+END;
+
+CREATE TRIGGER IF NOT EXISTS symbols_au AFTER UPDATE ON symbols BEGIN
+  INSERT INTO symbols_fts(symbols_fts, rowid, name, peripheral, signature, doc_comment)
+  VALUES ('delete', old.id, old.name, old.peripheral, old.signature, old.doc_comment);
+  INSERT INTO symbols_fts(rowid, name, peripheral, signature, doc_comment)
+  VALUES (new.id, new.name, new.peripheral, new.signature, new.doc_comment);
+END;
+
+CREATE TABLE IF NOT EXISTS registers (
+  id INTEGER PRIMARY KEY,
+  pack_id TEXT NOT NULL,
+  asset_id INTEGER NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+  peripheral TEXT NOT NULL,
+  register_name TEXT NOT NULL,
+  address_offset TEXT NOT NULL,
+  reset_value TEXT,
+  size_bits INTEGER,
+  access TEXT,
+  description TEXT,
+  fields_json TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_registers_pack_periph ON registers(pack_id, peripheral, register_name);
+CREATE INDEX IF NOT EXISTS idx_registers_asset ON registers(asset_id);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS registers_fts USING fts5(
+  peripheral,
+  register_name,
+  description,
+  fields_json,
+  content='registers',
+  content_rowid='id'
+);
+
+CREATE TRIGGER IF NOT EXISTS registers_ai AFTER INSERT ON registers BEGIN
+  INSERT INTO registers_fts(rowid, peripheral, register_name, description, fields_json)
+  VALUES (new.id, new.peripheral, new.register_name, new.description, new.fields_json);
+END;
+
+CREATE TRIGGER IF NOT EXISTS registers_ad AFTER DELETE ON registers BEGIN
+  INSERT INTO registers_fts(registers_fts, rowid, peripheral, register_name, description, fields_json)
+  VALUES ('delete', old.id, old.peripheral, old.register_name, old.description, old.fields_json);
+END;
+
+CREATE TRIGGER IF NOT EXISTS registers_au AFTER UPDATE ON registers BEGIN
+  INSERT INTO registers_fts(registers_fts, rowid, peripheral, register_name, description, fields_json)
+  VALUES ('delete', old.id, old.peripheral, old.register_name, old.description, old.fields_json);
+  INSERT INTO registers_fts(rowid, peripheral, register_name, description, fields_json)
+  VALUES (new.id, new.peripheral, new.register_name, new.description, new.fields_json);
+END;
+
+CREATE TABLE IF NOT EXISTS examples (
+  id INTEGER PRIMARY KEY,
+  pack_id TEXT NOT NULL,
+  name TEXT NOT NULL,
+  rel_dir TEXT NOT NULL,
+  peripheral TEXT,
+  summary TEXT NOT NULL,
+  key_files_json TEXT NOT NULL,
+  tags_json TEXT NOT NULL,
+  UNIQUE(pack_id, rel_dir)
+);
+
+CREATE INDEX IF NOT EXISTS idx_examples_pack ON examples(pack_id);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS examples_fts USING fts5(
+  name,
+  peripheral,
+  summary,
+  tags_json,
+  content='examples',
+  content_rowid='id'
+);
+
+CREATE TRIGGER IF NOT EXISTS examples_ai AFTER INSERT ON examples BEGIN
+  INSERT INTO examples_fts(rowid, name, peripheral, summary, tags_json)
+  VALUES (new.id, new.name, new.peripheral, new.summary, new.tags_json);
+END;
+
+CREATE TRIGGER IF NOT EXISTS examples_ad AFTER DELETE ON examples BEGIN
+  INSERT INTO examples_fts(examples_fts, rowid, name, peripheral, summary, tags_json)
+  VALUES ('delete', old.id, old.name, old.peripheral, old.summary, old.tags_json);
+END;
+
+CREATE TRIGGER IF NOT EXISTS examples_au AFTER UPDATE ON examples BEGIN
+  INSERT INTO examples_fts(examples_fts, rowid, name, peripheral, summary, tags_json)
+  VALUES ('delete', old.id, old.name, old.peripheral, old.summary, old.tags_json);
+  INSERT INTO examples_fts(rowid, name, peripheral, summary, tags_json)
+  VALUES (new.id, new.name, new.peripheral, new.summary, new.tags_json);
+END;
+
+CREATE TABLE IF NOT EXISTS note_sections (
+  id INTEGER PRIMARY KEY,
+  pack_id TEXT NOT NULL,
+  asset_id INTEGER NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+  rel_path TEXT NOT NULL,
+  heading TEXT NOT NULL,
+  level INTEGER NOT NULL,
+  content TEXT NOT NULL,
+  start_line INTEGER NOT NULL,
+  end_line INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_note_sections_pack ON note_sections(pack_id);
+CREATE INDEX IF NOT EXISTS idx_note_sections_asset ON note_sections(asset_id);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS note_sections_fts USING fts5(
+  heading,
+  content,
+  rel_path,
+  content='note_sections',
+  content_rowid='id'
+);
+
+CREATE TRIGGER IF NOT EXISTS note_sections_ai AFTER INSERT ON note_sections BEGIN
+  INSERT INTO note_sections_fts(rowid, heading, content, rel_path)
+  VALUES (new.id, new.heading, new.content, new.rel_path);
+END;
+
+CREATE TRIGGER IF NOT EXISTS note_sections_ad AFTER DELETE ON note_sections BEGIN
+  INSERT INTO note_sections_fts(note_sections_fts, rowid, heading, content, rel_path)
+  VALUES ('delete', old.id, old.heading, old.content, old.rel_path);
+END;
+
+CREATE TRIGGER IF NOT EXISTS note_sections_au AFTER UPDATE ON note_sections BEGIN
+  INSERT INTO note_sections_fts(note_sections_fts, rowid, heading, content, rel_path)
+  VALUES ('delete', old.id, old.heading, old.content, old.rel_path);
+  INSERT INTO note_sections_fts(rowid, heading, content, rel_path)
+  VALUES (new.id, new.heading, new.content, new.rel_path);
+END;
+`;
+
+const AssetRowSchema = z
+  .object({
+    id: z.number().int(),
+    pack_id: PackIdSchema,
+    category: AssetCategorySchema,
+    rel_path: z.string(),
+    abs_path: z.string(),
+    size_bytes: z.number().int(),
+    mtime_ms: z.number(),
+    content_hash: z.string(),
+    pdf_subtype: PdfSubtypeSchema.nullable(),
+    summary: z.string().nullable(),
+    origin: z.string(),
+  })
+  .transform(
+    (r): AssetRecord => ({
+      id: r.id,
+      packId: r.pack_id,
+      category: r.category,
+      relPath: r.rel_path,
+      absPath: r.abs_path,
+      sizeBytes: r.size_bytes,
+      mtimeMs: r.mtime_ms,
+      contentHash: r.content_hash,
+      pdfSubtype: r.pdf_subtype,
+      summary: r.summary,
+      origin: r.origin,
+    }),
+  );
+
+const SymbolRowSchema = z
+  .object({
+    id: z.number().int(),
+    pack_id: PackIdSchema,
+    asset_id: z.number().int(),
+    name: z.string(),
+    kind: SymbolKindSchema,
+    peripheral: z.string().nullable(),
+    signature: z.string(),
+    doc_comment: z.string().nullable(),
+    body_preview: z.string().nullable(),
+    rel_path: z.string(),
+    start_line: z.number().int(),
+    end_line: z.number().int(),
+  })
+  .transform(
+    (r): SymbolRecord => ({
+      id: r.id,
+      packId: r.pack_id,
+      assetId: r.asset_id,
+      name: r.name,
+      kind: r.kind,
+      peripheral: r.peripheral,
+      signature: r.signature,
+      docComment: r.doc_comment,
+      bodyPreview: r.body_preview,
+      relPath: r.rel_path,
+      startLine: r.start_line,
+      endLine: r.end_line,
+    }),
+  );
+
+const RegisterFieldsArraySchema = z.array(RegisterFieldSchema);
+const StringArraySchema = z.array(z.string());
+
+const RegisterRowSchema = z
+  .object({
+    id: z.number().int(),
+    pack_id: PackIdSchema,
+    asset_id: z.number().int(),
+    peripheral: z.string(),
+    register_name: z.string(),
+    address_offset: z.string(),
+    reset_value: z.string().nullable(),
+    size_bits: z.number().int().nullable(),
+    access: z.string().nullable(),
+    description: z.string().nullable(),
+    fields_json: z.string(),
+  })
+  .transform((r): RegisterRecord => {
+    const parsedFields: unknown = JSON.parse(r.fields_json);
+    return {
+      id: r.id,
+      packId: r.pack_id,
+      assetId: r.asset_id,
+      peripheral: r.peripheral,
+      registerName: r.register_name,
+      addressOffset: r.address_offset,
+      resetValue: r.reset_value,
+      sizeBits: r.size_bits,
+      access: r.access,
+      description: r.description,
+      fields: RegisterFieldsArraySchema.parse(parsedFields),
+    };
+  });
+
+const ExampleRowSchema = z
+  .object({
+    id: z.number().int(),
+    pack_id: PackIdSchema,
+    name: z.string(),
+    rel_dir: z.string(),
+    peripheral: z.string().nullable(),
+    summary: z.string(),
+    key_files_json: z.string(),
+    tags_json: z.string(),
+  })
+  .transform((r): ExampleRecord => {
+    const parsedKeyFiles: unknown = JSON.parse(r.key_files_json);
+    const parsedTags: unknown = JSON.parse(r.tags_json);
+    return {
+      id: r.id,
+      packId: r.pack_id,
+      name: r.name,
+      relDir: r.rel_dir,
+      peripheral: r.peripheral,
+      summary: r.summary,
+      keyFiles: StringArraySchema.parse(parsedKeyFiles),
+      tags: StringArraySchema.parse(parsedTags),
+    };
+  });
+
+const NoteSectionRowSchema = z
+  .object({
+    id: z.number().int(),
+    pack_id: PackIdSchema,
+    asset_id: z.number().int(),
+    rel_path: z.string(),
+    heading: z.string(),
+    level: z.number().int(),
+    content: z.string(),
+    start_line: z.number().int(),
+    end_line: z.number().int(),
+  })
+  .transform(
+    (r): NoteSectionRecord => ({
+      id: r.id,
+      packId: r.pack_id,
+      assetId: r.asset_id,
+      relPath: r.rel_path,
+      heading: r.heading,
+      level: r.level,
+      content: r.content,
+      startLine: r.start_line,
+      endLine: r.end_line,
+    }),
+  );
+
+const PackCountRowSchema = z.object({
+  pack_id: z.string(),
+  cnt: z.number().int(),
+});
+
+export function sanitizeFtsQuery(raw: string): string {
+  const tokens = raw.match(/[\p{L}\p{N}_]+\*?/gu);
+  if (!tokens || tokens.length === 0) {
+    return "";
+  }
+  return tokens
+    .map((token) => {
+      if (token.endsWith("*")) {
+        const stem = token.slice(0, -1);
+        return `"${stem}"*`;
+      }
+      return `"${token}"`;
+    })
+    .join(" ");
+}
+
+export interface UpsertAssetInput {
+  packId: string;
+  category: AssetCategory;
+  relPath: string;
+  absPath: string;
+  sizeBytes: number;
+  mtimeMs: number;
+  contentHash: string;
+  pdfSubtype?: PdfSubtype | null;
+  summary?: string | null;
+  origin: string;
+}
+
+export interface SymbolInput {
+  name: string;
+  kind: SymbolKind;
+  peripheral?: string | null;
+  signature: string;
+  docComment?: string | null;
+  bodyPreview?: string | null;
+  relPath: string;
+  startLine: number;
+  endLine: number;
+}
+
+export interface RegisterInput {
+  peripheral: string;
+  registerName: string;
+  addressOffset: string;
+  resetValue?: string | null;
+  sizeBits?: number | null;
+  access?: string | null;
+  description?: string | null;
+  fields: RegisterField[];
+}
+
+export interface UpsertExampleInput {
+  packId: string;
+  name: string;
+  relDir: string;
+  peripheral?: string | null;
+  summary: string;
+  keyFiles: string[];
+  tags: string[];
+}
+
+export interface NoteSectionInput {
+  relPath: string;
+  heading: string;
+  level: number;
+  content: string;
+  startLine: number;
+  endLine: number;
+}
+
+export interface PackStats {
+  assets: number;
+  symbols: number;
+  registers: number;
+  examples: number;
+  noteSections: number;
+}
+
+export interface VaultStats extends PackStats {
+  packs: Record<string, PackStats>;
+}
+
+function clampLimit(limit?: number): number {
+  if (limit === undefined) {
+    return 20;
+  }
+  return Math.max(1, Math.min(200, Math.floor(limit)));
+}
+
+function packFilterClause(
+  column: string,
+  packIds?: string[],
+): { clause: string; params: SQLInputValue[] } | null {
+  if (packIds === undefined) {
+    return { clause: "", params: [] };
+  }
+  if (packIds.length === 0) {
+    return null;
+  }
+  const placeholders = packIds.map(() => "?").join(", ");
+  return {
+    clause: `${column} IN (${placeholders})`,
+    params: packIds,
+  };
+}
+
+export class VaultDb {
+  private readonly db: DatabaseSync;
+
+  constructor(dbPath: string) {
+    if (dbPath !== ":memory:") {
+      fs.mkdirSync(path.dirname(path.resolve(dbPath)), { recursive: true });
+    }
+    this.db = new DatabaseSync(dbPath, {
+      enableForeignKeyConstraints: true,
+      timeout: 5000,
+    });
+    this.db.exec("PRAGMA journal_mode = WAL;");
+    this.db.exec("PRAGMA foreign_keys = ON;");
+    this.db.exec("PRAGMA synchronous = NORMAL;");
+    this.migrate();
+  }
+
+  static sanitizeFtsQuery(raw: string): string {
+    return sanitizeFtsQuery(raw);
+  }
+
+  close(): void {
+    this.db.close();
+  }
+
+  private migrate(): void {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS schema_meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      );
+    `);
+
+    const row = this.db
+      .prepare("SELECT value FROM schema_meta WHERE key = ?")
+      .get("schema_version");
+
+    const currentVersion =
+      row && typeof row.value === "string" ? Number.parseInt(row.value, 10) : 0;
+
+    if (currentVersion === CURRENT_SCHEMA_VERSION) {
+      return;
+    }
+    if (currentVersion > CURRENT_SCHEMA_VERSION) {
+      throw new Error(
+        `Unsupported database schema version ${currentVersion} (expected <= ${CURRENT_SCHEMA_VERSION})`,
+      );
+    }
+
+    this.inTransaction(() => {
+      this.db.exec(MIGRATION_V1_SQL);
+      this.db
+        .prepare(
+          "INSERT INTO schema_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        )
+        .run("schema_version", String(CURRENT_SCHEMA_VERSION));
+    });
+  }
+
+  private inTransaction<T>(fn: () => T): T {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const result = fn();
+      this.db.exec("COMMIT");
+      return result;
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // ignore rollback error when original error is already propagating
+      }
+      throw err;
+    }
+  }
+
+  upsertAsset(input: UpsertAssetInput): AssetRecord {
+    const packId: PackId = PackIdSchema.parse(input.packId);
+    const category = AssetCategorySchema.parse(input.category);
+    const pdfSubtype =
+      input.pdfSubtype !== undefined && input.pdfSubtype !== null
+        ? PdfSubtypeSchema.parse(input.pdfSubtype)
+        : null;
+
+    const row = this.db
+      .prepare(
+        `INSERT INTO assets (
+          pack_id, category, rel_path, abs_path, size_bytes, mtime_ms, content_hash, pdf_subtype, summary, origin
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(pack_id, rel_path) DO UPDATE SET
+          category = excluded.category,
+          abs_path = excluded.abs_path,
+          size_bytes = excluded.size_bytes,
+          mtime_ms = excluded.mtime_ms,
+          content_hash = excluded.content_hash,
+          pdf_subtype = excluded.pdf_subtype,
+          summary = excluded.summary,
+          origin = excluded.origin
+        RETURNING *`,
+      )
+      .get(
+        packId,
+        category,
+        input.relPath,
+        input.absPath,
+        input.sizeBytes,
+        input.mtimeMs,
+        input.contentHash,
+        pdfSubtype,
+        input.summary ?? null,
+        input.origin,
+      );
+
+    return AssetRowSchema.parse(row);
+  }
+
+  getAssetById(assetId: number): AssetRecord | null {
+    const row = this.db.prepare("SELECT * FROM assets WHERE id = ?").get(assetId);
+    return row ? AssetRowSchema.parse(row) : null;
+  }
+
+  getAssetByPath(packId: string, relPath: string): AssetRecord | null {
+    const validPackId = PackIdSchema.parse(packId);
+    const row = this.db
+      .prepare("SELECT * FROM assets WHERE pack_id = ? AND rel_path = ?")
+      .get(validPackId, relPath);
+    return row ? AssetRowSchema.parse(row) : null;
+  }
+
+  deleteAssetById(assetId: number): boolean {
+    const res = this.db.prepare("DELETE FROM assets WHERE id = ?").run(assetId);
+    return Number(res.changes) > 0;
+  }
+
+  deletePackData(packId: string): { assetsDeleted: number; examplesDeleted: number } {
+    const validPackId = PackIdSchema.parse(packId);
+    return this.inTransaction(() => {
+      const assetsRes = this.db.prepare("DELETE FROM assets WHERE pack_id = ?").run(validPackId);
+      const examplesRes = this.db
+        .prepare("DELETE FROM examples WHERE pack_id = ?")
+        .run(validPackId);
+      this.db.prepare("DELETE FROM symbols WHERE pack_id = ?").run(validPackId);
+      this.db.prepare("DELETE FROM registers WHERE pack_id = ?").run(validPackId);
+      this.db.prepare("DELETE FROM note_sections WHERE pack_id = ?").run(validPackId);
+      return {
+        assetsDeleted: Number(assetsRes.changes),
+        examplesDeleted: Number(examplesRes.changes),
+      };
+    });
+  }
+
+  listAssets(opts?: { packIds?: string[]; category?: AssetCategory }): AssetRecord[] {
+    const filter = packFilterClause("pack_id", opts?.packIds);
+    if (!filter) {
+      return [];
+    }
+
+    const conditions: string[] = [];
+    const params: SQLInputValue[] = [...filter.params];
+    if (filter.clause) {
+      conditions.push(filter.clause);
+    }
+    if (opts?.category) {
+      conditions.push("category = ?");
+      params.push(AssetCategorySchema.parse(opts.category));
+    }
+
+    const whereSql = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
+    const rows = this.db
+      .prepare(`SELECT * FROM assets ${whereSql} ORDER BY pack_id ASC, rel_path ASC`)
+      .all(...params);
+    return rows.map((row) => AssetRowSchema.parse(row));
+  }
+
+  replaceSymbolsForAsset(assetId: number, packId: string, symbols: SymbolInput[]): number {
+    const validPackId = PackIdSchema.parse(packId);
+    return this.inTransaction(() => {
+      this.db.prepare("DELETE FROM symbols WHERE asset_id = ?").run(assetId);
+      const insertStmt = this.db.prepare(
+        `INSERT INTO symbols (
+          pack_id, asset_id, name, kind, peripheral, signature, doc_comment, body_preview, rel_path, start_line, end_line
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+      for (const sym of symbols) {
+        const kind = SymbolKindSchema.parse(sym.kind);
+        insertStmt.run(
+          validPackId,
+          assetId,
+          sym.name,
+          kind,
+          sym.peripheral ?? null,
+          sym.signature,
+          sym.docComment ?? null,
+          sym.bodyPreview ?? null,
+          sym.relPath,
+          sym.startLine,
+          sym.endLine,
+        );
+      }
+      return symbols.length;
+    });
+  }
+
+  replaceRegistersForAsset(
+    assetId: number,
+    packId: string,
+    registers: RegisterInput[],
+  ): number {
+    const validPackId = PackIdSchema.parse(packId);
+    return this.inTransaction(() => {
+      this.db.prepare("DELETE FROM registers WHERE asset_id = ?").run(assetId);
+      const insertStmt = this.db.prepare(
+        `INSERT INTO registers (
+          pack_id, asset_id, peripheral, register_name, address_offset, reset_value, size_bits, access, description, fields_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+      for (const reg of registers) {
+        const fields = RegisterFieldsArraySchema.parse(reg.fields);
+        insertStmt.run(
+          validPackId,
+          assetId,
+          reg.peripheral,
+          reg.registerName,
+          reg.addressOffset,
+          reg.resetValue ?? null,
+          reg.sizeBits ?? null,
+          reg.access ?? null,
+          reg.description ?? null,
+          JSON.stringify(fields),
+        );
+      }
+      return registers.length;
+    });
+  }
+
+  upsertExample(input: UpsertExampleInput): ExampleRecord {
+    const packId = PackIdSchema.parse(input.packId);
+    const keyFiles = StringArraySchema.parse(input.keyFiles);
+    const tags = StringArraySchema.parse(input.tags);
+
+    const row = this.db
+      .prepare(
+        `INSERT INTO examples (
+          pack_id, name, rel_dir, peripheral, summary, key_files_json, tags_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(pack_id, rel_dir) DO UPDATE SET
+          name = excluded.name,
+          peripheral = excluded.peripheral,
+          summary = excluded.summary,
+          key_files_json = excluded.key_files_json,
+          tags_json = excluded.tags_json
+        RETURNING *`,
+      )
+      .get(
+        packId,
+        input.name,
+        input.relDir,
+        input.peripheral ?? null,
+        input.summary,
+        JSON.stringify(keyFiles),
+        JSON.stringify(tags),
+      );
+
+    return ExampleRowSchema.parse(row);
+  }
+
+  deleteExamplesForPack(packId: string): number {
+    const validPackId = PackIdSchema.parse(packId);
+    const res = this.db.prepare("DELETE FROM examples WHERE pack_id = ?").run(validPackId);
+    return Number(res.changes);
+  }
+
+  replaceNoteSectionsForAsset(
+    assetId: number,
+    packId: string,
+    sections: NoteSectionInput[],
+  ): number {
+    const validPackId = PackIdSchema.parse(packId);
+    return this.inTransaction(() => {
+      this.db.prepare("DELETE FROM note_sections WHERE asset_id = ?").run(assetId);
+      const insertStmt = this.db.prepare(
+        `INSERT INTO note_sections (
+          pack_id, asset_id, rel_path, heading, level, content, start_line, end_line
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+      for (const sec of sections) {
+        insertStmt.run(
+          validPackId,
+          assetId,
+          sec.relPath,
+          sec.heading,
+          sec.level,
+          sec.content,
+          sec.startLine,
+          sec.endLine,
+        );
+      }
+      return sections.length;
+    });
+  }
+
+  searchSymbols(opts: {
+    query: string;
+    packIds?: string[];
+    kind?: SymbolKind;
+    peripheral?: string;
+    limit?: number;
+  }): SymbolRecord[] {
+    const ftsQuery = sanitizeFtsQuery(opts.query);
+    if (!ftsQuery) {
+      return [];
+    }
+    const filter = packFilterClause("s.pack_id", opts.packIds);
+    if (!filter) {
+      return [];
+    }
+
+    const conditions = ["symbols_fts MATCH ?"];
+    const params: SQLInputValue[] = [ftsQuery];
+
+    if (filter.clause) {
+      conditions.push(filter.clause);
+      params.push(...filter.params);
+    }
+    if (opts.kind) {
+      conditions.push("s.kind = ?");
+      params.push(SymbolKindSchema.parse(opts.kind));
+    }
+    if (opts.peripheral) {
+      conditions.push("s.peripheral = ?");
+      params.push(opts.peripheral);
+    }
+
+    params.push(clampLimit(opts.limit));
+    const rows = this.db
+      .prepare(
+        `SELECT s.* FROM symbols_fts
+         JOIN symbols s ON s.id = symbols_fts.rowid
+         WHERE ${conditions.join(" AND ")}
+         ORDER BY bm25(symbols_fts), s.id ASC
+         LIMIT ?`,
+      )
+      .all(...params);
+    return rows.map((row) => SymbolRowSchema.parse(row));
+  }
+
+  searchRegisters(opts: {
+    query: string;
+    packIds?: string[];
+    peripheral?: string;
+    limit?: number;
+  }): RegisterRecord[] {
+    const ftsQuery = sanitizeFtsQuery(opts.query);
+    if (!ftsQuery) {
+      return [];
+    }
+    const filter = packFilterClause("r.pack_id", opts.packIds);
+    if (!filter) {
+      return [];
+    }
+
+    const conditions = ["registers_fts MATCH ?"];
+    const params: SQLInputValue[] = [ftsQuery];
+
+    if (filter.clause) {
+      conditions.push(filter.clause);
+      params.push(...filter.params);
+    }
+    if (opts.peripheral) {
+      conditions.push("r.peripheral = ?");
+      params.push(opts.peripheral);
+    }
+
+    params.push(clampLimit(opts.limit));
+    const rows = this.db
+      .prepare(
+        `SELECT r.* FROM registers_fts
+         JOIN registers r ON r.id = registers_fts.rowid
+         WHERE ${conditions.join(" AND ")}
+         ORDER BY bm25(registers_fts), r.id ASC
+         LIMIT ?`,
+      )
+      .all(...params);
+    return rows.map((row) => RegisterRowSchema.parse(row));
+  }
+
+  searchExamples(opts: {
+    query: string;
+    packIds?: string[];
+    peripheral?: string;
+    limit?: number;
+  }): ExampleRecord[] {
+    const ftsQuery = sanitizeFtsQuery(opts.query);
+    if (!ftsQuery) {
+      return [];
+    }
+    const filter = packFilterClause("e.pack_id", opts.packIds);
+    if (!filter) {
+      return [];
+    }
+
+    const conditions = ["examples_fts MATCH ?"];
+    const params: SQLInputValue[] = [ftsQuery];
+
+    if (filter.clause) {
+      conditions.push(filter.clause);
+      params.push(...filter.params);
+    }
+    if (opts.peripheral) {
+      conditions.push("e.peripheral = ?");
+      params.push(opts.peripheral);
+    }
+
+    params.push(clampLimit(opts.limit));
+    const rows = this.db
+      .prepare(
+        `SELECT e.* FROM examples_fts
+         JOIN examples e ON e.id = examples_fts.rowid
+         WHERE ${conditions.join(" AND ")}
+         ORDER BY bm25(examples_fts), e.id ASC
+         LIMIT ?`,
+      )
+      .all(...params);
+    return rows.map((row) => ExampleRowSchema.parse(row));
+  }
+
+  searchNoteSections(opts: {
+    query: string;
+    packIds?: string[];
+    limit?: number;
+  }): NoteSectionRecord[] {
+    const ftsQuery = sanitizeFtsQuery(opts.query);
+    if (!ftsQuery) {
+      return [];
+    }
+    const filter = packFilterClause("n.pack_id", opts.packIds);
+    if (!filter) {
+      return [];
+    }
+
+    const conditions = ["note_sections_fts MATCH ?"];
+    const params: SQLInputValue[] = [ftsQuery];
+
+    if (filter.clause) {
+      conditions.push(filter.clause);
+      params.push(...filter.params);
+    }
+
+    params.push(clampLimit(opts.limit));
+    const rows = this.db
+      .prepare(
+        `SELECT n.* FROM note_sections_fts
+         JOIN note_sections n ON n.id = note_sections_fts.rowid
+         WHERE ${conditions.join(" AND ")}
+         ORDER BY bm25(note_sections_fts), n.id ASC
+         LIMIT ?`,
+      )
+      .all(...params);
+    return rows.map((row) => NoteSectionRowSchema.parse(row));
+  }
+
+  getStats(packIds?: string[]): VaultStats {
+    const empty: VaultStats = {
+      assets: 0,
+      symbols: 0,
+      registers: 0,
+      examples: 0,
+      noteSections: 0,
+      packs: {},
+    };
+
+    const filter = packFilterClause("pack_id", packIds);
+    if (!filter) {
+      return empty;
+    }
+
+    const whereSql = filter.clause ? `WHERE ${filter.clause}` : "";
+    const ensurePack = (packId: string): PackStats => {
+      let stats = empty.packs[packId];
+      if (!stats) {
+        stats = { assets: 0, symbols: 0, registers: 0, examples: 0, noteSections: 0 };
+        empty.packs[packId] = stats;
+      }
+      return stats;
+    };
+
+    const countTable = (
+      table: "assets" | "symbols" | "registers" | "examples" | "note_sections",
+      field: keyof PackStats,
+    ): void => {
+      const rows = this.db
+        .prepare(`SELECT pack_id, COUNT(*) AS cnt FROM ${table} ${whereSql} GROUP BY pack_id`)
+        .all(...filter.params);
+      for (const rawRow of rows) {
+        const row = PackCountRowSchema.parse(rawRow);
+        empty[field] += row.cnt;
+        ensurePack(row.pack_id)[field] = row.cnt;
+      }
+    };
+
+    countTable("assets", "assets");
+    countTable("symbols", "symbols");
+    countTable("registers", "registers");
+    countTable("examples", "examples");
+    countTable("note_sections", "noteSections");
+
+    return empty;
+  }
+
+  checkFtsIntegrity(): void {
+    this.db.exec(`
+      INSERT INTO symbols_fts(symbols_fts) VALUES ('integrity-check');
+      INSERT INTO registers_fts(registers_fts) VALUES ('integrity-check');
+      INSERT INTO examples_fts(examples_fts) VALUES ('integrity-check');
+      INSERT INTO note_sections_fts(note_sections_fts) VALUES ('integrity-check');
+    `);
+  }
+}

@@ -1,0 +1,732 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import YAML from "yaml";
+import {
+  AssetCategory,
+  AssetCategorySchema,
+  LocalAssetBindings,
+  LocalAssetBindingsSchema,
+  PackId,
+  PackKind,
+  PackKindSchema,
+  PackSlugSchema,
+  ProjectConfig,
+  ProjectUses,
+  ProjectUsesSchema,
+  ResolvedScope,
+  SharedPackConfig,
+  SharedPackKind,
+  SharedPackKindSchema,
+  VaultManifest,
+  VaultManifestSchema,
+  WorkspaceLinkConfig,
+  WorkspaceLinkConfigSchema,
+  emptyLocalAssets,
+  makePackId,
+  parsePackId,
+} from "../domain/types.js";
+
+const WORKSPACE_LINK_FILENAME = ".embedded-mcp.yaml";
+const MANIFEST_FILENAME = "vault.yaml";
+
+const CATEGORY_SUBDIRS: Record<AssetCategory, string> = {
+  sdk: "sdk",
+  svd: "svd",
+  example: "examples",
+  note: "notes",
+  pdf: "pdfs",
+};
+
+const ALL_CATEGORIES: readonly AssetCategory[] = ["sdk", "svd", "example", "note", "pdf"];
+
+export function resolveSafePath(baseDir: string, relPath: string): string {
+  if (baseDir.includes("\0") || relPath.includes("\0")) {
+    throw new Error("Path contains null byte");
+  }
+  if (path.isAbsolute(relPath)) {
+    throw new Error(`Path traversal rejected: absolute path "${relPath}" is not allowed`);
+  }
+
+  const resolvedBase = path.resolve(baseDir);
+  const resolvedTarget = path.resolve(resolvedBase, relPath);
+  const rel = path.relative(resolvedBase, resolvedTarget);
+
+  if (rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+    throw new Error(`Path traversal rejected: "${relPath}" escapes "${baseDir}"`);
+  }
+
+  if (fs.existsSync(resolvedBase)) {
+    const realBase = fs.realpathSync(resolvedBase);
+    let probe = resolvedTarget;
+    while (!fs.existsSync(probe)) {
+      const parent = path.dirname(probe);
+      if (parent === probe) {
+        break;
+      }
+      probe = parent;
+    }
+    if (fs.existsSync(probe)) {
+      const realProbe = fs.realpathSync(probe);
+      const realRel = path.relative(realBase, realProbe);
+      if (realRel === ".." || realRel.startsWith(`..${path.sep}`) || path.isAbsolute(realRel)) {
+        throw new Error(`Symlink traversal rejected: "${relPath}" escapes "${baseDir}"`);
+      }
+    }
+  }
+
+  return resolvedTarget;
+}
+
+function dedupStrings(items: readonly string[]): string[] {
+  return Array.from(new Set(items));
+}
+
+function normalizeUses(uses?: Partial<ProjectUses>): ProjectUses {
+  const parsed = ProjectUsesSchema.parse(uses ?? {});
+  return {
+    chips: dedupStrings(parsed.chips),
+    components: dedupStrings(parsed.components),
+  };
+}
+
+function normalizeLocalAssets(bindings?: Partial<LocalAssetBindings>): LocalAssetBindings {
+  const parsed = LocalAssetBindingsSchema.parse(bindings ?? {});
+  return {
+    sdk: dedupStrings(parsed.sdk),
+    svd: dedupStrings(parsed.svd),
+    examples: dedupStrings(parsed.examples),
+    notes: dedupStrings(parsed.notes),
+    pdfs: dedupStrings(parsed.pdfs),
+  };
+}
+
+function writeFileAtomic(targetPath: string, content: string): void {
+  const dir = path.dirname(targetPath);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmpPath = path.join(dir, `.${path.basename(targetPath)}.tmp.${process.pid}.${crypto.randomUUID()}`);
+  try {
+    fs.writeFileSync(tmpPath, content, "utf8");
+    fs.renameSync(tmpPath, targetPath);
+  } finally {
+    if (fs.existsSync(tmpPath)) {
+      fs.rmSync(tmpPath, { force: true });
+    }
+  }
+}
+
+export interface CreateSharedPackInput {
+  kind: SharedPackKind;
+  slug: string;
+  name: string;
+  description?: string;
+}
+
+export interface UpdateSharedPackInput {
+  kind: SharedPackKind;
+  slug: string;
+  name?: string;
+  description?: string;
+}
+
+export interface CreateProjectInput {
+  slug: string;
+  name: string;
+  description?: string;
+  uses?: Partial<ProjectUses>;
+  workspacePath?: string;
+  localAssets?: Partial<LocalAssetBindings>;
+}
+
+export interface UpdateProjectInput {
+  slug: string;
+  name?: string;
+  description?: string;
+  uses?: Partial<ProjectUses>;
+  workspacePath?: string | null;
+  localAssets?: Partial<LocalAssetBindings>;
+}
+
+export interface SyncWorkspaceOptions {
+  project?: string;
+  workspaceDir?: string;
+  direction?: "read" | "write";
+}
+
+export interface ResolveScopeOptions {
+  project?: string;
+  workspaceDir?: string;
+  packId?: string;
+}
+
+export class VaultManager {
+  readonly vaultDir: string;
+  readonly manifestPath: string;
+  readonly dbPath: string;
+
+  constructor(vaultDir?: string) {
+    const rawDir =
+      vaultDir || process.env.EMB_VAULT_DIR || path.join(os.homedir(), ".embedded-vault");
+    if (rawDir.includes("\0")) {
+      throw new Error("Vault directory path contains null byte");
+    }
+    this.vaultDir = path.resolve(rawDir);
+    this.manifestPath = path.join(this.vaultDir, MANIFEST_FILENAME);
+    this.dbPath = path.join(this.vaultDir, ".index", "vault.db");
+  }
+
+  ensureLayout(): void {
+    fs.mkdirSync(path.join(this.vaultDir, "shared", "chips"), { recursive: true });
+    fs.mkdirSync(path.join(this.vaultDir, "shared", "components"), { recursive: true });
+    fs.mkdirSync(path.join(this.vaultDir, "projects"), { recursive: true });
+    fs.mkdirSync(path.join(this.vaultDir, ".index"), { recursive: true });
+
+    if (!fs.existsSync(this.manifestPath)) {
+      const empty: VaultManifest = {
+        version: 1,
+        chips: {},
+        components: {},
+        projects: {},
+      };
+      writeFileAtomic(this.manifestPath, YAML.stringify(empty));
+    }
+  }
+
+  readManifest(): VaultManifest {
+    this.ensureLayout();
+    const rawText = fs.readFileSync(this.manifestPath, "utf8");
+    const parsed: unknown = YAML.parse(rawText);
+    return VaultManifestSchema.parse(parsed);
+  }
+
+  writeManifest(manifest: VaultManifest): void {
+    const validated = VaultManifestSchema.parse(manifest);
+    this.ensureLayout();
+    writeFileAtomic(this.manifestPath, YAML.stringify(validated));
+  }
+
+  packRootDir(kind: PackKind, slug: string): string {
+    const validKind = PackKindSchema.parse(kind);
+    const validSlug = PackSlugSchema.parse(slug);
+    switch (validKind) {
+      case "chip":
+        return resolveSafePath(this.vaultDir, path.join("shared", "chips", validSlug));
+      case "component":
+        return resolveSafePath(this.vaultDir, path.join("shared", "components", validSlug));
+      case "project":
+        return resolveSafePath(this.vaultDir, path.join("projects", validSlug));
+      default: {
+        const _exhaustive: never = validKind;
+        throw new Error(`Unsupported pack kind: ${String(_exhaustive)}`);
+      }
+    }
+  }
+
+  categoryDir(kind: PackKind, slug: string, category: AssetCategory): string {
+    const validCategory = AssetCategorySchema.parse(category);
+    const root = this.packRootDir(kind, slug);
+    return resolveSafePath(root, CATEGORY_SUBDIRS[validCategory]);
+  }
+
+  private ensurePackDirs(kind: PackKind, slug: string): void {
+    const root = this.packRootDir(kind, slug);
+    fs.mkdirSync(root, { recursive: true });
+    for (const category of ALL_CATEGORIES) {
+      fs.mkdirSync(this.categoryDir(kind, slug, category), { recursive: true });
+    }
+  }
+
+  createSharedPack(input: CreateSharedPackInput): SharedPackConfig {
+    const kind = SharedPackKindSchema.parse(input.kind);
+    const slug = PackSlugSchema.parse(input.slug);
+    const name = input.name.trim();
+    if (!name) {
+      throw new Error("Shared pack name cannot be empty");
+    }
+
+    const manifest = this.readManifest();
+    const bucket = kind === "chip" ? manifest.chips : manifest.components;
+    if (bucket[slug]) {
+      throw new Error(`Shared ${kind} "${slug}" already exists`);
+    }
+
+    const now = new Date().toISOString();
+    const config: SharedPackConfig = {
+      kind,
+      slug,
+      name,
+      description: input.description ?? "",
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    this.ensurePackDirs(kind, slug);
+    bucket[slug] = config;
+    this.writeManifest(manifest);
+    return config;
+  }
+
+  updateSharedPack(input: UpdateSharedPackInput): SharedPackConfig {
+    const kind = SharedPackKindSchema.parse(input.kind);
+    const slug = PackSlugSchema.parse(input.slug);
+    const manifest = this.readManifest();
+    const bucket = kind === "chip" ? manifest.chips : manifest.components;
+    const existing = bucket[slug];
+    if (!existing) {
+      throw new Error(`Shared ${kind} "${slug}" not found`);
+    }
+
+    const nextName = input.name !== undefined ? input.name.trim() : existing.name;
+    if (!nextName) {
+      throw new Error("Shared pack name cannot be empty");
+    }
+
+    const updated: SharedPackConfig = {
+      ...existing,
+      name: nextName,
+      description: input.description ?? existing.description,
+      updatedAt: new Date().toISOString(),
+    };
+    bucket[slug] = updated;
+    this.writeManifest(manifest);
+    return updated;
+  }
+
+  deleteSharedPack(
+    kind: SharedPackKind,
+    slug: string,
+    opts?: { removeFiles?: boolean },
+  ): boolean {
+    const validKind = SharedPackKindSchema.parse(kind);
+    const validSlug = PackSlugSchema.parse(slug);
+    const manifest = this.readManifest();
+    const bucket = validKind === "chip" ? manifest.chips : manifest.components;
+    if (!bucket[validSlug]) {
+      return false;
+    }
+
+    delete bucket[validSlug];
+
+    const now = new Date().toISOString();
+    for (const project of Object.values(manifest.projects)) {
+      const list = validKind === "chip" ? project.uses.chips : project.uses.components;
+      if (list.includes(validSlug)) {
+        const filtered = list.filter((s) => s !== validSlug);
+        if (validKind === "chip") {
+          project.uses.chips = filtered;
+        } else {
+          project.uses.components = filtered;
+        }
+        project.updatedAt = now;
+      }
+    }
+
+    this.writeManifest(manifest);
+    if (opts?.removeFiles !== false) {
+      fs.rmSync(this.packRootDir(validKind, validSlug), { recursive: true, force: true });
+    }
+    return true;
+  }
+
+  createProject(input: CreateProjectInput): ProjectConfig {
+    const slug = PackSlugSchema.parse(input.slug);
+    const name = input.name.trim();
+    if (!name) {
+      throw new Error("Project name cannot be empty");
+    }
+
+    const manifest = this.readManifest();
+    if (manifest.projects[slug]) {
+      throw new Error(`Project "${slug}" already exists`);
+    }
+
+    const now = new Date().toISOString();
+    const project: ProjectConfig = {
+      kind: "project",
+      slug,
+      name,
+      description: input.description ?? "",
+      uses: normalizeUses(input.uses),
+      workspacePath: input.workspacePath ? path.resolve(input.workspacePath) : undefined,
+      localAssets: normalizeLocalAssets(input.localAssets),
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    this.ensurePackDirs("project", slug);
+    manifest.projects[slug] = project;
+    this.writeManifest(manifest);
+    return project;
+  }
+
+  updateProject(input: UpdateProjectInput): ProjectConfig {
+    const slug = PackSlugSchema.parse(input.slug);
+    const manifest = this.readManifest();
+    const existing = manifest.projects[slug];
+    if (!existing) {
+      throw new Error(`Project "${slug}" not found`);
+    }
+
+    const nextName = input.name !== undefined ? input.name.trim() : existing.name;
+    if (!nextName) {
+      throw new Error("Project name cannot be empty");
+    }
+
+    const workspacePath =
+      input.workspacePath === null
+        ? undefined
+        : input.workspacePath !== undefined
+          ? path.resolve(input.workspacePath)
+          : existing.workspacePath;
+
+    const updated: ProjectConfig = {
+      ...existing,
+      name: nextName,
+      description: input.description ?? existing.description,
+      uses: input.uses
+        ? normalizeUses({
+            chips: input.uses.chips ?? existing.uses.chips,
+            components: input.uses.components ?? existing.uses.components,
+          })
+        : existing.uses,
+      workspacePath,
+      localAssets: input.localAssets
+        ? normalizeLocalAssets({
+            sdk: input.localAssets.sdk ?? existing.localAssets.sdk,
+            svd: input.localAssets.svd ?? existing.localAssets.svd,
+            examples: input.localAssets.examples ?? existing.localAssets.examples,
+            notes: input.localAssets.notes ?? existing.localAssets.notes,
+            pdfs: input.localAssets.pdfs ?? existing.localAssets.pdfs,
+          })
+        : existing.localAssets,
+      updatedAt: new Date().toISOString(),
+    };
+
+    manifest.projects[slug] = updated;
+    this.writeManifest(manifest);
+    return updated;
+  }
+
+  deleteProject(slug: string, opts?: { removeFiles?: boolean }): boolean {
+    const validSlug = PackSlugSchema.parse(slug);
+    const manifest = this.readManifest();
+    if (!manifest.projects[validSlug]) {
+      return false;
+    }
+
+    delete manifest.projects[validSlug];
+    this.writeManifest(manifest);
+    if (opts?.removeFiles !== false) {
+      fs.rmSync(this.packRootDir("project", validSlug), { recursive: true, force: true });
+    }
+    return true;
+  }
+
+  readWorkspaceConfig(workspaceDir: string): WorkspaceLinkConfig | null {
+    const resolvedWs = path.resolve(workspaceDir);
+    const configPath = resolveSafePath(resolvedWs, WORKSPACE_LINK_FILENAME);
+    if (!fs.existsSync(configPath)) {
+      return null;
+    }
+    const rawText = fs.readFileSync(configPath, "utf8");
+    const parsed: unknown = YAML.parse(rawText);
+    return WorkspaceLinkConfigSchema.parse(parsed);
+  }
+
+  syncWorkspaceConfig(projectSlug: string, workspaceDir?: string): ProjectConfig;
+  syncWorkspaceConfig(opts: SyncWorkspaceOptions): ProjectConfig;
+  syncWorkspaceConfig(
+    arg: string | SyncWorkspaceOptions,
+    workspaceDirArg?: string,
+  ): ProjectConfig {
+    if (typeof arg === "string") {
+      const slug = PackSlugSchema.parse(arg);
+      const manifest = this.readManifest();
+      if (manifest.projects[slug]) {
+        return this.writeWorkspaceLink(slug, workspaceDirArg);
+      }
+      if (workspaceDirArg) {
+        const imported = this.importWorkspaceConfig(workspaceDirArg, slug);
+        if (imported) {
+          return imported;
+        }
+      }
+      throw new Error(`Project "${slug}" not found in vault`);
+    }
+
+    if (arg.direction === "read" || (!arg.project && arg.workspaceDir)) {
+      if (!arg.workspaceDir) {
+        throw new Error("workspaceDir is required to read workspace config");
+      }
+      const imported = this.importWorkspaceConfig(arg.workspaceDir, arg.project);
+      if (!imported) {
+        throw new Error(
+          `Workspace config ${WORKSPACE_LINK_FILENAME} not found in "${arg.workspaceDir}"`,
+        );
+      }
+      return imported;
+    }
+
+    if (!arg.project) {
+      throw new Error("project slug is required to write workspace config");
+    }
+    return this.writeWorkspaceLink(arg.project, arg.workspaceDir);
+  }
+
+  private writeWorkspaceLink(projectSlug: string, workspaceDirArg?: string): ProjectConfig {
+    const slug = PackSlugSchema.parse(projectSlug);
+    const manifest = this.readManifest();
+    const project = manifest.projects[slug];
+    if (!project) {
+      throw new Error(`Project "${slug}" not found`);
+    }
+
+    const targetWs = workspaceDirArg
+      ? path.resolve(workspaceDirArg)
+      : project.workspacePath;
+    if (!targetWs) {
+      throw new Error(`Project "${slug}" has no workspacePath configured`);
+    }
+
+    fs.mkdirSync(targetWs, { recursive: true });
+    const configPath = resolveSafePath(targetWs, WORKSPACE_LINK_FILENAME);
+
+    const workspaceLocalAssets = serializeWorkspaceLocalAssets(targetWs, project.localAssets);
+    const linkConfig: WorkspaceLinkConfig = {
+      project: project.slug,
+      name: project.name,
+      ...(project.description ? { description: project.description } : {}),
+      uses: {
+        chips: [...project.uses.chips],
+        components: [...project.uses.components],
+      },
+      ...(workspaceLocalAssets ? { local_assets: workspaceLocalAssets } : {}),
+    };
+
+    writeFileAtomic(configPath, YAML.stringify(linkConfig));
+
+    if (project.workspacePath !== targetWs) {
+      const updated: ProjectConfig = {
+        ...project,
+        workspacePath: targetWs,
+        updatedAt: new Date().toISOString(),
+      };
+      manifest.projects[slug] = updated;
+      this.writeManifest(manifest);
+      return updated;
+    }
+
+    return project;
+  }
+
+  private importWorkspaceConfig(
+    workspaceDir: string,
+    expectedProjectSlug?: string,
+  ): ProjectConfig | null {
+    const resolvedWs = path.resolve(workspaceDir);
+    const link = this.readWorkspaceConfig(resolvedWs);
+    if (!link) {
+      return null;
+    }
+
+    if (expectedProjectSlug && link.project !== PackSlugSchema.parse(expectedProjectSlug)) {
+      throw new Error(
+        `Workspace config belongs to project "${link.project}", expected "${expectedProjectSlug}"`,
+      );
+    }
+
+    const resolvedLocalAssets = resolveWorkspaceLocalAssets(resolvedWs, link.local_assets);
+    const manifest = this.readManifest();
+    const existing = manifest.projects[link.project];
+    const now = new Date().toISOString();
+
+    if (!existing) {
+      const created: ProjectConfig = {
+        kind: "project",
+        slug: link.project,
+        name: link.name ?? link.project,
+        description: link.description ?? "",
+        uses: normalizeUses(link.uses),
+        workspacePath: resolvedWs,
+        localAssets: resolvedLocalAssets,
+        createdAt: now,
+        updatedAt: now,
+      };
+      this.ensurePackDirs("project", link.project);
+      manifest.projects[link.project] = created;
+      this.writeManifest(manifest);
+      return created;
+    }
+
+    const normalizeExistingList = (entries: string[]): string[] =>
+      entries.map((e) => (path.isAbsolute(e) ? path.resolve(e) : resolveSafePath(resolvedWs, e)));
+
+    const merged: ProjectConfig = {
+      ...existing,
+      name: link.name ?? existing.name,
+      description: link.description ?? existing.description,
+      uses: normalizeUses({
+        chips: [...existing.uses.chips, ...link.uses.chips],
+        components: [...existing.uses.components, ...link.uses.components],
+      }),
+      workspacePath: resolvedWs,
+      localAssets: normalizeLocalAssets({
+        sdk: [...normalizeExistingList(existing.localAssets.sdk), ...resolvedLocalAssets.sdk],
+        svd: [...normalizeExistingList(existing.localAssets.svd), ...resolvedLocalAssets.svd],
+        examples: [
+          ...normalizeExistingList(existing.localAssets.examples),
+          ...resolvedLocalAssets.examples,
+        ],
+        notes: [...normalizeExistingList(existing.localAssets.notes), ...resolvedLocalAssets.notes],
+        pdfs: [...normalizeExistingList(existing.localAssets.pdfs), ...resolvedLocalAssets.pdfs],
+      }),
+      updatedAt: now,
+    };
+
+    const changed =
+      merged.name !== existing.name ||
+      merged.description !== existing.description ||
+      merged.workspacePath !== existing.workspacePath ||
+      JSON.stringify(merged.uses) !== JSON.stringify(existing.uses) ||
+      JSON.stringify(merged.localAssets) !== JSON.stringify(existing.localAssets);
+
+    if (changed) {
+      this.ensurePackDirs("project", link.project);
+      manifest.projects[link.project] = merged;
+      this.writeManifest(manifest);
+    }
+
+    return merged;
+  }
+
+  resolveScope(opts?: ResolveScopeOptions): ResolvedScope {
+    const manifest = this.readManifest();
+
+    if (opts?.packId) {
+      const { kind, slug } = parsePackId(opts.packId);
+      const id = makePackId(kind, slug);
+      const project = kind === "project" ? manifest.projects[slug] : undefined;
+      return {
+        mode: "pack",
+        allowedPackIds: [id],
+        ...(project
+          ? {
+              projectSlug: project.slug,
+              workspaceDir: project.workspacePath,
+              localAssets: project.localAssets,
+            }
+          : { localAssets: emptyLocalAssets() }),
+        description: `Scoped explicitly to pack "${id}".`,
+      };
+    }
+
+    if (opts?.project) {
+      const slug = PackSlugSchema.parse(opts.project);
+      const project = manifest.projects[slug];
+      if (!project) {
+        throw new Error(`Project "${slug}" not found in vault`);
+      }
+      return {
+        mode: "project",
+        projectSlug: project.slug,
+        workspaceDir: project.workspacePath,
+        allowedPackIds: collectProjectPackIds(project),
+        localAssets: project.localAssets,
+        description: `Scoped to project "${project.slug}" and its mounted shared packs (${project.uses.chips.length} chips, ${project.uses.components.length} components).`,
+      };
+    }
+
+    if (opts?.workspaceDir) {
+      const resolvedWs = path.resolve(opts.workspaceDir);
+      const imported = this.importWorkspaceConfig(resolvedWs);
+      if (imported) {
+        return {
+          mode: "workspace",
+          projectSlug: imported.slug,
+          workspaceDir: resolvedWs,
+          allowedPackIds: collectProjectPackIds(imported),
+          localAssets: imported.localAssets,
+          description: `Scoped to workspace "${resolvedWs}" linked to project "${imported.slug}" via ${WORKSPACE_LINK_FILENAME}.`,
+        };
+      }
+    }
+
+    const allPackIds: PackId[] = [
+      ...Object.keys(manifest.chips).map((s) => makePackId("chip", s)),
+      ...Object.keys(manifest.components).map((s) => makePackId("component", s)),
+      ...Object.keys(manifest.projects).map((s) => makePackId("project", s)),
+    ];
+
+    return {
+      mode: "all",
+      allowedPackIds: allPackIds,
+      localAssets: emptyLocalAssets(),
+      description:
+        "Unscoped vault access: returning all packs in vault because no explicit packId, project, or workspace .embedded-mcp.yaml was provided.",
+    };
+  }
+}
+
+function collectProjectPackIds(project: ProjectConfig): PackId[] {
+  const ids: PackId[] = [
+    makePackId("project", project.slug),
+    ...project.uses.chips.map((slug) => makePackId("chip", slug)),
+    ...project.uses.components.map((slug) => makePackId("component", slug)),
+  ];
+  return Array.from(new Set(ids));
+}
+
+function resolveWorkspaceLocalAssets(
+  workspaceDir: string,
+  partial?: Partial<LocalAssetBindings>,
+): LocalAssetBindings {
+  if (!partial) {
+    return emptyLocalAssets();
+  }
+  const resolveList = (entries?: string[]): string[] =>
+    dedupStrings((entries ?? []).map((entry) => resolveSafePath(workspaceDir, entry)));
+
+  return {
+    sdk: resolveList(partial.sdk),
+    svd: resolveList(partial.svd),
+    examples: resolveList(partial.examples),
+    notes: resolveList(partial.notes),
+    pdfs: resolveList(partial.pdfs),
+  };
+}
+
+function serializeWorkspaceLocalAssets(
+  workspaceDir: string,
+  bindings: LocalAssetBindings,
+): Partial<LocalAssetBindings> | undefined {
+  const resolvedWs = path.resolve(workspaceDir);
+  const toRelative = (entries: string[]): string[] => {
+    const out: string[] = [];
+    for (const entry of entries) {
+      const target = path.isAbsolute(entry)
+        ? path.resolve(entry)
+        : resolveSafePath(resolvedWs, entry);
+      const rel = path.relative(resolvedWs, target);
+      if (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel)) {
+        out.push(rel || ".");
+      }
+    }
+    return dedupStrings(out);
+  };
+
+  const result: Partial<LocalAssetBindings> = {};
+  const sdk = toRelative(bindings.sdk);
+  const svd = toRelative(bindings.svd);
+  const examples = toRelative(bindings.examples);
+  const notes = toRelative(bindings.notes);
+  const pdfs = toRelative(bindings.pdfs);
+
+  if (sdk.length > 0) result.sdk = sdk;
+  if (svd.length > 0) result.svd = svd;
+  if (examples.length > 0) result.examples = examples;
+  if (notes.length > 0) result.notes = notes;
+  if (pdfs.length > 0) result.pdfs = pdfs;
+
+  return Object.keys(result).length > 0 ? result : undefined;
+}
