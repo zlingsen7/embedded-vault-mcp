@@ -29,7 +29,13 @@ import {
   unsupportedArchiveWarning,
   validateArchiveEntryPath,
 } from "./archive.js";
-import { ClassificationConfidence, classifyFile } from "./classifier.js";
+import {
+  BatchClassifyInput,
+  ClassificationConfidence,
+  ClassificationResult,
+  classifyBatch,
+  classifyFile,
+} from "./classifier.js";
 
 const DEFAULT_BATCH_TTL_MS = 24 * 60 * 60 * 1000;
 const BATCH_ID_PATTERN = /^[a-z0-9-]+$/i;
@@ -250,10 +256,9 @@ function buildStagedItem(
   relPath: string,
   stagedAbsPath: string,
   sourceName: string,
+  cls: ClassificationResult,
 ): StagedItem {
   const stat = fs.statSync(stagedAbsPath);
-  const snippet = readTextSnippet(stagedAbsPath);
-  const cls = classifyFile(relPath, snippet);
   return {
     id: `item-${index}`,
     relPath,
@@ -787,8 +792,15 @@ export class IngestionManager {
     const items: StagedItem[] = [];
     const ignoredItems: StagedItem[] = [];
 
+    const batchInputs: BatchClassifyInput[] = stagedEntries.map((entry) => ({
+      relPath: entry.relPath,
+      snippet: readTextSnippet(entry.stagedAbsPath),
+    }));
+    const classifications = classifyBatch(batchInputs);
+
     for (const [idx, entry] of stagedEntries.entries()) {
-      const item = buildStagedItem(idx, entry.relPath, entry.stagedAbsPath, entry.sourceName);
+      const cls = classifications.get(entry.relPath) ?? classifyFile(entry.relPath);
+      const item = buildStagedItem(idx, entry.relPath, entry.stagedAbsPath, entry.sourceName, cls);
       if (item.category === "ignore") {
         ignoredItems.push(item);
       } else {

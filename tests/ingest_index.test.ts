@@ -17,6 +17,7 @@ import {
   stripArchiveExtension,
 } from "../src/ingest/archive.js";
 import {
+  classifyBatch,
   classifyFile,
   classifyPdfSubtype,
   detectPeripheral,
@@ -374,9 +375,105 @@ describe("rule-based classifier and peripheral detection", () => {
     );
     expect(classifyFile("docs/pinout.csv").category).toBe("note");
 
-    const unknown = classifyFile("assets/logo.png");
+    const pngIgnored = classifyFile("assets/logo.png");
+    expect(pngIgnored.category).toBe("ignore");
+    expect(pngIgnored.confidence).toBe("high");
+
+    const unknown = classifyFile("assets/unknown.xyz");
     expect(unknown.category).toBe("ignore");
     expect(unknown.confidence).toBe("low");
+  });
+
+  it("supports expanded English and Chinese fallback peripherals without breaking precedence", () => {
+    expect(detectPeripheral("src/ltdc_panel.c")).toBe("LTDC");
+    expect(detectPeripheral("src/dcmi_ov2640.c")).toBe("DCMI");
+    expect(detectPeripheral("src/crc32_hw.c")).toBe("CRC");
+    expect(detectPeripheral("src/rng_hal.c")).toBe("RNG");
+    expect(detectPeripheral("src/aes_cbc.c")).toBe("CRYP");
+    expect(detectPeripheral("src/i3c_sensor.c")).toBe("I3C");
+    expect(detectPeripheral("src/dfsdm_mic.c")).toBe("DFSDM");
+    expect(detectPeripheral("src/comp1_trip.c")).toBe("COMP");
+    expect(detectPeripheral("src/opamp_gain.c")).toBe("OPAMP");
+    expect(detectPeripheral("src/rmt_ir.c")).toBe("RMT");
+    expect(detectPeripheral("src/pcnt_encoder.c")).toBe("PCNT");
+    expect(detectPeripheral("src/twai_node.c")).toBe("TWAI");
+    expect(detectPeripheral("src/rs485_bus.c")).toBe("RS485");
+    expect(detectPeripheral("src/modbus_rtu.c")).toBe("MODBUS");
+    expect(detectPeripheral("src/foc_drive.c")).toBe("MOTOR");
+    expect(detectPeripheral("src/bldc_hall.c")).toBe("MOTOR");
+    expect(detectPeripheral("src/mcpwm_sync.c")).toBe("MOTOR");
+
+    expect(detectPeripheral("实验4 串口实验/USER/main.c")).toBe("UART");
+    expect(detectPeripheral("实验8 定时器中断/USER/main.c")).toBe("TIM");
+    expect(detectPeripheral("实验6 看门狗实验/USER/main.c")).toBe("IWDG");
+    expect(detectPeripheral("实验40 以太网测试/USER/main.c")).toBe("ETH");
+    expect(detectPeripheral("资料/网口驱动.c")).toBe("ETH");
+    expect(detectPeripheral("实验20 蓝牙透传/USER/main.c")).toBe("BLE");
+    expect(detectPeripheral("实验1 跑马灯实验/USER/main.c")).toBe("GPIO");
+    expect(detectPeripheral("实验2 蜂鸣器实验/USER/main.c")).toBe("GPIO");
+    expect(detectPeripheral("实验3 按键实验/USER/main.c")).toBe("GPIO");
+    expect(detectPeripheral("实验5 流水灯/USER/main.c")).toBe("GPIO");
+    expect(detectPeripheral("实验30 步进电机控制/USER/main.c")).toBe("MOTOR");
+    expect(detectPeripheral("实验12 触摸显示/USER/main.c")).toBe("LTDC");
+
+    expect(detectPeripheral("实验15 SPI显示实验/USER/main.c")).toBe("SPI");
+    expect(detectPeripheral("实验4 串口实验/USER/main.c", "HAL_GPIO_Init();")).toBe("UART");
+  });
+
+  it("classifies bilingual PDF subtypes with parent-directory fallback and filters IDE/tool JSON hygiene", () => {
+    expect(classifyPdfSubtype("Schematics/MainBoard_V2.pdf")).toBe("schematic");
+    expect(classifyPdfSubtype("Datasheets/STM32H743.pdf")).toBe("datasheet");
+    expect(classifyPdfSubtype("Datasheets/RM0433_Reference_Manual.pdf")).toBe("reference_manual");
+    expect(classifyPdfSubtype("User_Manual_STM32H7.pdf")).toBe("reference_manual");
+    expect(classifyPdfSubtype("Hardware_Manual_Rev2.pdf")).toBe("reference_manual");
+    expect(classifyPdfSubtype("Product_Brief_ESP32S3.pdf")).toBe("datasheet");
+    expect(classifyPdfSubtype("原理图/V2.0.pdf")).toBe("schematic");
+    expect(classifyPdfSubtype("参考手册/STM32H7.pdf")).toBe("reference_manual");
+    expect(classifyPdfSubtype("硬件资料/开发板原理图V2.pdf")).toBe("schematic");
+    expect(classifyPdfSubtype("芯片资料/STM32F4中文参考手册.pdf")).toBe("reference_manual");
+    expect(classifyPdfSubtype("芯片资料/勘误表.pdf")).toBe("errata");
+    expect(classifyPdfSubtype("资料/应用笔记V1.pdf")).toBe("app_note");
+    expect(classifyPdfSubtype("芯片手册/STM32F407.pdf")).toBe("datasheet");
+
+    expect(classifyFile("cmake-build-debug/app.c").category).toBe("ignore");
+    expect(classifyFile("OBJ/demo.hex").category).toBe("ignore");
+    expect(classifyFile("Objects/firmware.axf").category).toBe("ignore");
+    expect(classifyFile("Listings/startup.lst").category).toBe("ignore");
+    expect(classifyFile("Projects/SPI_DMA/MDK-ARM/project.uvprojx").category).toBe("ignore");
+    expect(classifyFile("Projects/SPI_DMA/EWARM/project.ewp").category).toBe("ignore");
+    expect(classifyFile("Projects/SPI_DMA/wiring.png").category).toBe("ignore");
+    expect(classifyFile("Projects/SPI_DMA/compile_commands.json").category).toBe("ignore");
+    expect(classifyFile("build/sdkconfig.json").category).toBe("ignore");
+    expect(classifyFile("Examples/Demo/board.ioc").category).toBe("ignore");
+    expect(classifyFile("Examples/Demo/STM32F407.ld").category).toBe("ignore");
+    expect(classifyFile("Examples/Demo/custom.cfg").category).toBe("ignore");
+
+    expect(classifyFile("Examples/Demo/CMakeLists.txt").category).toBe("example");
+    expect(classifyFile("Examples/Demo/Makefile").category).toBe("example");
+    expect(classifyFile("Examples/Demo/prj.conf").category).toBe("example");
+    expect(classifyFile("Examples/Demo/app.cc").category).toBe("example");
+    expect(classifyFile("Projects/SPI_DMA/MDK-ARM/startup_stm32h743xx.s").category).toBe(
+      "example",
+    );
+    expect(classifyFile("sketch/blink.cpp", "void setup() {}\nvoid loop() {}\n").category).toBe(
+      "example",
+    );
+  });
+
+  it("resolves two-pass batch classification without root main.c swallowing unrelated folders", () => {
+    const results = classifyBatch([
+      { relPath: "main.c", snippet: "int main(void) { return 0; }" },
+      { relPath: "Drivers/STM32/spi.c", snippet: "void spi_init(void) {}" },
+      { relPath: "lib/helper.c", snippet: "void helper(void) {}" },
+      { relPath: "ArduinoBlink/blink.cpp", snippet: "void setup() {}\nvoid loop() {}" },
+      { relPath: "ArduinoBlink/led.h", snippet: "void led_on(void);" },
+    ]);
+
+    expect(results.get("main.c")?.category).toBe("example");
+    expect(results.get("Drivers/STM32/spi.c")?.category).toBe("sdk");
+    expect(results.get("lib/helper.c")?.category).toBe("sdk");
+    expect(results.get("ArduinoBlink/blink.cpp")?.category).toBe("example");
+    expect(results.get("ArduinoBlink/led.h")?.category).toBe("example");
   });
 });
 
@@ -501,6 +598,32 @@ uint8_t *spi_get_rx_buffer(void);
     expect(flatExamples).toHaveLength(1);
     expect(flatExamples[0]?.relDir).toBe(".");
     expect(flatExamples[0]?.peripheral).toBe("SPI");
+
+    const cubeAndKeilRoot = makeTempDir("scan-cube-keil-");
+    fs.mkdirSync(path.join(cubeAndKeilRoot, "CubeDemo", "Core", "Src"), { recursive: true });
+    fs.writeFileSync(path.join(cubeAndKeilRoot, "CubeDemo", "Core", "Src", "main.c"), SAMPLE_EXAMPLE_MAIN_C);
+    fs.writeFileSync(
+      path.join(cubeAndKeilRoot, "CubeDemo", "Core", "Src", "spi_app.c"),
+      "void spi_app_run(void) {}\n",
+    );
+
+    fs.mkdirSync(path.join(cubeAndKeilRoot, "KeilDemo", "USER"), { recursive: true });
+    fs.mkdirSync(path.join(cubeAndKeilRoot, "KeilDemo", "HARDWARE"), { recursive: true });
+    fs.writeFileSync(path.join(cubeAndKeilRoot, "KeilDemo", "USER", "main.c"), SAMPLE_EXAMPLE_MAIN_C);
+    fs.writeFileSync(
+      path.join(cubeAndKeilRoot, "KeilDemo", "HARDWARE", "w25qxx.c"),
+      "void W25QXX_Init(void) {}\n",
+    );
+
+    fs.mkdirSync(path.join(cubeAndKeilRoot, "AppDemo", "App"), { recursive: true });
+    fs.writeFileSync(path.join(cubeAndKeilRoot, "AppDemo", "App", "main.c"), SAMPLE_EXAMPLE_MAIN_C);
+
+    const grouped = scanExamples(cubeAndKeilRoot, "chip:stm32h743");
+    expect(grouped).toHaveLength(3);
+    expect(grouped.map((g) => g.relDir).sort()).toEqual(["AppDemo", "CubeDemo", "KeilDemo"]);
+    const keilEntry = grouped.find((g) => g.relDir === "KeilDemo");
+    expect(keilEntry?.keyFiles).toContain("USER/main.c");
+    expect(keilEntry?.keyFiles).toContain("HARDWARE/w25qxx.c");
   });
 });
 
@@ -961,6 +1084,157 @@ describe("end-to-end IngestionManager, VaultIndexer, incremental reindex, and as
         byteLimited.stageFiles([{ name: "byte_bomb.zip", content: byteBombOuter }]),
       ).rejects.toThrow(/maxTotalBytes/i);
       expect(fs.readdirSync(byteLimited.stagingRoot)).toEqual([]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("classifies real-world English STM32Cube/ESP-IDF and Chinese dev-board packs accurately through IngestionManager", async () => {
+    const vaultDir = makeTempDir("vault-bilingual-");
+    const vault = new VaultManager(vaultDir);
+    vault.createSharedPack({ kind: "chip", slug: "stm32h743", name: "STM32H743" });
+    vault.createSharedPack({ kind: "chip", slug: "stm32f407", name: "STM32F407" });
+    vault.createSharedPack({ kind: "chip", slug: "motor-mcu", name: "MotorMCU" });
+
+    const db = new VaultDb(vault.dbPath);
+    try {
+      const ingestion = new IngestionManager(vault, db);
+
+      const enZip = Buffer.from(
+        zipSync({
+          "Projects/SPI_DMA/Drivers/STM32H7xx_HAL_Driver/Inc/stm32h7xx_hal_spi.h": strToU8(
+            SAMPLE_HAL_SPI_H,
+          ),
+          "Projects/SPI_DMA/Core/Src/main.c": strToU8(SAMPLE_EXAMPLE_MAIN_C),
+          "Projects/SPI_DMA/Core/Src/spi_app.c": strToU8("void spi_app_step(void) {}\n"),
+          "Projects/SPI_DMA/MDK-ARM/project.uvprojx": strToU8("<Project/>"),
+          "Projects/SPI_DMA/wiring.png": strToU8("png-bytes"),
+          "Projects/SPI_DMA/compile_commands.json": strToU8("[]"),
+          "Schematics/MainBoard_V2.pdf": strToU8("%PDF-1.4 sch"),
+          "Datasheets/STM32H743.pdf": strToU8("%PDF-1.4 ds"),
+        }),
+      );
+
+      const enBatch = await ingestion.stageFiles([{ name: "stm32h7_pack.zip", content: enZip }]);
+      const enByRel = new Map(enBatch.items.map((i) => [i.relPath, i]));
+      const enIgnored = new Map(enBatch.ignoredItems.map((i) => [i.relPath, i]));
+
+      expect(
+        enByRel.get("Projects/SPI_DMA/Drivers/STM32H7xx_HAL_Driver/Inc/stm32h7xx_hal_spi.h")
+          ?.category,
+      ).toBe("sdk");
+      expect(enByRel.get("Projects/SPI_DMA/Core/Src/main.c")?.category).toBe("example");
+      expect(enByRel.get("Projects/SPI_DMA/Core/Src/spi_app.c")?.category).toBe("example");
+      expect(enIgnored.get("Projects/SPI_DMA/MDK-ARM/project.uvprojx")?.category).toBe("ignore");
+      expect(enIgnored.get("Projects/SPI_DMA/wiring.png")?.category).toBe("ignore");
+      expect(enIgnored.get("Projects/SPI_DMA/compile_commands.json")?.category).toBe("ignore");
+      expect(enByRel.get("Schematics/MainBoard_V2.pdf")?.category).toBe("pdf");
+      expect(enByRel.get("Schematics/MainBoard_V2.pdf")?.pdfSubtype).toBe("schematic");
+      expect(enByRel.get("Datasheets/STM32H743.pdf")?.category).toBe("pdf");
+      expect(enByRel.get("Datasheets/STM32H743.pdf")?.pdfSubtype).toBe("datasheet");
+
+      const enCommit = ingestion.commitBatch(enBatch.batchId, {
+        packKind: "chip",
+        packSlug: "stm32h743",
+      });
+      expect(enCommit.importedCount).toBe(5);
+      expect(enCommit.skippedCount).toBe(3);
+      expect(db.searchExamples({ query: "SPI_DMA", packIds: ["chip:stm32h743"] })).toHaveLength(1);
+      expect(
+        db.getAssetByPath("chip:stm32h743", "pdfs/Schematics/MainBoard_V2.pdf")?.pdfSubtype,
+      ).toBe("schematic");
+      expect(db.getAssetByPath("chip:stm32h743", "pdfs/Datasheets/STM32H743.pdf")?.pdfSubtype).toBe(
+        "datasheet",
+      );
+
+      const cnZip = Buffer.from(
+        zipSync({
+          "2，程序源码/实验15 SPI实验/USER/main.c": strToU8(SAMPLE_EXAMPLE_MAIN_C),
+          "2，程序源码/实验15 SPI实验/HARDWARE/w25qxx.c": strToU8(
+            "void W25QXX_Read(void) {}\n",
+          ),
+          "2，程序源码/实验15 SPI实验/FWLIB/src/stm32f4xx_spi.c": strToU8(
+            "void SPI_I2S_DeInit(void) {}\n",
+          ),
+          "2，程序源码/实验15 SPI实验/OBJ/demo.hex": strToU8(":00000001FF\n"),
+          "2，程序源码/实验15 SPI实验/USER/demo.uvprojx": strToU8("<Project/>"),
+          "硬件资料/开发板原理图V2.pdf": strToU8("%PDF-1.4 sch"),
+          "芯片资料/STM32F4中文参考手册.pdf": strToU8("%PDF-1.4 rm"),
+          "芯片资料/勘误表.pdf": strToU8("%PDF-1.4 err"),
+        }),
+      );
+
+      const cnBatch = await ingestion.stageFiles([{ name: "alientek_f4.zip", content: cnZip }]);
+      const cnByRel = new Map(cnBatch.items.map((i) => [i.relPath, i]));
+      const cnIgnored = new Map(cnBatch.ignoredItems.map((i) => [i.relPath, i]));
+
+      expect(cnByRel.get("2，程序源码/实验15 SPI实验/USER/main.c")?.category).toBe("example");
+      expect(cnByRel.get("2，程序源码/实验15 SPI实验/HARDWARE/w25qxx.c")?.category).toBe("example");
+      expect(cnByRel.get("2，程序源码/实验15 SPI实验/FWLIB/src/stm32f4xx_spi.c")?.category).toBe(
+        "sdk",
+      );
+      expect(cnIgnored.get("2，程序源码/实验15 SPI实验/OBJ/demo.hex")?.category).toBe("ignore");
+      expect(cnIgnored.get("2，程序源码/实验15 SPI实验/USER/demo.uvprojx")?.category).toBe(
+        "ignore",
+      );
+      expect(cnByRel.get("硬件资料/开发板原理图V2.pdf")?.pdfSubtype).toBe("schematic");
+      expect(cnByRel.get("芯片资料/STM32F4中文参考手册.pdf")?.pdfSubtype).toBe(
+        "reference_manual",
+      );
+      expect(cnByRel.get("芯片资料/勘误表.pdf")?.pdfSubtype).toBe("errata");
+
+      const cnCommit = ingestion.commitBatch(cnBatch.batchId, {
+        packKind: "chip",
+        packSlug: "stm32f407",
+      });
+      expect(cnCommit.importedCount).toBe(6);
+      expect(cnCommit.skippedCount).toBe(2);
+      const cnExamples = db.searchExamples({ query: "SPI", packIds: ["chip:stm32f407"] });
+      expect(cnExamples).toHaveLength(1);
+      expect(cnExamples[0]?.relDir).toBe("2，程序源码/实验15 SPI实验");
+      expect(cnExamples[0]?.keyFiles).toEqual(["USER/main.c", "HARDWARE/w25qxx.c"]);
+
+      const localPackDir = makeTempDir("motor-pack-");
+      fs.mkdirSync(path.join(localPackDir, "MotorControl", "USER"), { recursive: true });
+      fs.mkdirSync(path.join(localPackDir, "MotorControl", "FWLIB"), { recursive: true });
+      fs.writeFileSync(
+        path.join(localPackDir, "MotorControl", "USER", "main.c"),
+        "int main(void) { foc_step(); return 0; }\n",
+        "utf8",
+      );
+      fs.writeFileSync(
+        path.join(localPackDir, "MotorControl", "USER", "foc.c"),
+        "void foc_step(void) {}\n",
+        "utf8",
+      );
+      fs.writeFileSync(
+        path.join(localPackDir, "MotorControl", "FWLIB", "tim.c"),
+        "void TIM_TimeBaseInit(void) {}\n",
+        "utf8",
+      );
+
+      const motorBatch = await ingestion.stageLocalPath(localPackDir);
+      const motorByRel = new Map(motorBatch.items.map((i) => [i.relPath, i]));
+
+      expect(motorByRel.get("MotorControl/USER/main.c")?.category).toBe("example");
+      expect(motorByRel.get("MotorControl/USER/foc.c")?.category).toBe("example");
+      expect(motorByRel.get("MotorControl/FWLIB/tim.c")?.category).toBe("sdk");
+
+      ingestion.commitBatch(motorBatch.batchId, {
+        packKind: "chip",
+        packSlug: "motor-mcu",
+      });
+
+      const motorExamples = scanExamples(
+        vault.categoryDir("chip", "motor-mcu", "example"),
+        "chip:motor-mcu",
+      );
+      expect(motorExamples).toHaveLength(1);
+      expect(motorExamples[0]?.relDir).toBe("MotorControl");
+      expect(motorExamples[0]?.keyFiles).toEqual(["USER/main.c", "USER/foc.c"]);
+      expect(motorExamples[0]?.peripheral).toBe("MOTOR");
+
+      db.checkFtsIntegrity();
     } finally {
       db.close();
     }

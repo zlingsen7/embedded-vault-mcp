@@ -11,6 +11,15 @@ export interface ClassificationResult {
   confidence: ClassificationConfidence;
 }
 
+export interface ClassificationContext {
+  exampleProjectRoots?: ReadonlySet<string>;
+}
+
+export interface BatchClassifyInput {
+  relPath: string;
+  snippet?: string;
+}
+
 interface PeripheralRule {
   peripheral: string;
   tokens: readonly string[];
@@ -20,27 +29,42 @@ interface PeripheralRule {
 const PERIPHERAL_TABLE: readonly PeripheralRule[] = [
   { peripheral: "LPUART", tokens: ["LPUART"] },
   { peripheral: "USART", tokens: ["USART"] },
+  { peripheral: "RS485", tokens: ["RS485"] },
+  { peripheral: "MODBUS", tokens: ["MODBUS"] },
   { peripheral: "UART", tokens: ["UART"] },
   { peripheral: "FDCAN", tokens: ["FDCAN"] },
+  { peripheral: "TWAI", tokens: ["TWAI"] },
   { peripheral: "CAN", tokens: ["CAN"] },
   { peripheral: "QSPI", tokens: ["QSPI", "QUADSPI"] },
   { peripheral: "OSPI", tokens: ["OSPI", "OCTOSPI"] },
   { peripheral: "SPI", tokens: ["SPI"] },
+  { peripheral: "I3C", tokens: ["I3C"] },
   { peripheral: "I2C", tokens: ["I2C", "IIC", "TWI"] },
   { peripheral: "I2S", tokens: ["I2S"] },
   { peripheral: "SAI", tokens: ["SAI"] },
+  { peripheral: "DFSDM", tokens: ["DFSDM"] },
   { peripheral: "SDMMC", tokens: ["SDMMC", "SDIO"] },
   { peripheral: "USB", tokens: ["USB", "USBD", "USBH", "TINYUSB"] },
   { peripheral: "ETH", tokens: ["ETH", "ETHERNET", "ENET", "EMAC"] },
+  { peripheral: "LTDC", tokens: ["LTDC"] },
+  { peripheral: "DCMI", tokens: ["DCMI"] },
   { peripheral: "ADC", tokens: ["ADC"] },
   { peripheral: "DAC", tokens: ["DAC"] },
+  { peripheral: "COMP", tokens: ["COMP"] },
+  { peripheral: "OPAMP", tokens: ["OPAMP"] },
+  { peripheral: "MOTOR", tokens: ["MOTOR", "FOC", "BLDC", "MCPWM"] },
   { peripheral: "PWM", tokens: ["PWM", "LEDC"] },
+  { peripheral: "RMT", tokens: ["RMT"] },
+  { peripheral: "PCNT", tokens: ["PCNT"] },
   { peripheral: "TIM", tokens: ["TIM", "TIMER", "LPTIM", "HRTIM"] },
   { peripheral: "EXTI", tokens: ["EXTI"] },
   { peripheral: "GPIO", tokens: ["GPIO"], pattern: /^GPIO[A-K]$/ },
   { peripheral: "RTC", tokens: ["RTC"] },
   { peripheral: "IWDG", tokens: ["IWDG"] },
   { peripheral: "WWDG", tokens: ["WWDG"] },
+  { peripheral: "CRC", tokens: ["CRC"] },
+  { peripheral: "RNG", tokens: ["RNG"] },
+  { peripheral: "CRYP", tokens: ["CRYP", "AES"] },
   { peripheral: "FMC", tokens: ["FMC", "FSMC"] },
   { peripheral: "BLE", tokens: ["BLE", "NIMBLE", "BLUENRG"] },
   { peripheral: "WIFI", tokens: ["WIFI", "WLAN"] },
@@ -50,37 +74,88 @@ const PERIPHERAL_TABLE: readonly PeripheralRule[] = [
   { peripheral: "FLASH", tokens: ["FLASH"] },
 ];
 
+const CHINESE_PERIPHERAL_RULES: readonly { peripheral: string; pattern: RegExp }[] = [
+  { peripheral: "WWDG", pattern: /窗口看门狗/ },
+  { peripheral: "IWDG", pattern: /看门狗/ },
+  { peripheral: "EXTI", pattern: /外部中断/ },
+  { peripheral: "UART", pattern: /串口/ },
+  { peripheral: "TIM", pattern: /定时器/ },
+  { peripheral: "RTC", pattern: /实时时钟/ },
+  { peripheral: "ETH", pattern: /以太网|网口/ },
+  { peripheral: "BLE", pattern: /蓝牙/ },
+  { peripheral: "WIFI", pattern: /无线/ },
+  { peripheral: "GPIO", pattern: /按键|跑马灯|流水灯|蜂鸣器/ },
+  { peripheral: "MOTOR", pattern: /电机/ },
+  { peripheral: "LTDC", pattern: /触摸|显示/ },
+  { peripheral: "DCMI", pattern: /摄像头/ },
+  { peripheral: "RNG", pattern: /随机数/ },
+  { peripheral: "CRYP", pattern: /加解密|加密/ },
+  { peripheral: "ADC", pattern: /模数转换/ },
+  { peripheral: "DAC", pattern: /数模转换/ },
+];
+
 const PDF_SUBTYPE_TABLE: readonly { subtype: PdfSubtype; pattern: RegExp }[] = [
-  { subtype: "errata", pattern: /(?:^|[^a-z0-9])(errata|erratum)(?:[^a-z0-9]|$)/i },
+  {
+    subtype: "errata",
+    pattern: /(?:^|[^a-z0-9])(?:errata|erratum|es\d{3,})(?:[^a-z0-9]|$)|(?:勘误表|勘误手册|勘误)/i,
+  },
   {
     subtype: "schematic",
-    pattern: /(?:^|[^a-z0-9])(schematics?|sch|pcb|pinout|wiring)(?:[^a-z0-9]|$)/i,
+    pattern:
+      /(?:^|[^a-z0-9])(?:schematics?|sch|pcb|pinouts?|wiring|layout|bom)(?:[^a-z0-9]|$)|(?:原理图|电路图|引脚图|引脚分配|接线图|板级图)/i,
   },
   {
     subtype: "reference_manual",
     pattern:
-      /(?:^|[^a-z0-9])(reference[_\s-]?manual|ref[_\s-]?man|programming[_\s-]?manual|technical[_\s-]?reference|trm|rm\d{3,})(?:[^a-z0-9]|$)/i,
+      /(?:^|[^a-z0-9])(?:reference[_\s-]?manuals?|ref[_\s-]?mans?|programming[_\s-]?manuals?|technical[_\s-]?references?|trm|rm\d{3,}|pm\d{3,}|user[_\s-]?manuals?|um\d{3,}|hardware[_\s-]?manuals?)(?:[^a-z0-9]|$)|(?:技术参考手册|参考手册|编程手册|用户手册|开发指南|寄存器手册)/i,
   },
   {
     subtype: "app_note",
     pattern:
-      /(?:^|[^a-z0-9])(app(?:lication)?[_\s-]?note|apnote|an\d{3,})(?:[^a-z0-9]|$)/i,
+      /(?:^|[^a-z0-9])(?:app(?:lication)?[_\s-]?notes?|apnotes?|an\d{3,})(?:[^a-z0-9]|$)|(?:应用笔记|应用指南|应用手册|设计指南)/i,
   },
   {
     subtype: "datasheet",
-    pattern: /(?:^|[^a-z0-9])(data[_\s-]?sheet|product[_\s-]?spec|ds\d{3,})(?:[^a-z0-9]|$)/i,
+    pattern:
+      /(?:^|[^a-z0-9])(?:data[_\s-]?sheets?|product[_\s-]?specs?|ds\d{3,}|product[_\s-]?briefs?)(?:[^a-z0-9]|$)|(?:数据手册|规格书|芯片手册|参数手册|产品手册)/i,
   },
 ];
 
 const IGNORED_DIRS = new Set([
   "__macosx",
   ".git",
+  ".svn",
+  ".vscode",
+  ".idea",
+  ".settings",
   "node_modules",
   "debug",
   "release",
+  "build",
+  "objects",
+  "listings",
+  "obj",
+  "out",
+  "rte",
 ]);
 
 const IGNORED_FILES = new Set([".ds_store", "thumbs.db"]);
+
+const IGNORED_TOOL_JSON_FILES = new Set([
+  "package.json",
+  "package-lock.json",
+  "tsconfig.json",
+  "compile_commands.json",
+  "c_cpp_properties.json",
+  "launch.json",
+  "tasks.json",
+  "settings.json",
+  "sdkconfig.json",
+  "flasher_args.json",
+  "project_description.json",
+  "cmakepresets.json",
+  "cmakeuserpresets.json",
+]);
 
 const IGNORED_EXTENSIONS = new Set([
   ".o",
@@ -92,21 +167,67 @@ const IGNORED_EXTENSIONS = new Set([
   ".map",
   ".d",
   ".lst",
+  ".uvprojx",
+  ".uvproj",
   ".uvoptx",
+  ".uvopt",
   ".uvguix",
+  ".ewp",
+  ".eww",
+  ".ewd",
+  ".ewt",
+  ".eproject",
+  ".cproject",
+  ".project",
+  ".mxproject",
+  ".ioc",
+  ".launch",
+  ".jlink",
+  ".dbgconf",
+  ".dep",
+  ".crf",
+  ".lnp",
+  ".htm",
+  ".html",
+  ".log",
+  ".sct",
+  ".icf",
+  ".ld",
+  ".a",
+  ".lib",
+  ".so",
+  ".dll",
+  ".exe",
+  ".bat",
+  ".pyc",
   ".bak",
   ".tmp",
+  ".png",
+  ".jpg",
+  ".jpeg",
+  ".gif",
+  ".bmp",
+  ".ico",
+  ".svg",
+  ".docx",
+  ".xlsx",
+  ".pptx",
 ]);
 
 const EXAMPLE_DIR_PATTERN =
-  /^(examples?|samples?|demos?|projects?|applications?|templates?)$/i;
+  /(?:^|[_\s\-.])(?:examples?|samples?|demos?|projects?|applications?|templates?|tutorials?)(?:$|[_\s\-.\d])|(?:例程|示例|实验|演示|程序源码|标准例程|工程模板|测试程序)/i;
 
-const DRIVER_DIR_PATTERN =
-  /^(drivers?|hal|bsp|cmsis|middleware|middlewares|components?)$/i;
+const VENDOR_SDK_DIR_PATTERN =
+  /^(?:drivers|hal|hal_driver|ll_driver|cmsis|fwlib|stdperiph|libraries|library|middleware|middlewares|third_party|sdk|bsp|rtos|freertos|lwip|fatfs)$|(?:_hal_driver|_ll_driver|_stdperiph_driver|_standard_peripheral)$/i;
 
-const C_SOURCE_EXTENSIONS = new Set([".c", ".cpp"]);
+const PROJECT_SUBDIR_NAMES = new Set(["src", "user", "app", "main", "application", "source"]);
 
-const SDK_EXTENSIONS = new Set([".h", ".hpp", ".c", ".cpp", ".inc", ".s"]);
+const C_SOURCE_EXTENSIONS = new Set([".c", ".cpp", ".cc"]);
+
+const SDK_EXTENSIONS = new Set([".h", ".hpp", ".hh", ".c", ".cpp", ".cc", ".inc", ".s"]);
+
+const EXAMPLE_DOC_FILES = new Set(["readme", "cmakelists.txt", "makefile", "prj.conf"]);
+const EXAMPLE_DOC_EXTENSIONS = new Set([".md", ".markdown", ".txt"]);
 
 const NOTE_EXTENSIONS = new Set([
   ".md",
@@ -119,7 +240,62 @@ const NOTE_EXTENSIONS = new Set([
   ".json",
 ]);
 
-const ENTRYPOINT_PATTERN = /\b(?:int\s+main|void\s+app_main)\s*\(/;
+const ENTRYPOINT_PATTERN = /\b(?:int\s+main|void\s+(?:app_main|setup|loop))\s*\(/;
+
+function isIgnoredDir(segment: string): boolean {
+  const lower = segment.toLowerCase();
+  return IGNORED_DIRS.has(lower) || lower.startsWith("cmake-build-");
+}
+
+function isExampleEligibleFile(lowerBase: string, ext: string): boolean {
+  return (
+    SDK_EXTENSIONS.has(ext) ||
+    EXAMPLE_DOC_EXTENSIONS.has(ext) ||
+    EXAMPLE_DOC_FILES.has(lowerBase)
+  );
+}
+
+function findDeepestDirIndex(dirSegments: readonly string[], pattern: RegExp): number {
+  for (let i = dirSegments.length - 1; i >= 0; i -= 1) {
+    if (pattern.test(dirSegments[i]!)) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+function findDeepestProjectRootDepth(
+  dirSegments: readonly string[],
+  roots?: ReadonlySet<string>,
+): number {
+  if (!roots || roots.size === 0 || dirSegments.length === 0) {
+    return -1;
+  }
+  for (let len = dirSegments.length; len >= 1; len -= 1) {
+    const prefix = dirSegments.slice(0, len).join("/");
+    if (roots.has(prefix) || roots.has(prefix.toLowerCase())) {
+      return len;
+    }
+  }
+  return -1;
+}
+
+function inferExampleProjectRoot(dirSegments: readonly string[]): string | null {
+  if (dirSegments.length === 0) {
+    return null;
+  }
+  const parent = dirSegments.join("/");
+  if (parent.toLowerCase().endsWith("/core/src")) {
+    const stripped = dirSegments.slice(0, -2).join("/");
+    return stripped || null;
+  }
+  const lastSeg = dirSegments[dirSegments.length - 1]!.toLowerCase();
+  if (PROJECT_SUBDIR_NAMES.has(lastSeg)) {
+    const stripped = dirSegments.slice(0, -1).join("/");
+    return stripped || null;
+  }
+  return parent || null;
+}
 
 function tokenizeForPeripheral(text: string): string[] {
   const normalized = text.replace(/WiFi/g, "WIFI").replace(/wi-?fi/gi, "WIFI");
@@ -169,22 +345,59 @@ function matchPeripheralTokens(tokens: readonly string[]): string | null {
   return null;
 }
 
+function matchChinesePeripheral(text: string): string | null {
+  for (const rule of CHINESE_PERIPHERAL_RULES) {
+    if (rule.pattern.test(text)) {
+      return rule.peripheral;
+    }
+  }
+  return null;
+}
+
 export function detectPeripheral(relPath: string, snippet?: string): string | null {
   const pathMatch = matchPeripheralTokens(tokenizeForPeripheral(relPath));
   if (pathMatch !== null) {
     return pathMatch;
   }
+  const pathChinese = matchChinesePeripheral(relPath);
+  if (pathChinese !== null) {
+    return pathChinese;
+  }
   if (snippet) {
-    return matchPeripheralTokens(tokenizeForPeripheral(snippet));
+    const snippetMatch = matchPeripheralTokens(tokenizeForPeripheral(snippet));
+    if (snippetMatch !== null) {
+      return snippetMatch;
+    }
+    return matchChinesePeripheral(snippet);
   }
   return null;
 }
 
-export function classifyPdfSubtype(filename: string): PdfSubtype {
-  const base = path.posix.basename(filename.replace(/\\/g, "/"));
+function matchPdfSubtypeSegment(segment: string): PdfSubtype | null {
   for (const rule of PDF_SUBTYPE_TABLE) {
-    if (rule.pattern.test(base)) {
+    if (rule.pattern.test(segment)) {
       return rule.subtype;
+    }
+  }
+  return null;
+}
+
+export function classifyPdfSubtype(relPathOrName: string): PdfSubtype {
+  const segments = relPathOrName
+    .replace(/\\/g, "/")
+    .split("/")
+    .filter((s) => s.length > 0);
+  if (segments.length === 0) {
+    return "general";
+  }
+  const fileMatch = matchPdfSubtypeSegment(segments[segments.length - 1]!);
+  if (fileMatch !== null) {
+    return fileMatch;
+  }
+  for (let i = segments.length - 2; i >= 0; i -= 1) {
+    const dirMatch = matchPdfSubtypeSegment(segments[i]!);
+    if (dirMatch !== null) {
+      return dirMatch;
     }
   }
   return "general";
@@ -201,37 +414,58 @@ function isSvdXml(ext: string, snippet?: string): boolean {
   return false;
 }
 
-export function classifyFile(relPath: string, snippet?: string): ClassificationResult {
+function parsePathSegments(relPath: string): {
+  normalized: string;
+  baseName: string;
+  dirSegments: string[];
+  lowerBase: string;
+  ext: string;
+} {
   const normalized = relPath.replace(/\\/g, "/");
   const segments = normalized.split("/").filter((s) => s.length > 0);
   const baseName = segments[segments.length - 1] ?? normalized;
   const dirSegments = segments.slice(0, -1);
   const lowerBase = baseName.toLowerCase();
   const ext = path.posix.extname(lowerBase);
+  return { normalized, baseName, dirSegments, lowerBase, ext };
+}
 
-  if (IGNORED_FILES.has(lowerBase)) {
-    return {
-      category: "ignore",
-      peripheral: null,
-      reason: `Ignored OS artifact "${baseName}"`,
-      confidence: "high",
-    };
+function getIgnoredReason(parts: {
+  normalized: string;
+  baseName: string;
+  dirSegments: readonly string[];
+  lowerBase: string;
+  ext: string;
+}): string | null {
+  if (IGNORED_FILES.has(parts.lowerBase)) {
+    return `Ignored OS artifact "${parts.baseName}"`;
   }
-
-  if (dirSegments.some((seg) => IGNORED_DIRS.has(seg.toLowerCase()))) {
-    return {
-      category: "ignore",
-      peripheral: null,
-      reason: `Ignored build or VCS directory in "${normalized}"`,
-      confidence: "high",
-    };
+  if (parts.dirSegments.some(isIgnoredDir)) {
+    return `Ignored build or VCS directory in "${parts.normalized}"`;
   }
+  if (IGNORED_EXTENSIONS.has(parts.ext)) {
+    return `Ignored build or IDE artifact (${parts.ext})`;
+  }
+  if (IGNORED_TOOL_JSON_FILES.has(parts.lowerBase)) {
+    return `Ignored build or IDE tool JSON "${parts.baseName}"`;
+  }
+  return null;
+}
 
-  if (IGNORED_EXTENSIONS.has(ext)) {
+export function classifyFile(
+  relPath: string,
+  snippet?: string,
+  context?: ClassificationContext,
+): ClassificationResult {
+  const parts = parsePathSegments(relPath);
+  const { normalized, baseName, dirSegments, lowerBase, ext } = parts;
+
+  const ignoredReason = getIgnoredReason(parts);
+  if (ignoredReason !== null) {
     return {
       category: "ignore",
       peripheral: null,
-      reason: `Ignored build or IDE artifact (${ext})`,
+      reason: ignoredReason,
       confidence: "high",
     };
   }
@@ -249,7 +483,7 @@ export function classifyFile(relPath: string, snippet?: string): ClassificationR
   }
 
   if (ext === ".pdf") {
-    const pdfSubtype = classifyPdfSubtype(baseName);
+    const pdfSubtype = classifyPdfSubtype(normalized);
     return {
       category: "pdf",
       pdfSubtype,
@@ -260,21 +494,35 @@ export function classifyFile(relPath: string, snippet?: string): ClassificationR
   }
 
   const peripheral = detectPeripheral(normalized, snippet);
+  const exampleDirIndex = findDeepestDirIndex(dirSegments, EXAMPLE_DIR_PATTERN);
+  const vendorSdkDirIndex = findDeepestDirIndex(dirSegments, VENDOR_SDK_DIR_PATTERN);
+  const projectRootDepth = findDeepestProjectRootDepth(dirSegments, context?.exampleProjectRoots);
+  const isInVendorSdk = vendorSdkDirIndex > exampleDirIndex && vendorSdkDirIndex >= projectRootDepth;
 
-  if (dirSegments.some((seg) => EXAMPLE_DIR_PATTERN.test(seg))) {
-    return {
-      category: "example",
-      peripheral,
-      reason: "Located inside an examples/demos/samples directory",
-      confidence: "high",
-    };
+  if (isExampleEligibleFile(lowerBase, ext) && !isInVendorSdk) {
+    if (exampleDirIndex >= 0) {
+      return {
+        category: "example",
+        peripheral,
+        reason: "Located inside an examples/demos/samples directory",
+        confidence: "high",
+      };
+    }
+    if (projectRootDepth >= 1) {
+      return {
+        category: "example",
+        peripheral,
+        reason: "Part of application project containing entry point",
+        confidence: "medium",
+      };
+    }
   }
 
   if (
     C_SOURCE_EXTENSIONS.has(ext) &&
     snippet &&
     ENTRYPOINT_PATTERN.test(snippet) &&
-    !dirSegments.some((seg) => DRIVER_DIR_PATTERN.test(seg))
+    vendorSdkDirIndex <= exampleDirIndex
   ) {
     return {
       category: "example",
@@ -308,4 +556,37 @@ export function classifyFile(relPath: string, snippet?: string): ClassificationR
     reason: `Unrecognized file type "${ext || baseName}"; excluded by default`,
     confidence: "low",
   };
+}
+
+export function classifyBatch(
+  entries: readonly BatchClassifyInput[],
+): Map<string, ClassificationResult> {
+  const exampleProjectRoots = new Set<string>();
+
+  for (const entry of entries) {
+    const parts = parsePathSegments(entry.relPath);
+    if (getIgnoredReason(parts) !== null) {
+      continue;
+    }
+    const { dirSegments, ext } = parts;
+    if (!C_SOURCE_EXTENSIONS.has(ext) || !entry.snippet || !ENTRYPOINT_PATTERN.test(entry.snippet)) {
+      continue;
+    }
+    const exampleDirIndex = findDeepestDirIndex(dirSegments, EXAMPLE_DIR_PATTERN);
+    const vendorSdkDirIndex = findDeepestDirIndex(dirSegments, VENDOR_SDK_DIR_PATTERN);
+    if (vendorSdkDirIndex > exampleDirIndex) {
+      continue;
+    }
+    const root = inferExampleProjectRoot(dirSegments);
+    if (root) {
+      exampleProjectRoots.add(root.toLowerCase());
+    }
+  }
+
+  const context: ClassificationContext = { exampleProjectRoots };
+  const results = new Map<string, ClassificationResult>();
+  for (const entry of entries) {
+    results.set(entry.relPath, classifyFile(entry.relPath, entry.snippet, context));
+  }
+  return results;
 }

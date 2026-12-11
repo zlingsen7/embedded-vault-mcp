@@ -14,7 +14,28 @@ const PROJECT_MARKER_FILES = new Set([
   "prj.conf",
   ...C_ENTRY_FILES,
 ]);
-const IGNORED_SUBDIRS = new Set(["__macosx", ".git", "node_modules", "debug", "release", "build"]);
+const IGNORED_SUBDIRS = new Set([
+  "__macosx",
+  ".git",
+  ".svn",
+  ".vscode",
+  ".idea",
+  ".settings",
+  "node_modules",
+  "debug",
+  "release",
+  "build",
+  "objects",
+  "listings",
+  "obj",
+  "out",
+  "rte",
+]);
+
+function isIgnoredSubdir(name: string): boolean {
+  const lower = name.toLowerCase();
+  return IGNORED_SUBDIRS.has(lower) || lower.startsWith("cmake-build-");
+}
 
 const DRIVER_CALL_PATTERNS: readonly RegExp[] = [
   /\b(HAL_[A-Z0-9]+_[A-Za-z0-9_]+)\s*\(/g,
@@ -51,7 +72,7 @@ function collectFilesRecursive(dir: string): string[] {
         continue;
       }
       if (entry.isDirectory()) {
-        if (!IGNORED_SUBDIRS.has(entry.name.toLowerCase())) {
+        if (!isIgnoredSubdir(entry.name)) {
           stack.push(path.join(current, entry.name));
         }
       } else if (entry.isFile()) {
@@ -61,6 +82,11 @@ function collectFilesRecursive(dir: string): string[] {
   }
   out.sort();
   return out;
+}
+
+function hasEntryFile(dirPath: string): boolean {
+  const subEntries = fs.readdirSync(dirPath, { withFileTypes: true });
+  return subEntries.some((s) => s.isFile() && C_ENTRY_FILES.has(s.name.toLowerCase()));
 }
 
 function isExampleProjectDir(dir: string): boolean {
@@ -76,11 +102,21 @@ function isExampleProjectDir(dir: string): boolean {
       ) {
         return true;
       }
-    } else if (entry.isDirectory() && /^(src|inc|main)$/i.test(entry.name)) {
-      const subDir = path.join(dir, entry.name);
-      const subEntries = fs.readdirSync(subDir, { withFileTypes: true });
-      if (subEntries.some((s) => s.isFile() && C_ENTRY_FILES.has(s.name.toLowerCase()))) {
-        return true;
+    } else if (entry.isDirectory()) {
+      if (/^(src|inc|main|user|app)$/i.test(entry.name)) {
+        if (hasEntryFile(path.join(dir, entry.name))) {
+          return true;
+        }
+      } else if (/^core$/i.test(entry.name)) {
+        const coreDir = path.join(dir, entry.name);
+        const coreSubEntries = fs.readdirSync(coreDir, { withFileTypes: true });
+        if (
+          coreSubEntries.some(
+            (s) => s.isDirectory() && /^src$/i.test(s.name) && hasEntryFile(path.join(coreDir, s.name)),
+          )
+        ) {
+          return true;
+        }
       }
     }
   }
@@ -297,7 +333,7 @@ export function scanExamples(examplesRootDir: string, packId: string): UpsertExa
       (e) =>
         e.isDirectory() &&
         !e.isSymbolicLink() &&
-        !IGNORED_SUBDIRS.has(e.name.toLowerCase()),
+        !isIgnoredSubdir(e.name),
     );
 
     if (dir !== resolvedRoot && isExampleProjectDir(dir)) {
