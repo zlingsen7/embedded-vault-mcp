@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import {
   AssetCategory,
+  AssetRecord,
   PackId,
   PackKind,
   PackKindSchema,
@@ -74,6 +75,8 @@ const C_PARSE_EXTENSIONS = new Set([
 ]);
 
 const SVD_EXTENSIONS = new Set([".svd", ".xml"]);
+const MAX_CODE_FTS_FILE_BYTES = 2 * 1024 * 1024;
+const MAX_HASH_BUFFER_BYTES = 16 * 1024 * 1024;
 
 function toPosix(p: string): string {
   return p.replace(/\\/g, "/");
@@ -101,34 +104,30 @@ function walkFilesSafe(rootDir: string): string[] {
   if (!fs.existsSync(rootDir)) {
     return [];
   }
-  const realRoot = fs.realpathSync(rootDir);
+  fs.realpathSync(rootDir);
   const out: string[] = [];
-  const stack: string[] = [rootDir];
+  const stack: Array<{ abs: string; rel: string }> = [{ abs: rootDir, rel: "" }];
 
   while (stack.length > 0) {
-    const dir = stack.pop();
-    if (!dir) {
+    const current = stack.pop();
+    if (!current) {
       continue;
     }
-    const entries = fs.readdirSync(dir, { withFileTypes: true });
+    const entries = fs.readdirSync(current.abs, { withFileTypes: true });
     for (const entry of entries) {
-      const fullPath = path.join(dir, entry.name);
       if (entry.isSymbolicLink()) {
         continue;
       }
-      const rel = toPosix(path.relative(rootDir, fullPath));
+      const rel = current.rel ? `${current.rel}/${entry.name}` : entry.name;
       if (isJunkArchivePath(rel)) {
         continue;
       }
+      const fullPath = path.join(current.abs, entry.name);
       if (entry.isDirectory()) {
         if (entry.name.toLowerCase() === "node_modules") {
           continue;
         }
-        const realChild = fs.realpathSync(fullPath);
-        const relReal = path.relative(realRoot, realChild);
-        if (relReal !== ".." && !relReal.startsWith(`..${path.sep}`) && !path.isAbsolute(relReal)) {
-          stack.push(fullPath);
-        }
+        stack.push({ abs: fullPath, rel });
       } else if (entry.isFile()) {
         out.push(fullPath);
       }
@@ -271,135 +270,238 @@ export class VaultIndexer {
     let removedAssets = 0;
     let symbolsIndexed = 0;
     let registersIndexed = 0;
+    let examplesIndexed = 0;
     let noteSectionsIndexed = 0;
 
-    for (const candidate of dedupedCandidates.values()) {
-      const stat = fs.statSync(candidate.absPath);
-      const sizeBytes = stat.size;
-      const mtimeMs = Math.trunc(stat.mtimeMs);
-      const contentHash = sha256File(candidate.absPath);
-      const existing = this.db.getAssetByPath(packId, candidate.relPath);
-      const pdfOverride =
-        opts?.pdfSubtypeOverrides?.[candidate.relPath] ??
-        opts?.pdfSubtypeOverrides?.[candidate.subRel];
-
-      if (
-        !opts?.force &&
-        existing &&
-        existing.category === candidate.category &&
-        existing.absPath === candidate.absPath &&
-        existing.sizeBytes === sizeBytes &&
-        existing.mtimeMs === mtimeMs &&
-        existing.contentHash === contentHash &&
-        (!pdfOverride || existing.pdfSubtype === pdfOverride)
-      ) {
-        skippedAssets += 1;
-        continue;
+    this.db.runInTransaction(() => {
+      const existingAssets = this.db.listAssets({ packIds: [packId] });
+      const existingByPath = new Map<string, AssetRecord>();
+      for (const existingAsset of existingAssets) {
+        existingByPath.set(existingAsset.relPath, existingAsset);
       }
 
-      if (existing && existing.category !== candidate.category) {
-        this.db.deleteAssetById(existing.id);
-      }
+      const existingExampleCount = this.db.countExamplesForPack(packId);
+      const needsCodeFtsBackfill = !this.db.hasAnyCodeFts([packId]);
 
-      const ext = path.extname(candidate.absPath).toLowerCase();
+      let hasExampleCandidates = false;
+      let exampleCategoryTouched =
+        Boolean(opts?.force) ||
+        (projectConfig !== undefined && projectConfig.localAssets.examples.length > 0);
 
-      if (candidate.category === "pdf") {
-        const pdfSubtype = pdfOverride ?? classifyPdfSubtype(path.basename(candidate.absPath));
-        this.db.upsertAsset({
+      for (const candidate of dedupedCandidates.values()) {
+        if (candidate.category === "example") {
+          hasExampleCandidates = true;
+        }
+
+        const stat = fs.statSync(candidate.absPath);
+        const sizeBytes = stat.size;
+        const mtimeMs = stat.mtimeMs;
+        const existing = existingByPath.get(candidate.relPath);
+        const pdfOverride =
+          opts?.pdfSubtypeOverrides?.[candidate.relPath] ??
+          opts?.pdfSubtypeOverrides?.[candidate.subRel];
+        const isCodeCategory = candidate.category === "sdk" || candidate.category === "example";
+
+        if (
+          !opts?.force &&
+          existing &&
+          existing.category === candidate.category &&
+          existing.absPath === candidate.absPath &&
+          existing.sizeBytes === sizeBytes &&
+          existing.mtimeMs === mtimeMs &&
+          (!pdfOverride || existing.pdfSubtype === pdfOverride)
+        ) {
+          if (needsCodeFtsBackfill && isCodeCategory && sizeBytes <= MAX_CODE_FTS_FILE_BYTES) {
+            const buf = fs.readFileSync(candidate.absPath);
+            if (!buf.subarray(0, 4096).includes(0)) {
+              this.db.replaceCodeContentForAsset(
+                existing.id,
+                packId,
+                candidate.category,
+                buf.toString("utf8"),
+              );
+            }
+          }
+          skippedAssets += 1;
+          continue;
+        }
+
+        let buf: Buffer | null = null;
+        let contentHash: string;
+        if (sizeBytes <= MAX_HASH_BUFFER_BYTES) {
+          buf = fs.readFileSync(candidate.absPath);
+          contentHash = crypto.createHash("sha256").update(buf).digest("hex");
+        } else {
+          contentHash = sha256File(candidate.absPath);
+        }
+
+        if (
+          !opts?.force &&
+          existing &&
+          existing.category === candidate.category &&
+          existing.absPath === candidate.absPath &&
+          existing.sizeBytes === sizeBytes &&
+          existing.contentHash === contentHash &&
+          (!pdfOverride || existing.pdfSubtype === pdfOverride)
+        ) {
+          if (needsCodeFtsBackfill && isCodeCategory && sizeBytes <= MAX_CODE_FTS_FILE_BYTES) {
+            const codeBuf = buf ?? fs.readFileSync(candidate.absPath);
+            if (!codeBuf.subarray(0, 4096).includes(0)) {
+              this.db.replaceCodeContentForAsset(
+                existing.id,
+                packId,
+                candidate.category,
+                codeBuf.toString("utf8"),
+              );
+            }
+          }
+          skippedAssets += 1;
+          continue;
+        }
+
+        if (existing && existing.category !== candidate.category) {
+          if (existing.category === "example") {
+            exampleCategoryTouched = true;
+          }
+          this.db.deleteAssetById(existing.id);
+        }
+
+        const ext = path.extname(candidate.absPath).toLowerCase();
+
+        if (candidate.category === "pdf") {
+          const pdfSubtype = pdfOverride ?? classifyPdfSubtype(path.basename(candidate.absPath));
+          this.db.upsertAsset({
+            packId,
+            category: "pdf",
+            relPath: candidate.relPath,
+            absPath: candidate.absPath,
+            sizeBytes,
+            mtimeMs,
+            contentHash,
+            pdfSubtype,
+            summary: `PDF (${pdfSubtype}): ${path.basename(candidate.absPath)}`,
+            origin: candidate.origin,
+          });
+          indexedAssets += 1;
+          continue;
+        }
+
+        if (candidate.category === "example") {
+          exampleCategoryTouched = true;
+        }
+
+        const asset = this.db.upsertAsset({
           packId,
-          category: "pdf",
+          category: candidate.category,
           relPath: candidate.relPath,
           absPath: candidate.absPath,
           sizeBytes,
           mtimeMs,
           contentHash,
-          pdfSubtype,
-          summary: `PDF (${pdfSubtype}): ${path.basename(candidate.absPath)}`,
+          pdfSubtype: null,
+          summary: null,
           origin: candidate.origin,
         });
+
+        try {
+          if (isCodeCategory) {
+            const shouldParseC = C_PARSE_EXTENSIONS.has(ext);
+            const canIndexCodeFts = sizeBytes <= MAX_CODE_FTS_FILE_BYTES;
+            if (shouldParseC || canIndexCodeFts) {
+              const fileBuf = buf ?? fs.readFileSync(candidate.absPath);
+              const isBinary = fileBuf.subarray(0, 4096).includes(0);
+              const shouldIndexCodeFts = canIndexCodeFts && !isBinary;
+              const text = shouldParseC || shouldIndexCodeFts ? fileBuf.toString("utf8") : "";
+
+              if (shouldIndexCodeFts) {
+                this.db.replaceCodeContentForAsset(asset.id, packId, candidate.category, text);
+              } else if (existing) {
+                this.db.deleteCodeContentForAsset(asset.id);
+              }
+
+              if (shouldParseC) {
+                const symbols = parseCSymbols(text, candidate.relPath);
+                symbolsIndexed += this.db.replaceSymbolsForAsset(asset.id, packId, symbols);
+              } else if (existing) {
+                this.db.replaceSymbolsForAsset(asset.id, packId, []);
+              }
+            } else if (existing) {
+              this.db.deleteCodeContentForAsset(asset.id);
+              this.db.replaceSymbolsForAsset(asset.id, packId, []);
+            }
+          } else if (candidate.category === "svd") {
+            if (SVD_EXTENSIONS.has(ext)) {
+              const text = (buf ?? fs.readFileSync(candidate.absPath)).toString("utf8");
+              const registers = parseSvdRegisters(text);
+              registersIndexed += this.db.replaceRegistersForAsset(asset.id, packId, registers);
+            }
+          } else if (candidate.category === "note") {
+            const text = (buf ?? fs.readFileSync(candidate.absPath)).toString("utf8");
+            const sections = parseNoteSections(text, candidate.relPath);
+            noteSectionsIndexed += this.db.replaceNoteSectionsForAsset(
+              asset.id,
+              packId,
+              sections,
+            );
+          }
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          warnings.push(`Failed to index "${candidate.relPath}": ${msg}`);
+        }
+
         indexedAssets += 1;
-        continue;
       }
 
-      const asset = this.db.upsertAsset({
-        packId,
-        category: candidate.category,
-        relPath: candidate.relPath,
-        absPath: candidate.absPath,
-        sizeBytes,
-        mtimeMs,
-        contentHash,
-        pdfSubtype: null,
-        summary: null,
-        origin: candidate.origin,
-      });
-
-      try {
-        if (candidate.category === "sdk" || candidate.category === "example") {
-          if (C_PARSE_EXTENSIONS.has(ext)) {
-            const text = fs.readFileSync(candidate.absPath, "utf8");
-            const symbols = parseCSymbols(text, candidate.relPath);
-            symbolsIndexed += this.db.replaceSymbolsForAsset(asset.id, packId, symbols);
-          } else {
-            this.db.replaceSymbolsForAsset(asset.id, packId, []);
+      for (const existing of existingAssets) {
+        if (!dedupedCandidates.has(existing.relPath)) {
+          if (this.db.deleteAssetById(existing.id)) {
+            removedAssets += 1;
+            if (existing.category === "example") {
+              exampleCategoryTouched = true;
+            }
           }
-        } else if (candidate.category === "svd") {
-          if (SVD_EXTENSIONS.has(ext)) {
-            const text = fs.readFileSync(candidate.absPath, "utf8");
-            const registers = parseSvdRegisters(text);
-            registersIndexed += this.db.replaceRegistersForAsset(asset.id, packId, registers);
+        }
+      }
+
+      if (!exampleCategoryTouched) {
+        if (
+          (hasExampleCandidates && existingExampleCount === 0) ||
+          (!hasExampleCandidates && existingExampleCount > 0)
+        ) {
+          exampleCategoryTouched = true;
+        }
+      }
+
+      examplesIndexed = existingExampleCount;
+      if (exampleCategoryTouched) {
+        const exampleRoots: string[] = [this.vault.categoryDir(validKind, validSlug, "example")];
+        if (projectConfig) {
+          for (const localExPath of projectConfig.localAssets.examples) {
+            const resolved = path.resolve(localExPath);
+            if (fs.existsSync(resolved) && fs.statSync(resolved).isDirectory()) {
+              exampleRoots.push(resolved);
+            }
           }
-        } else if (candidate.category === "note") {
-          const text = fs.readFileSync(candidate.absPath, "utf8");
-          const sections = parseNoteSections(text, candidate.relPath);
-          noteSectionsIndexed += this.db.replaceNoteSectionsForAsset(
-            asset.id,
-            packId,
-            sections,
-          );
         }
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        warnings.push(`Failed to index "${candidate.relPath}": ${msg}`);
-      }
 
-      indexedAssets += 1;
-    }
-
-    const exampleRoots: string[] = [this.vault.categoryDir(validKind, validSlug, "example")];
-    if (projectConfig) {
-      for (const localExPath of projectConfig.localAssets.examples) {
-        const resolved = path.resolve(localExPath);
-        if (fs.existsSync(resolved) && fs.statSync(resolved).isDirectory()) {
-          exampleRoots.push(resolved);
+        const scannedExamplesByDir = new Map<string, ReturnType<typeof scanExamples>[number]>();
+        for (const [rootIdx, exRoot] of exampleRoots.entries()) {
+          for (const ex of scanExamples(exRoot, packId)) {
+            const relDir =
+              rootIdx === 0 ? ex.relDir : `local/${rootIdx - 1}/${ex.relDir}`;
+            if (!scannedExamplesByDir.has(relDir)) {
+              scannedExamplesByDir.set(relDir, { ...ex, relDir });
+            }
+          }
         }
-      }
-    }
 
-    const scannedExamplesByDir = new Map<string, ReturnType<typeof scanExamples>[number]>();
-    for (const [rootIdx, exRoot] of exampleRoots.entries()) {
-      for (const ex of scanExamples(exRoot, packId)) {
-        const relDir =
-          rootIdx === 0 ? ex.relDir : `local/${rootIdx - 1}/${ex.relDir}`;
-        if (!scannedExamplesByDir.has(relDir)) {
-          scannedExamplesByDir.set(relDir, { ...ex, relDir });
+        this.db.deleteExamplesForPack(packId);
+        for (const ex of scannedExamplesByDir.values()) {
+          this.db.upsertExample(ex);
         }
+        examplesIndexed = scannedExamplesByDir.size;
       }
-    }
-
-    this.db.deleteExamplesForPack(packId);
-    for (const ex of scannedExamplesByDir.values()) {
-      this.db.upsertExample(ex);
-    }
-
-    const existingAssets = this.db.listAssets({ packIds: [packId] });
-    for (const existing of existingAssets) {
-      if (!dedupedCandidates.has(existing.relPath)) {
-        if (this.db.deleteAssetById(existing.id)) {
-          removedAssets += 1;
-        }
-      }
-    }
+    });
 
     return {
       packId,
@@ -408,7 +510,7 @@ export class VaultIndexer {
       removedAssets,
       symbolsIndexed,
       registersIndexed,
-      examplesIndexed: scannedExamplesByDir.size,
+      examplesIndexed,
       noteSectionsIndexed,
       warnings,
     };

@@ -13,7 +13,7 @@ import {
   sliceSourceWithBudget,
   stripLicenseBanner,
 } from "../src/mcp/anti_bloat.js";
-import { QueryService } from "../src/mcp/query_service.js";
+import { QueryService, extractRequiredCodeTokens } from "../src/mcp/query_service.js";
 import { MCP_SERVER_INSTRUCTIONS } from "../src/mcp/server.js";
 import { VaultDb } from "../src/storage/db.js";
 import { VaultManager } from "../src/vault/layout.js";
@@ -837,6 +837,212 @@ describe("QueryService scope isolation and 8 tools", () => {
       const sharedIdx = topicNotes.text.indexOf("[chip:stm32f407]");
       expect(privIdx).toBeGreaterThan(-1);
       expect(sharedIdx).toBeGreaterThan(privIdx);
+    } finally {
+      fixture.db.close();
+    }
+  });
+
+  it("extracts lossless required tokens and matches full-scan searchCode parity + code_fts cleanup", () => {
+    expect(extractRequiredCodeTokens("TransmitReceive_DMA_390")).toEqual(["TransmitReceive_DMA_390"]);
+    expect(extractRequiredCodeTokens("HAL_SPI_Init(")).toEqual(["HAL_SPI_Init"]);
+    expect(extractRequiredCodeTokens("HAL_SPI_\\w+_DMA")).toEqual(["HAL_SPI_", "_DMA"]);
+    expect(extractRequiredCodeTokens("foo|bar")).toBeNull();
+    expect(extractRequiredCodeTokens("ab?c")).toBeNull();
+    expect(extractRequiredCodeTokens("(foo)?bar")).toEqual(["bar"]);
+    expect(extractRequiredCodeTokens("SPI[0-9]_CR1")).toEqual(["SPI", "_CR1"]);
+    expect(extractRequiredCodeTokens("HAL_SPI_+DMA")).toEqual(["HAL_SPI_", "_DMA"]);
+    expect(extractRequiredCodeTokens("HAL_SPI_Init{0,2}")).toEqual(["HAL_SPI_Ini"]);
+
+    const fixture = buildRichFixtureVault({ pdfCount: 1 });
+    try {
+      const qs = new QueryService(fixture.vault, fixture.db, { project: "drone-fc" });
+      expect(fixture.db.hasAnyCodeFts(["chip:stm32f407"])).toBe(true);
+      fixture.db.checkFtsIntegrity();
+
+      const patterns: Array<{ pattern: string; scope: "sdk" | "example" | "all" }> = [
+        { pattern: "HAL_SPI_Init(", scope: "example" },
+        { pattern: "TransmitReceive_DMA", scope: "all" },
+        { pattern: "HAL_SPI_\\w+_DMA", scope: "sdk" },
+        { pattern: "compute_drone_pid|EXAMPLE_BODY_ONLY_MARKER_XYZ", scope: "all" },
+        { pattern: "HUGE_LUT_SKIP_MARKER", scope: "sdk" },
+      ];
+
+      const ftsResults = patterns.map((p) => qs.searchCode(p));
+      expect(ftsResults[0]?.meta.resultCount).toBe(1);
+      expect(ftsResults[1]?.meta.resultCount).toBeGreaterThanOrEqual(2);
+      expect(ftsResults[2]?.meta.resultCount).toBeGreaterThanOrEqual(2);
+      expect(ftsResults[3]?.meta.resultCount).toBe(2);
+      expect(ftsResults[4]?.meta.resultCount).toBe(0);
+      expect(ftsResults[4]?.text).toContain("skipped 1 file(s) >2MB");
+
+      for (const asset of fixture.db.listAssets()) {
+        fixture.db.deleteCodeContentForAsset(asset.id);
+      }
+      expect(fixture.db.hasAnyCodeFts()).toBe(false);
+
+      const fullScanResults = patterns.map((p) => qs.searchCode(p));
+      for (let i = 0; i < patterns.length; i += 1) {
+        expect(ftsResults[i]?.meta.resultCount).toBe(fullScanResults[i]?.meta.resultCount);
+        expect(ftsResults[i]?.text).toBe(fullScanResults[i]?.text);
+      }
+
+      const backfill = new VaultIndexer(fixture.vault, fixture.db).indexPack("chip", "stm32f407");
+      expect(backfill.indexedAssets).toBe(0);
+      expect(fixture.db.hasAnyCodeFts(["chip:stm32f407"])).toBe(true);
+
+      const sdkAsset = fixture.db.getAssetByPath("chip:stm32f407", "sdk/stm32f4xx_hal_spi.h");
+      expect(sdkAsset).not.toBeNull();
+      expect(
+        fixture.db.searchCodeCandidateAssetIds({
+          ftsQuery: '"HAL_SPI_Init"',
+          packIds: ["chip:stm32f407"],
+          categories: ["sdk"],
+        }),
+      ).toContain(sdkAsset!.id);
+
+      expect(fixture.db.deleteAssetById(sdkAsset!.id)).toBe(true);
+      expect(
+        fixture.db.searchCodeCandidateAssetIds({
+          ftsQuery: '"HAL_SPI_Init"',
+          packIds: ["chip:stm32f407"],
+          categories: ["sdk"],
+        }),
+      ).not.toContain(sdkAsset!.id);
+      fixture.db.checkFtsIntegrity();
+
+      fixture.db.deletePackData("chip:stm32f407");
+      expect(fixture.db.hasAnyCodeFts(["chip:stm32f407"])).toBe(false);
+      fixture.db.checkFtsIntegrity();
+    } finally {
+      fixture.db.close();
+    }
+  });
+
+  it("supports getAssetsByIds ordering >900 rows, countLargeCodeAssets, getChangeVersion, and searchCode candidate-ID parity with >2MB skips", () => {
+    const fixture = buildRichFixtureVault({ pdfCount: 1 });
+    try {
+      fixture.vault.createProject({
+        slug: "notes-only",
+        name: "Notes Only Project",
+        uses: { chips: ["stm32f407"], components: [] },
+      });
+      fs.writeFileSync(
+        path.join(fixture.vault.categoryDir("project", "notes-only", "note"), "pins.md"),
+        "# Pins\n\nPA5 SPI1 SCK.\n",
+        "utf8",
+      );
+      new VaultIndexer(fixture.vault, fixture.db).indexPack("project", "notes-only");
+
+      const qsNotesOnly = new QueryService(fixture.vault, fixture.db, { project: "notes-only" });
+      const ftsMatchWithLarge = qsNotesOnly.searchCode({
+        pattern: "HAL_SPI_TransmitReceive_DMA",
+        scope: "all",
+      });
+      expect(ftsMatchWithLarge.meta.resultCount).toBeGreaterThanOrEqual(2);
+      expect(ftsMatchWithLarge.text).toContain("Note: skipped 1 file(s) larger than 2MB.");
+
+      const ftsZeroWithLarge = qsNotesOnly.searchCode({
+        pattern: "HUGE_LUT_SKIP_MARKER",
+        scope: "sdk",
+      });
+      expect(ftsZeroWithLarge.meta.resultCount).toBe(0);
+      expect(ftsZeroWithLarge.text).toContain("skipped 1 file(s) >2MB");
+
+      const ftsExampleOnly = qsNotesOnly.searchCode({
+        pattern: "EXAMPLE_BODY_ONLY_MARKER_XYZ",
+        scope: "example",
+      });
+      expect(ftsExampleOnly.meta.resultCount).toBe(1);
+      expect(ftsExampleOnly.text).not.toContain("skipped");
+
+      expect(
+        fixture.db.countLargeCodeAssets({
+          packIds: ["project:notes-only", "chip:stm32f407"],
+          categories: ["sdk", "example"],
+          minSizeExclusive: 2 * 1024 * 1024,
+        }),
+      ).toBe(1);
+      expect(
+        fixture.db.countLargeCodeAssets({
+          packIds: ["project:notes-only", "chip:stm32f407"],
+          categories: ["example"],
+          minSizeExclusive: 2 * 1024 * 1024,
+        }),
+      ).toBe(0);
+
+      for (const asset of fixture.db.listAssets()) {
+        fixture.db.deleteCodeContentForAsset(asset.id);
+      }
+      const fullMatchWithLarge = qsNotesOnly.searchCode({
+        pattern: "HAL_SPI_TransmitReceive_DMA",
+        scope: "all",
+      });
+      const fullZeroWithLarge = qsNotesOnly.searchCode({
+        pattern: "HUGE_LUT_SKIP_MARKER",
+        scope: "sdk",
+      });
+      const fullExampleOnly = qsNotesOnly.searchCode({
+        pattern: "EXAMPLE_BODY_ONLY_MARKER_XYZ",
+        scope: "example",
+      });
+      expect(ftsMatchWithLarge.text).toBe(fullMatchWithLarge.text);
+      expect(ftsZeroWithLarge.text).toBe(fullZeroWithLarge.text);
+      expect(ftsExampleOnly.text).toBe(fullExampleOnly.text);
+
+      expect(fixture.db.getAssetsByIds([])).toEqual([]);
+      const v0 = fixture.db.getChangeVersion();
+      const insertedIds: number[] = [];
+      fixture.db.runInTransaction(() => {
+        for (let i = 0; i < 950; i += 1) {
+          const rec = fixture.db.upsertAsset({
+            packId: i % 2 === 0 ? "chip:stm32f407" : "project:notes-only",
+            category: "sdk",
+            relPath: `sdk/bulk_${String(950 - i).padStart(4, "0")}.h`,
+            absPath: `/tmp/bulk_${i}.h`,
+            sizeBytes: 16,
+            mtimeMs: 1000,
+            contentHash: `h${i}`,
+            origin: "vault",
+          });
+          insertedIds.push(rec.id);
+        }
+      });
+      const v1 = fixture.db.getChangeVersion();
+      expect(v1).not.toBe(v0);
+
+      const singleById = fixture.db.getAssetsByIds([insertedIds[0]!]);
+      expect(singleById).toHaveLength(1);
+      expect(singleById[0]?.id).toBe(insertedIds[0]);
+
+      const reversedIds = [...insertedIds].reverse();
+      const fetchedChunked = fixture.db.getAssetsByIds([...reversedIds, insertedIds[0]!]);
+      expect(fetchedChunked).toHaveLength(950);
+      for (let i = 1; i < fetchedChunked.length; i += 1) {
+        const prev = fetchedChunked[i - 1]!;
+        const curr = fetchedChunked[i]!;
+        const ordered =
+          prev.packId < curr.packId ||
+          (prev.packId === curr.packId && prev.relPath <= curr.relPath);
+        expect(ordered).toBe(true);
+      }
+
+      const otherDb = new VaultDb(fixture.vault.dbPath);
+      try {
+        otherDb.upsertAsset({
+          packId: "project:notes-only",
+          category: "note",
+          relPath: "notes/cross_conn.md",
+          absPath: "/tmp/cross_conn.md",
+          sizeBytes: 10,
+          mtimeMs: 2000,
+          contentHash: "xhash",
+          origin: "vault",
+        });
+      } finally {
+        otherDb.close();
+      }
+      const v2 = fixture.db.getChangeVersion();
+      expect(v2).not.toBe(v1);
     } finally {
       fixture.db.close();
     }

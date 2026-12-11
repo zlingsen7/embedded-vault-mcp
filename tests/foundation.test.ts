@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import YAML from "yaml";
 import { afterEach, describe, expect, it } from "vitest";
 import {
@@ -443,6 +444,53 @@ describe("VaultDb SQLite FTS5 storage", () => {
       reopened.checkFtsIntegrity();
     } finally {
       reopened.close();
+    }
+  });
+
+  it("migrates v1 databases idempotently to v2 and supports re-entrant transactions", () => {
+    const dir = makeTempDir("vdb-migrate-");
+    const dbPath = path.join(dir, "legacy_v1.db");
+
+    const seed = new VaultDb(dbPath);
+    seed.upsertAsset({
+      packId: "chip:stm32f407",
+      category: "sdk",
+      relPath: "sdk/hal_spi.h",
+      absPath: path.join(dir, "hal_spi.h"),
+      sizeBytes: 32,
+      mtimeMs: 1000,
+      contentHash: "hash1",
+      origin: "vault",
+    });
+    seed.close();
+
+    const raw = new DatabaseSync(dbPath);
+    raw.exec("DROP TABLE code_fts;");
+    raw.prepare("UPDATE schema_meta SET value = '1' WHERE key = 'schema_version'").run();
+    raw.close();
+
+    const migrated = new VaultDb(dbPath);
+    try {
+      expect(migrated.listAssets()).toHaveLength(1);
+      expect(migrated.hasAnyCodeFts()).toBe(false);
+      migrated.checkFtsIntegrity();
+
+      migrated.runInTransaction(() => {
+        migrated.runInTransaction(() => {
+          migrated.replaceCodeContentForAsset(1, "chip:stm32f407", "sdk", "HAL_SPI_Init();");
+        });
+      });
+      expect(migrated.hasAnyCodeFts(["chip:stm32f407"])).toBe(true);
+      expect(
+        migrated.searchCodeCandidateAssetIds({
+          ftsQuery: '"HAL_SPI_Init"',
+          packIds: ["chip:stm32f407"],
+          categories: ["sdk"],
+        }),
+      ).toEqual([1]);
+      migrated.checkFtsIntegrity();
+    } finally {
+      migrated.close();
     }
   });
 });

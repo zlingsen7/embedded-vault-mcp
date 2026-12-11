@@ -1239,4 +1239,83 @@ describe("end-to-end IngestionManager, VaultIndexer, incremental reindex, and as
       db.close();
     }
   });
+
+  it("handles stat-first skip, rapid same-size edits, example skip accuracy, and manifest cache invalidation", () => {
+    const vaultDir = makeTempDir("vault-perf-");
+    const vault = new VaultManager(vaultDir);
+    vault.createSharedPack({ kind: "chip", slug: "stm32h743", name: "STM32H743" });
+
+    const manifestCopy = vault.readManifest();
+    manifestCopy.chips["stm32h743"]!.name = "MutatedCopy";
+    expect(vault.readManifest().chips["stm32h743"]?.name).toBe("STM32H743");
+
+    fs.writeFileSync(
+      path.join(vault.categoryDir("chip", "stm32h743", "sdk"), "hal_spi.h"),
+      SAMPLE_HAL_SPI_H,
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(vault.categoryDir("chip", "stm32h743", "svd"), "STM32H743.svd"),
+      SAMPLE_SVD_XML,
+      "utf8",
+    );
+    const spiExDir = path.join(vault.categoryDir("chip", "stm32h743", "example"), "SPI", "SPI_DMA");
+    fs.mkdirSync(spiExDir, { recursive: true });
+    fs.writeFileSync(path.join(spiExDir, "main.c"), SAMPLE_EXAMPLE_MAIN_C, "utf8");
+    fs.writeFileSync(path.join(spiExDir, "README.md"), SAMPLE_EXAMPLE_README, "utf8");
+    const notePath = path.join(vault.categoryDir("chip", "stm32h743", "note"), "pinout.md");
+    fs.writeFileSync(notePath, "# Pinout\n\nRevision 0\n", "utf8");
+    fs.writeFileSync(
+      path.join(vault.categoryDir("chip", "stm32h743", "pdf"), "DS1000.pdf"),
+      "%PDF-1.4\n",
+      "utf8",
+    );
+
+    const db = new VaultDb(vault.dbPath);
+    try {
+      const indexer = new VaultIndexer(vault, db);
+      const cold = indexer.indexPack("chip", "stm32h743");
+      expect(cold.indexedAssets).toBe(6);
+      expect(cold.skippedAssets).toBe(0);
+      expect(cold.symbolsIndexed).toBeGreaterThan(0);
+      expect(cold.registersIndexed).toBe(2);
+      expect(cold.examplesIndexed).toBe(1);
+      expect(cold.noteSectionsIndexed).toBe(1);
+      db.checkFtsIntegrity();
+
+      const noop = indexer.indexPack("chip", "stm32h743");
+      expect(noop.indexedAssets).toBe(0);
+      expect(noop.skippedAssets).toBe(6);
+      expect(noop.examplesIndexed).toBe(1);
+
+      fs.writeFileSync(notePath, "# Pinout\n\nRevision A\n", "utf8");
+      const editA = indexer.indexPack("chip", "stm32h743");
+      expect(editA.indexedAssets).toBe(1);
+      expect(editA.skippedAssets).toBe(5);
+      expect(editA.examplesIndexed).toBe(1);
+
+      fs.writeFileSync(notePath, "# Pinout\n\nRevision B\n", "utf8");
+      const editB = indexer.indexPack("chip", "stm32h743");
+      expect(editB.indexedAssets).toBe(1);
+      expect(editB.skippedAssets).toBe(5);
+      expect(editB.examplesIndexed).toBe(1);
+      expect(db.searchNoteSections({ query: "Revision B", packIds: ["chip:stm32h743"] })).toHaveLength(1);
+
+      fs.rmSync(spiExDir, { recursive: true, force: true });
+      const removedEx = indexer.indexPack("chip", "stm32h743");
+      expect(removedEx.removedAssets).toBe(2);
+      expect(removedEx.examplesIndexed).toBe(0);
+      expect(db.searchExamples({ query: "SPI_DMA", packIds: ["chip:stm32h743"] })).toEqual([]);
+      expect(
+        db.searchCodeCandidateAssetIds({
+          ftsQuery: '"HAL_SPI_TransmitReceive_DMA"',
+          packIds: ["chip:stm32h743"],
+          categories: ["example"],
+        }),
+      ).toEqual([]);
+      db.checkFtsIntegrity();
+    } finally {
+      db.close();
+    }
+  });
 });

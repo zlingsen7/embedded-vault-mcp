@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { DatabaseSync, type SQLInputValue } from "node:sqlite";
+import { DatabaseSync, StatementSync, type SQLInputValue, type SQLOutputValue } from "node:sqlite";
 import { z } from "zod";
 import {
   AssetCategory,
@@ -20,7 +20,7 @@ import {
   SymbolRecord,
 } from "../domain/types.js";
 
-const CURRENT_SCHEMA_VERSION = 1;
+const CURRENT_SCHEMA_VERSION = 2;
 
 const MIGRATION_V1_SQL = `
 CREATE TABLE IF NOT EXISTS assets (
@@ -208,179 +208,96 @@ CREATE TRIGGER IF NOT EXISTS note_sections_au AFTER UPDATE ON note_sections BEGI
 END;
 `;
 
-const AssetRowSchema = z
-  .object({
-    id: z.number().int(),
-    pack_id: PackIdSchema,
-    category: AssetCategorySchema,
-    rel_path: z.string(),
-    abs_path: z.string(),
-    size_bytes: z.number().int(),
-    mtime_ms: z.number(),
-    content_hash: z.string(),
-    pdf_subtype: PdfSubtypeSchema.nullable(),
-    summary: z.string().nullable(),
-    origin: z.string(),
-  })
-  .transform(
-    (r): AssetRecord => ({
-      id: r.id,
-      packId: r.pack_id,
-      category: r.category,
-      relPath: r.rel_path,
-      absPath: r.abs_path,
-      sizeBytes: r.size_bytes,
-      mtimeMs: r.mtime_ms,
-      contentHash: r.content_hash,
-      pdfSubtype: r.pdf_subtype,
-      summary: r.summary,
-      origin: r.origin,
-    }),
-  );
-
-const SymbolRowSchema = z
-  .object({
-    id: z.number().int(),
-    pack_id: PackIdSchema,
-    asset_id: z.number().int(),
-    name: z.string(),
-    kind: SymbolKindSchema,
-    peripheral: z.string().nullable(),
-    signature: z.string(),
-    doc_comment: z.string().nullable(),
-    body_preview: z.string().nullable(),
-    rel_path: z.string(),
-    start_line: z.number().int(),
-    end_line: z.number().int(),
-  })
-  .transform(
-    (r): SymbolRecord => ({
-      id: r.id,
-      packId: r.pack_id,
-      assetId: r.asset_id,
-      name: r.name,
-      kind: r.kind,
-      peripheral: r.peripheral,
-      signature: r.signature,
-      docComment: r.doc_comment,
-      bodyPreview: r.body_preview,
-      relPath: r.rel_path,
-      startLine: r.start_line,
-      endLine: r.end_line,
-    }),
-  );
+const MIGRATION_V2_SQL = `
+CREATE VIRTUAL TABLE IF NOT EXISTS code_fts USING fts5(
+  content,
+  asset_id UNINDEXED,
+  pack_id UNINDEXED,
+  category UNINDEXED,
+  tokenize='trigram'
+);
+`;
 
 const RegisterFieldsArraySchema = z.array(RegisterFieldSchema);
 const StringArraySchema = z.array(z.string());
 
-const RegisterRowSchema = z
-  .object({
-    id: z.number().int(),
-    pack_id: PackIdSchema,
-    asset_id: z.number().int(),
-    peripheral: z.string(),
-    register_name: z.string(),
-    address_offset: z.string(),
-    reset_value: z.string().nullable(),
-    size_bits: z.number().int().nullable(),
-    access: z.string().nullable(),
-    description: z.string().nullable(),
-    fields_json: z.string(),
-  })
-  .transform((r): RegisterRecord => {
-    const parsedFields: unknown = JSON.parse(r.fields_json);
-    return {
-      id: r.id,
-      packId: r.pack_id,
-      assetId: r.asset_id,
-      peripheral: r.peripheral,
-      registerName: r.register_name,
-      addressOffset: r.address_offset,
-      resetValue: r.reset_value,
-      sizeBits: r.size_bits,
-      access: r.access,
-      description: r.description,
-      fields: RegisterFieldsArraySchema.parse(parsedFields),
-    };
-  });
+type SqlRow = Record<string, SQLOutputValue>;
 
-const ExampleRowSchema = z
-  .object({
-    id: z.number().int(),
-    pack_id: PackIdSchema,
-    name: z.string(),
-    rel_dir: z.string(),
-    peripheral: z.string().nullable(),
-    summary: z.string(),
-    key_files_json: z.string(),
-    tags_json: z.string(),
-  })
-  .transform((r): ExampleRecord => {
-    const parsedKeyFiles: unknown = JSON.parse(r.key_files_json);
-    const parsedTags: unknown = JSON.parse(r.tags_json);
-    return {
-      id: r.id,
-      packId: r.pack_id,
-      name: r.name,
-      relDir: r.rel_dir,
-      peripheral: r.peripheral,
-      summary: r.summary,
-      keyFiles: StringArraySchema.parse(parsedKeyFiles),
-      tags: StringArraySchema.parse(parsedTags),
-    };
-  });
+function decodeAssetRow(r: SqlRow): AssetRecord {
+  return {
+    id: r.id as number,
+    packId: r.pack_id as PackId,
+    category: r.category as AssetCategory,
+    relPath: r.rel_path as string,
+    absPath: r.abs_path as string,
+    sizeBytes: r.size_bytes as number,
+    mtimeMs: r.mtime_ms as number,
+    contentHash: r.content_hash as string,
+    pdfSubtype: (r.pdf_subtype as PdfSubtype | null) ?? null,
+    summary: (r.summary as string | null) ?? null,
+    origin: r.origin as string,
+  };
+}
 
-const NoteSectionRowSchema = z
-  .object({
-    id: z.number().int(),
-    pack_id: PackIdSchema,
-    asset_id: z.number().int(),
-    rel_path: z.string(),
-    heading: z.string(),
-    level: z.number().int(),
-    content: z.string(),
-    start_line: z.number().int(),
-    end_line: z.number().int(),
-  })
-  .transform(
-    (r): NoteSectionRecord => ({
-      id: r.id,
-      packId: r.pack_id,
-      assetId: r.asset_id,
-      relPath: r.rel_path,
-      heading: r.heading,
-      level: r.level,
-      content: r.content,
-      startLine: r.start_line,
-      endLine: r.end_line,
-    }),
-  );
+function decodeSymbolRow(r: SqlRow): SymbolRecord {
+  return {
+    id: r.id as number,
+    packId: r.pack_id as PackId,
+    assetId: r.asset_id as number,
+    name: r.name as string,
+    kind: r.kind as SymbolKind,
+    peripheral: (r.peripheral as string | null) ?? null,
+    signature: r.signature as string,
+    docComment: (r.doc_comment as string | null) ?? null,
+    bodyPreview: (r.body_preview as string | null) ?? null,
+    relPath: r.rel_path as string,
+    startLine: r.start_line as number,
+    endLine: r.end_line as number,
+  };
+}
 
-const PackCountRowSchema = z.object({
-  pack_id: z.string(),
-  cnt: z.number().int(),
-});
+function decodeRegisterRow(r: SqlRow): RegisterRecord {
+  return {
+    id: r.id as number,
+    packId: r.pack_id as PackId,
+    assetId: r.asset_id as number,
+    peripheral: r.peripheral as string,
+    registerName: r.register_name as string,
+    addressOffset: r.address_offset as string,
+    resetValue: (r.reset_value as string | null) ?? null,
+    sizeBits: (r.size_bits as number | null) ?? null,
+    access: (r.access as string | null) ?? null,
+    description: (r.description as string | null) ?? null,
+    fields: JSON.parse(r.fields_json as string) as RegisterField[],
+  };
+}
 
-const RegisterPeripheralRowSchema = z
-  .object({
-    pack_id: PackIdSchema,
-    peripheral: z.string(),
-    cnt: z.number().int(),
-  })
-  .transform((r) => ({
-    packId: r.pack_id,
-    peripheral: r.peripheral,
-    registerCount: r.cnt,
-  }));
+function decodeExampleRow(r: SqlRow): ExampleRecord {
+  return {
+    id: r.id as number,
+    packId: r.pack_id as PackId,
+    name: r.name as string,
+    relDir: r.rel_dir as string,
+    peripheral: (r.peripheral as string | null) ?? null,
+    summary: r.summary as string,
+    keyFiles: JSON.parse(r.key_files_json as string) as string[],
+    tags: JSON.parse(r.tags_json as string) as string[],
+  };
+}
 
-const DistinctPeripheralRowSchema = z.object({
-  peripheral: z.string(),
-});
-
-const AssetChildCountRowSchema = z.object({
-  asset_id: z.number().int(),
-  cnt: z.number().int(),
-});
+function decodeNoteSectionRow(r: SqlRow): NoteSectionRecord {
+  return {
+    id: r.id as number,
+    packId: r.pack_id as PackId,
+    assetId: r.asset_id as number,
+    relPath: r.rel_path as string,
+    heading: r.heading as string,
+    level: r.level as number,
+    content: r.content as string,
+    startLine: r.start_line as number,
+    endLine: r.end_line as number,
+  };
+}
 
 export interface AssetIndexCounts {
   symbols: number;
@@ -501,6 +418,9 @@ function packFilterClause(
 
 export class VaultDb {
   private readonly db: DatabaseSync;
+  private readonly stmtCache = new Map<string, StatementSync>();
+  private txDepth = 0;
+  private writeVersion = 0;
 
   constructor(dbPath: string) {
     if (dbPath !== ":memory:") {
@@ -513,6 +433,8 @@ export class VaultDb {
     this.db.exec("PRAGMA journal_mode = WAL;");
     this.db.exec("PRAGMA foreign_keys = ON;");
     this.db.exec("PRAGMA synchronous = NORMAL;");
+    this.db.exec("PRAGMA cache_size = -16000;");
+    this.db.exec("PRAGMA temp_store = MEMORY;");
     this.migrate();
   }
 
@@ -520,7 +442,17 @@ export class VaultDb {
     return sanitizeFtsQuery(raw);
   }
 
+  private prepare(sql: string): StatementSync {
+    let stmt = this.stmtCache.get(sql);
+    if (!stmt) {
+      stmt = this.db.prepare(sql);
+      this.stmtCache.set(sql, stmt);
+    }
+    return stmt;
+  }
+
   close(): void {
+    this.stmtCache.clear();
     this.db.close();
   }
 
@@ -548,8 +480,13 @@ export class VaultDb {
       );
     }
 
-    this.inTransaction(() => {
-      this.db.exec(MIGRATION_V1_SQL);
+    this.runInTransaction(() => {
+      if (currentVersion < 1) {
+        this.db.exec(MIGRATION_V1_SQL);
+      }
+      if (currentVersion < 2) {
+        this.db.exec(MIGRATION_V2_SQL);
+      }
       this.db
         .prepare(
           "INSERT INTO schema_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -558,8 +495,18 @@ export class VaultDb {
     });
   }
 
-  private inTransaction<T>(fn: () => T): T {
+  runInTransaction<T>(fn: () => T): T {
+    if (this.txDepth > 0) {
+      this.txDepth += 1;
+      try {
+        return fn();
+      } finally {
+        this.txDepth -= 1;
+      }
+    }
+
     this.db.exec("BEGIN IMMEDIATE");
+    this.txDepth = 1;
     try {
       const result = fn();
       this.db.exec("COMMIT");
@@ -570,6 +517,8 @@ export class VaultDb {
       } catch {
       }
       throw err;
+    } finally {
+      this.txDepth -= 1;
     }
   }
 
@@ -581,66 +530,122 @@ export class VaultDb {
         ? PdfSubtypeSchema.parse(input.pdfSubtype)
         : null;
 
-    const row = this.db
-      .prepare(
-        `INSERT INTO assets (
-          pack_id, category, rel_path, abs_path, size_bytes, mtime_ms, content_hash, pdf_subtype, summary, origin
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(pack_id, rel_path) DO UPDATE SET
-          category = excluded.category,
-          abs_path = excluded.abs_path,
-          size_bytes = excluded.size_bytes,
-          mtime_ms = excluded.mtime_ms,
-          content_hash = excluded.content_hash,
-          pdf_subtype = excluded.pdf_subtype,
-          summary = excluded.summary,
-          origin = excluded.origin
-        RETURNING *`,
-      )
-      .get(
-        packId,
-        category,
-        input.relPath,
-        input.absPath,
-        input.sizeBytes,
-        input.mtimeMs,
-        input.contentHash,
-        pdfSubtype,
-        input.summary ?? null,
-        input.origin,
-      );
+    const row = this.prepare(
+      `INSERT INTO assets (
+        pack_id, category, rel_path, abs_path, size_bytes, mtime_ms, content_hash, pdf_subtype, summary, origin
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(pack_id, rel_path) DO UPDATE SET
+        category = excluded.category,
+        abs_path = excluded.abs_path,
+        size_bytes = excluded.size_bytes,
+        mtime_ms = excluded.mtime_ms,
+        content_hash = excluded.content_hash,
+        pdf_subtype = excluded.pdf_subtype,
+        summary = excluded.summary,
+        origin = excluded.origin
+      RETURNING *`,
+    ).get(
+      packId,
+      category,
+      input.relPath,
+      input.absPath,
+      input.sizeBytes,
+      input.mtimeMs,
+      input.contentHash,
+      pdfSubtype,
+      input.summary ?? null,
+      input.origin,
+    );
 
-    return AssetRowSchema.parse(row);
+    if (!row) {
+      throw new Error(`Failed to upsert asset "${packId}:${input.relPath}"`);
+    }
+    this.writeVersion += 1;
+    return decodeAssetRow(row);
+  }
+
+  getChangeVersion(): string {
+    const row = this.prepare("PRAGMA data_version").get();
+    const dataVersion =
+      row && typeof row.data_version === "number" ? row.data_version : 0;
+    return `${dataVersion}:${this.writeVersion}`;
   }
 
   getAssetById(assetId: number): AssetRecord | null {
-    const row = this.db.prepare("SELECT * FROM assets WHERE id = ?").get(assetId);
-    return row ? AssetRowSchema.parse(row) : null;
+    const row = this.prepare("SELECT * FROM assets WHERE id = ?").get(assetId);
+    return row ? decodeAssetRow(row) : null;
+  }
+
+  getAssetsByIds(ids: number[]): AssetRecord[] {
+    if (ids.length === 0) {
+      return [];
+    }
+    const uniqueIds = Array.from(new Set(ids));
+    if (uniqueIds.length === 1) {
+      const row = this.prepare("SELECT * FROM assets WHERE id = ?").get(uniqueIds[0]!);
+      return row ? [decodeAssetRow(row)] : [];
+    }
+    const CHUNK_SIZE = 900;
+    if (uniqueIds.length <= CHUNK_SIZE) {
+      const placeholders = uniqueIds.map(() => "?").join(", ");
+      const rows = this.db
+        .prepare(
+          `SELECT * FROM assets WHERE id IN (${placeholders}) ORDER BY pack_id ASC, rel_path ASC`,
+        )
+        .all(...uniqueIds);
+      return rows.map((row) => decodeAssetRow(row));
+    }
+    const out: AssetRecord[] = [];
+    for (let i = 0; i < uniqueIds.length; i += CHUNK_SIZE) {
+      const chunk = uniqueIds.slice(i, i + CHUNK_SIZE);
+      const placeholders = chunk.map(() => "?").join(", ");
+      const rows = this.db
+        .prepare(`SELECT * FROM assets WHERE id IN (${placeholders})`)
+        .all(...chunk);
+      for (const row of rows) {
+        out.push(decodeAssetRow(row));
+      }
+    }
+    out.sort((a, b) => {
+      if (a.packId !== b.packId) {
+        return a.packId < b.packId ? -1 : 1;
+      }
+      if (a.relPath !== b.relPath) {
+        return a.relPath < b.relPath ? -1 : 1;
+      }
+      return 0;
+    });
+    return out;
   }
 
   getAssetByPath(packId: string, relPath: string): AssetRecord | null {
     const validPackId = PackIdSchema.parse(packId);
-    const row = this.db
-      .prepare("SELECT * FROM assets WHERE pack_id = ? AND rel_path = ?")
-      .get(validPackId, relPath);
-    return row ? AssetRowSchema.parse(row) : null;
+    const row = this.prepare("SELECT * FROM assets WHERE pack_id = ? AND rel_path = ?").get(
+      validPackId,
+      relPath,
+    );
+    return row ? decodeAssetRow(row) : null;
   }
 
   deleteAssetById(assetId: number): boolean {
-    const res = this.db.prepare("DELETE FROM assets WHERE id = ?").run(assetId);
-    return Number(res.changes) > 0;
+    return this.runInTransaction(() => {
+      this.prepare("DELETE FROM code_fts WHERE rowid = ?").run(assetId);
+      const res = this.prepare("DELETE FROM assets WHERE id = ?").run(assetId);
+      this.writeVersion += 1;
+      return Number(res.changes) > 0;
+    });
   }
 
   deletePackData(packId: string): { assetsDeleted: number; examplesDeleted: number } {
     const validPackId = PackIdSchema.parse(packId);
-    return this.inTransaction(() => {
-      const assetsRes = this.db.prepare("DELETE FROM assets WHERE pack_id = ?").run(validPackId);
-      const examplesRes = this.db
-        .prepare("DELETE FROM examples WHERE pack_id = ?")
-        .run(validPackId);
-      this.db.prepare("DELETE FROM symbols WHERE pack_id = ?").run(validPackId);
-      this.db.prepare("DELETE FROM registers WHERE pack_id = ?").run(validPackId);
-      this.db.prepare("DELETE FROM note_sections WHERE pack_id = ?").run(validPackId);
+    return this.runInTransaction(() => {
+      this.prepare("DELETE FROM code_fts WHERE pack_id = ?").run(validPackId);
+      const assetsRes = this.prepare("DELETE FROM assets WHERE pack_id = ?").run(validPackId);
+      const examplesRes = this.prepare("DELETE FROM examples WHERE pack_id = ?").run(validPackId);
+      this.prepare("DELETE FROM symbols WHERE pack_id = ?").run(validPackId);
+      this.prepare("DELETE FROM registers WHERE pack_id = ?").run(validPackId);
+      this.prepare("DELETE FROM note_sections WHERE pack_id = ?").run(validPackId);
+      this.writeVersion += 1;
       return {
         assetsDeleted: Number(assetsRes.changes),
         examplesDeleted: Number(examplesRes.changes),
@@ -665,10 +670,74 @@ export class VaultDb {
     }
 
     const whereSql = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
-    const rows = this.db
-      .prepare(`SELECT * FROM assets ${whereSql} ORDER BY pack_id ASC, rel_path ASC`)
-      .all(...params);
-    return rows.map((row) => AssetRowSchema.parse(row));
+    const rows = this.prepare(
+      `SELECT * FROM assets ${whereSql} ORDER BY pack_id ASC, rel_path ASC`,
+    ).all(...params);
+    return rows.map((row) => decodeAssetRow(row));
+  }
+
+  countLargeCodeAssets(opts: {
+    packIds?: string[];
+    categories: AssetCategory[];
+    minSizeExclusive: number;
+  }): number {
+    if (opts.categories.length === 0) {
+      return 0;
+    }
+    const filter = packFilterClause("pack_id", opts.packIds);
+    if (!filter) {
+      return 0;
+    }
+
+    const conditions: string[] = [];
+    const params: SQLInputValue[] = [];
+    if (filter.clause) {
+      conditions.push(filter.clause);
+      params.push(...filter.params);
+    }
+    const catPlaceholders = opts.categories.map(() => "?").join(", ");
+    conditions.push(`category IN (${catPlaceholders})`);
+    for (const cat of opts.categories) {
+      params.push(AssetCategorySchema.parse(cat));
+    }
+    conditions.push("size_bytes > ?");
+    params.push(opts.minSizeExclusive);
+
+    const row = this.prepare(
+      `SELECT COUNT(*) AS cnt FROM assets WHERE ${conditions.join(" AND ")}`,
+    ).get(...params);
+    return row ? (row.cnt as number) : 0;
+  }
+
+  listPackIdsWithCodeAssetsMaxSize(opts: {
+    packIds?: string[];
+    categories: AssetCategory[];
+    maxSizeInclusive: number;
+  }): string[] {
+    if (opts.categories.length === 0) {
+      return [];
+    }
+    if (opts.packIds && opts.packIds.length === 0) {
+      return [];
+    }
+    const categories = opts.categories.map((cat) => AssetCategorySchema.parse(cat));
+    const catPlaceholders = categories.map(() => "?").join(", ");
+    if (opts.packIds) {
+      const out: string[] = [];
+      const stmt = this.prepare(
+        `SELECT 1 AS hit FROM assets WHERE pack_id = ? AND category IN (${catPlaceholders}) AND size_bytes <= ? LIMIT 1`,
+      );
+      for (const packId of new Set(opts.packIds)) {
+        if (stmt.get(packId, ...categories, opts.maxSizeInclusive) !== undefined) {
+          out.push(packId);
+        }
+      }
+      return out;
+    }
+    const rows = this.prepare(
+      `SELECT DISTINCT pack_id FROM assets WHERE category IN (${catPlaceholders}) AND size_bytes <= ?`,
+    ).all(...categories, opts.maxSizeInclusive);
+    return rows.map((row) => row.pack_id as string);
   }
 
   listPackAssetCounts(packId: string): Record<number, AssetIndexCounts> {
@@ -687,12 +756,11 @@ export class VaultDb {
       table: "symbols" | "registers" | "note_sections",
       field: keyof AssetIndexCounts,
     ): void => {
-      const rows = this.db
-        .prepare(`SELECT asset_id, COUNT(*) AS cnt FROM ${table} WHERE pack_id = ? GROUP BY asset_id`)
-        .all(validPackId);
+      const rows = this.prepare(
+        `SELECT asset_id, COUNT(*) AS cnt FROM ${table} WHERE pack_id = ? GROUP BY asset_id`,
+      ).all(validPackId);
       for (const rawRow of rows) {
-        const row = AssetChildCountRowSchema.parse(rawRow);
-        ensure(row.asset_id)[field] = row.cnt;
+        ensure(rawRow.asset_id as number)[field] = rawRow.cnt as number;
       }
     };
 
@@ -704,33 +772,33 @@ export class VaultDb {
 
   listSymbolsByAsset(assetId: number, limit = 500): SymbolRecord[] {
     const safeLimit = Math.max(1, Math.min(2000, Math.floor(limit)));
-    const rows = this.db
-      .prepare("SELECT * FROM symbols WHERE asset_id = ? ORDER BY start_line ASC, id ASC LIMIT ?")
-      .all(assetId, safeLimit);
-    return rows.map((row) => SymbolRowSchema.parse(row));
+    const rows = this.prepare(
+      "SELECT * FROM symbols WHERE asset_id = ? ORDER BY start_line ASC, id ASC LIMIT ?",
+    ).all(assetId, safeLimit);
+    return rows.map((row) => decodeSymbolRow(row));
   }
 
   listRegistersByAsset(assetId: number, limit = 500): RegisterRecord[] {
     const safeLimit = Math.max(1, Math.min(2000, Math.floor(limit)));
-    const rows = this.db
-      .prepare("SELECT * FROM registers WHERE asset_id = ? ORDER BY peripheral ASC, id ASC LIMIT ?")
-      .all(assetId, safeLimit);
-    return rows.map((row) => RegisterRowSchema.parse(row));
+    const rows = this.prepare(
+      "SELECT * FROM registers WHERE asset_id = ? ORDER BY peripheral ASC, id ASC LIMIT ?",
+    ).all(assetId, safeLimit);
+    return rows.map((row) => decodeRegisterRow(row));
   }
 
   listNoteSectionsByAsset(assetId: number, limit = 500): NoteSectionRecord[] {
     const safeLimit = Math.max(1, Math.min(2000, Math.floor(limit)));
-    const rows = this.db
-      .prepare("SELECT * FROM note_sections WHERE asset_id = ? ORDER BY start_line ASC, id ASC LIMIT ?")
-      .all(assetId, safeLimit);
-    return rows.map((row) => NoteSectionRowSchema.parse(row));
+    const rows = this.prepare(
+      "SELECT * FROM note_sections WHERE asset_id = ? ORDER BY start_line ASC, id ASC LIMIT ?",
+    ).all(assetId, safeLimit);
+    return rows.map((row) => decodeNoteSectionRow(row));
   }
 
   replaceSymbolsForAsset(assetId: number, packId: string, symbols: SymbolInput[]): number {
     const validPackId = PackIdSchema.parse(packId);
-    return this.inTransaction(() => {
-      this.db.prepare("DELETE FROM symbols WHERE asset_id = ?").run(assetId);
-      const insertStmt = this.db.prepare(
+    return this.runInTransaction(() => {
+      this.prepare("DELETE FROM symbols WHERE asset_id = ?").run(assetId);
+      const insertStmt = this.prepare(
         `INSERT INTO symbols (
           pack_id, asset_id, name, kind, peripheral, signature, doc_comment, body_preview, rel_path, start_line, end_line
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -751,6 +819,7 @@ export class VaultDb {
           sym.endLine,
         );
       }
+      this.writeVersion += 1;
       return symbols.length;
     });
   }
@@ -761,9 +830,9 @@ export class VaultDb {
     registers: RegisterInput[],
   ): number {
     const validPackId = PackIdSchema.parse(packId);
-    return this.inTransaction(() => {
-      this.db.prepare("DELETE FROM registers WHERE asset_id = ?").run(assetId);
-      const insertStmt = this.db.prepare(
+    return this.runInTransaction(() => {
+      this.prepare("DELETE FROM registers WHERE asset_id = ?").run(assetId);
+      const insertStmt = this.prepare(
         `INSERT INTO registers (
           pack_id, asset_id, peripheral, register_name, address_offset, reset_value, size_bits, access, description, fields_json
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -783,6 +852,7 @@ export class VaultDb {
           JSON.stringify(fields),
         );
       }
+      this.writeVersion += 1;
       return registers.length;
     });
   }
@@ -792,36 +862,47 @@ export class VaultDb {
     const keyFiles = StringArraySchema.parse(input.keyFiles);
     const tags = StringArraySchema.parse(input.tags);
 
-    const row = this.db
-      .prepare(
-        `INSERT INTO examples (
-          pack_id, name, rel_dir, peripheral, summary, key_files_json, tags_json
-        ) VALUES (?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(pack_id, rel_dir) DO UPDATE SET
-          name = excluded.name,
-          peripheral = excluded.peripheral,
-          summary = excluded.summary,
-          key_files_json = excluded.key_files_json,
-          tags_json = excluded.tags_json
-        RETURNING *`,
-      )
-      .get(
-        packId,
-        input.name,
-        input.relDir,
-        input.peripheral ?? null,
-        input.summary,
-        JSON.stringify(keyFiles),
-        JSON.stringify(tags),
-      );
+    const row = this.prepare(
+      `INSERT INTO examples (
+        pack_id, name, rel_dir, peripheral, summary, key_files_json, tags_json
+      ) VALUES (?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(pack_id, rel_dir) DO UPDATE SET
+        name = excluded.name,
+        peripheral = excluded.peripheral,
+        summary = excluded.summary,
+        key_files_json = excluded.key_files_json,
+        tags_json = excluded.tags_json
+      RETURNING *`,
+    ).get(
+      packId,
+      input.name,
+      input.relDir,
+      input.peripheral ?? null,
+      input.summary,
+      JSON.stringify(keyFiles),
+      JSON.stringify(tags),
+    );
 
-    return ExampleRowSchema.parse(row);
+    if (!row) {
+      throw new Error(`Failed to upsert example "${packId}:${input.relDir}"`);
+    }
+    this.writeVersion += 1;
+    return decodeExampleRow(row);
   }
 
   deleteExamplesForPack(packId: string): number {
     const validPackId = PackIdSchema.parse(packId);
-    const res = this.db.prepare("DELETE FROM examples WHERE pack_id = ?").run(validPackId);
+    const res = this.prepare("DELETE FROM examples WHERE pack_id = ?").run(validPackId);
+    this.writeVersion += 1;
     return Number(res.changes);
+  }
+
+  countExamplesForPack(packId: string): number {
+    const validPackId = PackIdSchema.parse(packId);
+    const row = this.prepare("SELECT COUNT(*) AS cnt FROM examples WHERE pack_id = ?").get(
+      validPackId,
+    );
+    return row ? (row.cnt as number) : 0;
   }
 
   replaceNoteSectionsForAsset(
@@ -830,9 +911,9 @@ export class VaultDb {
     sections: NoteSectionInput[],
   ): number {
     const validPackId = PackIdSchema.parse(packId);
-    return this.inTransaction(() => {
-      this.db.prepare("DELETE FROM note_sections WHERE asset_id = ?").run(assetId);
-      const insertStmt = this.db.prepare(
+    return this.runInTransaction(() => {
+      this.prepare("DELETE FROM note_sections WHERE asset_id = ?").run(assetId);
+      const insertStmt = this.prepare(
         `INSERT INTO note_sections (
           pack_id, asset_id, rel_path, heading, level, content, start_line, end_line
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -849,8 +930,88 @@ export class VaultDb {
           sec.endLine,
         );
       }
+      this.writeVersion += 1;
       return sections.length;
     });
+  }
+
+  replaceCodeContentForAsset(
+    assetId: number,
+    packId: string,
+    category: AssetCategory,
+    content: string,
+  ): void {
+    const validPackId = PackIdSchema.parse(packId);
+    const validCategory = AssetCategorySchema.parse(category);
+    this.runInTransaction(() => {
+      this.prepare("DELETE FROM code_fts WHERE rowid = ?").run(assetId);
+      this.prepare(
+        "INSERT INTO code_fts(rowid, content, asset_id, pack_id, category) VALUES (?, ?, ?, ?, ?)",
+      ).run(assetId, content, assetId, validPackId, validCategory);
+      this.writeVersion += 1;
+    });
+  }
+
+  deleteCodeContentForAsset(assetId: number): void {
+    this.prepare("DELETE FROM code_fts WHERE rowid = ?").run(assetId);
+    this.writeVersion += 1;
+  }
+
+  hasAnyCodeFts(packIds?: string[]): boolean {
+    const filter = packFilterClause("pack_id", packIds);
+    if (!filter) {
+      return false;
+    }
+    const whereSql = filter.clause ? `WHERE ${filter.clause}` : "";
+    const row = this.prepare(`SELECT 1 AS hit FROM code_fts ${whereSql} LIMIT 1`).get(
+      ...filter.params,
+    );
+    return row !== undefined;
+  }
+
+  searchCodeCandidateAssetIds(opts: {
+    ftsQuery: string;
+    packIds?: string[];
+    categories?: AssetCategory[];
+    limit?: number;
+  }): number[] {
+    const ftsQuery = opts.ftsQuery.trim();
+    if (!ftsQuery) {
+      return [];
+    }
+    const filter = packFilterClause("pack_id", opts.packIds);
+    if (!filter) {
+      return [];
+    }
+
+    const conditions = ["code_fts MATCH ?"];
+    const params: SQLInputValue[] = [ftsQuery];
+
+    if (filter.clause) {
+      conditions.push(filter.clause);
+      params.push(...filter.params);
+    }
+    if (opts.categories !== undefined) {
+      if (opts.categories.length === 0) {
+        return [];
+      }
+      const placeholders = opts.categories.map(() => "?").join(", ");
+      conditions.push(`category IN (${placeholders})`);
+      for (const cat of opts.categories) {
+        params.push(AssetCategorySchema.parse(cat));
+      }
+    }
+
+    let limitSql = "";
+    if (opts.limit !== undefined) {
+      limitSql = " LIMIT ?";
+      params.push(Math.max(1, Math.floor(opts.limit)));
+    }
+
+    const rows = this.prepare(
+      `SELECT asset_id FROM code_fts WHERE ${conditions.join(" AND ")}${limitSql}`,
+    ).all(...params);
+    return rows.map((row) => row.asset_id as number);
   }
 
   searchSymbols(opts: {
@@ -886,16 +1047,14 @@ export class VaultDb {
     }
 
     params.push(clampLimit(opts.limit));
-    const rows = this.db
-      .prepare(
-        `SELECT s.* FROM symbols_fts
-         JOIN symbols s ON s.id = symbols_fts.rowid
-         WHERE ${conditions.join(" AND ")}
-         ORDER BY bm25(symbols_fts), s.id ASC
-         LIMIT ?`,
-      )
-      .all(...params);
-    return rows.map((row) => SymbolRowSchema.parse(row));
+    const rows = this.prepare(
+      `SELECT s.* FROM symbols_fts
+       JOIN symbols s ON s.id = symbols_fts.rowid
+       WHERE ${conditions.join(" AND ")}
+       ORDER BY bm25(symbols_fts), s.id ASC
+       LIMIT ?`,
+    ).all(...params);
+    return rows.map((row) => decodeSymbolRow(row));
   }
 
   findSymbolsExact(opts: {
@@ -933,15 +1092,13 @@ export class VaultDb {
     }
 
     params.push(lower, clampLimit(opts.limit));
-    const rows = this.db
-      .prepare(
-        `SELECT * FROM symbols
-         WHERE ${conditions.join(" AND ")}
-         ORDER BY CASE WHEN LOWER(name) = ? THEN 0 ELSE 1 END, LENGTH(name) ASC, name ASC, id ASC
-         LIMIT ?`,
-      )
-      .all(...params);
-    return rows.map((row) => SymbolRowSchema.parse(row));
+    const rows = this.prepare(
+      `SELECT * FROM symbols
+       WHERE ${conditions.join(" AND ")}
+       ORDER BY CASE WHEN LOWER(name) = ? THEN 0 ELSE 1 END, LENGTH(name) ASC, name ASC, id ASC
+       LIMIT ?`,
+    ).all(...params);
+    return rows.map((row) => decodeSymbolRow(row));
   }
 
   listRegisterPeripherals(
@@ -952,16 +1109,18 @@ export class VaultDb {
       return [];
     }
     const whereSql = filter.clause ? `WHERE ${filter.clause}` : "";
-    const rows = this.db
-      .prepare(
-        `SELECT pack_id, peripheral, COUNT(*) AS cnt
-         FROM registers
-         ${whereSql}
-         GROUP BY pack_id, peripheral
-         ORDER BY pack_id ASC, peripheral ASC`,
-      )
-      .all(...filter.params);
-    return rows.map((row) => RegisterPeripheralRowSchema.parse(row));
+    const rows = this.prepare(
+      `SELECT pack_id, peripheral, COUNT(*) AS cnt
+       FROM registers
+       ${whereSql}
+       GROUP BY pack_id, peripheral
+       ORDER BY pack_id ASC, peripheral ASC`,
+    ).all(...filter.params);
+    return rows.map((row) => ({
+      packId: row.pack_id as PackId,
+      peripheral: row.peripheral as string,
+      registerCount: row.cnt as number,
+    }));
   }
 
   listRegistersForPeripheral(opts: {
@@ -992,15 +1151,13 @@ export class VaultDb {
     }
 
     params.push(clampLimit(opts.limit));
-    const rows = this.db
-      .prepare(
-        `SELECT * FROM registers
-         WHERE ${conditions.join(" AND ")}
-         ORDER BY pack_id ASC, id ASC
-         LIMIT ?`,
-      )
-      .all(...params);
-    return rows.map((row) => RegisterRowSchema.parse(row));
+    const rows = this.prepare(
+      `SELECT * FROM registers
+       WHERE ${conditions.join(" AND ")}
+       ORDER BY pack_id ASC, id ASC
+       LIMIT ?`,
+    ).all(...params);
+    return rows.map((row) => decodeRegisterRow(row));
   }
 
   listExamples(opts?: {
@@ -1027,15 +1184,13 @@ export class VaultDb {
 
     const whereSql = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
     params.push(clampLimit(opts?.limit));
-    const rows = this.db
-      .prepare(
-        `SELECT * FROM examples
-         ${whereSql}
-         ORDER BY pack_id ASC, name ASC, id ASC
-         LIMIT ?`,
-      )
-      .all(...params);
-    return rows.map((row) => ExampleRowSchema.parse(row));
+    const rows = this.prepare(
+      `SELECT * FROM examples
+       ${whereSql}
+       ORDER BY pack_id ASC, name ASC, id ASC
+       LIMIT ?`,
+    ).all(...params);
+    return rows.map((row) => decodeExampleRow(row));
   }
 
   listNoteSections(opts?: { packIds?: string[]; limit?: number }): NoteSectionRecord[] {
@@ -1046,15 +1201,13 @@ export class VaultDb {
 
     const whereSql = filter.clause ? `WHERE ${filter.clause}` : "";
     const params: SQLInputValue[] = [...filter.params, clampLimit(opts?.limit)];
-    const rows = this.db
-      .prepare(
-        `SELECT * FROM note_sections
-         ${whereSql}
-         ORDER BY pack_id ASC, rel_path ASC, start_line ASC, id ASC
-         LIMIT ?`,
-      )
-      .all(...params);
-    return rows.map((row) => NoteSectionRowSchema.parse(row));
+    const rows = this.prepare(
+      `SELECT * FROM note_sections
+       ${whereSql}
+       ORDER BY pack_id ASC, rel_path ASC, start_line ASC, id ASC
+       LIMIT ?`,
+    ).all(...params);
+    return rows.map((row) => decodeNoteSectionRow(row));
   }
 
   listDistinctPeripherals(packIds?: string[]): string[] {
@@ -1065,19 +1218,17 @@ export class VaultDb {
 
     const andPack = filter.clause ? `AND ${filter.clause}` : "";
     const params: SQLInputValue[] = [...filter.params, ...filter.params, ...filter.params];
-    const rows = this.db
-      .prepare(
-        `SELECT DISTINCT peripheral FROM (
-           SELECT peripheral FROM symbols WHERE peripheral IS NOT NULL AND TRIM(peripheral) != '' ${andPack}
-           UNION
-           SELECT peripheral FROM registers WHERE peripheral IS NOT NULL AND TRIM(peripheral) != '' ${andPack}
-           UNION
-           SELECT peripheral FROM examples WHERE peripheral IS NOT NULL AND TRIM(peripheral) != '' ${andPack}
-         )
-         ORDER BY peripheral ASC`,
-      )
-      .all(...params);
-    return rows.map((row) => DistinctPeripheralRowSchema.parse(row).peripheral);
+    const rows = this.prepare(
+      `SELECT DISTINCT peripheral FROM (
+         SELECT peripheral FROM symbols WHERE peripheral IS NOT NULL AND TRIM(peripheral) != '' ${andPack}
+         UNION
+         SELECT peripheral FROM registers WHERE peripheral IS NOT NULL AND TRIM(peripheral) != '' ${andPack}
+         UNION
+         SELECT peripheral FROM examples WHERE peripheral IS NOT NULL AND TRIM(peripheral) != '' ${andPack}
+       )
+       ORDER BY peripheral ASC`,
+    ).all(...params);
+    return rows.map((row) => row.peripheral as string);
   }
 
   searchRegisters(opts: {
@@ -1108,16 +1259,14 @@ export class VaultDb {
     }
 
     params.push(clampLimit(opts.limit));
-    const rows = this.db
-      .prepare(
-        `SELECT r.* FROM registers_fts
-         JOIN registers r ON r.id = registers_fts.rowid
-         WHERE ${conditions.join(" AND ")}
-         ORDER BY bm25(registers_fts), r.id ASC
-         LIMIT ?`,
-      )
-      .all(...params);
-    return rows.map((row) => RegisterRowSchema.parse(row));
+    const rows = this.prepare(
+      `SELECT r.* FROM registers_fts
+       JOIN registers r ON r.id = registers_fts.rowid
+       WHERE ${conditions.join(" AND ")}
+       ORDER BY bm25(registers_fts), r.id ASC
+       LIMIT ?`,
+    ).all(...params);
+    return rows.map((row) => decodeRegisterRow(row));
   }
 
   searchExamples(opts: {
@@ -1148,16 +1297,14 @@ export class VaultDb {
     }
 
     params.push(clampLimit(opts.limit));
-    const rows = this.db
-      .prepare(
-        `SELECT e.* FROM examples_fts
-         JOIN examples e ON e.id = examples_fts.rowid
-         WHERE ${conditions.join(" AND ")}
-         ORDER BY bm25(examples_fts), e.id ASC
-         LIMIT ?`,
-      )
-      .all(...params);
-    return rows.map((row) => ExampleRowSchema.parse(row));
+    const rows = this.prepare(
+      `SELECT e.* FROM examples_fts
+       JOIN examples e ON e.id = examples_fts.rowid
+       WHERE ${conditions.join(" AND ")}
+       ORDER BY bm25(examples_fts), e.id ASC
+       LIMIT ?`,
+    ).all(...params);
+    return rows.map((row) => decodeExampleRow(row));
   }
 
   searchNoteSections(opts: {
@@ -1183,16 +1330,14 @@ export class VaultDb {
     }
 
     params.push(clampLimit(opts.limit));
-    const rows = this.db
-      .prepare(
-        `SELECT n.* FROM note_sections_fts
-         JOIN note_sections n ON n.id = note_sections_fts.rowid
-         WHERE ${conditions.join(" AND ")}
-         ORDER BY bm25(note_sections_fts), n.id ASC
-         LIMIT ?`,
-      )
-      .all(...params);
-    return rows.map((row) => NoteSectionRowSchema.parse(row));
+    const rows = this.prepare(
+      `SELECT n.* FROM note_sections_fts
+       JOIN note_sections n ON n.id = note_sections_fts.rowid
+       WHERE ${conditions.join(" AND ")}
+       ORDER BY bm25(note_sections_fts), n.id ASC
+       LIMIT ?`,
+    ).all(...params);
+    return rows.map((row) => decodeNoteSectionRow(row));
   }
 
   getStats(packIds?: string[]): VaultStats {
@@ -1224,13 +1369,14 @@ export class VaultDb {
       table: "assets" | "symbols" | "registers" | "examples" | "note_sections",
       field: keyof PackStats,
     ): void => {
-      const rows = this.db
-        .prepare(`SELECT pack_id, COUNT(*) AS cnt FROM ${table} ${whereSql} GROUP BY pack_id`)
-        .all(...filter.params);
+      const rows = this.prepare(
+        `SELECT pack_id, COUNT(*) AS cnt FROM ${table} ${whereSql} GROUP BY pack_id`,
+      ).all(...filter.params);
       for (const rawRow of rows) {
-        const row = PackCountRowSchema.parse(rawRow);
-        empty[field] += row.cnt;
-        ensurePack(row.pack_id)[field] = row.cnt;
+        const packId = rawRow.pack_id as string;
+        const cnt = rawRow.cnt as number;
+        empty[field] += cnt;
+        ensurePack(packId)[field] = cnt;
       }
     };
 
@@ -1249,6 +1395,7 @@ export class VaultDb {
       INSERT INTO registers_fts(registers_fts) VALUES ('integrity-check');
       INSERT INTO examples_fts(examples_fts) VALUES ('integrity-check');
       INSERT INTO note_sections_fts(note_sections_fts) VALUES ('integrity-check');
+      INSERT INTO code_fts(code_fts) VALUES ('integrity-check');
     `);
   }
 }

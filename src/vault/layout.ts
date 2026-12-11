@@ -164,6 +164,13 @@ export class VaultManager {
   readonly vaultDir: string;
   readonly manifestPath: string;
   readonly dbPath: string;
+  private layoutEnsured = false;
+  private manifestCache: {
+    mtimeMs: number;
+    size: number;
+    ino: number;
+    data: VaultManifest;
+  } | null = null;
 
   constructor(vaultDir?: string) {
     const rawDir =
@@ -177,6 +184,10 @@ export class VaultManager {
   }
 
   ensureLayout(): void {
+    if (this.layoutEnsured && fs.existsSync(this.manifestPath)) {
+      return;
+    }
+
     fs.mkdirSync(path.join(this.vaultDir, "shared", "chips"), { recursive: true });
     fs.mkdirSync(path.join(this.vaultDir, "shared", "components"), { recursive: true });
     fs.mkdirSync(path.join(this.vaultDir, "projects"), { recursive: true });
@@ -190,20 +201,48 @@ export class VaultManager {
         projects: {},
       };
       writeFileAtomic(this.manifestPath, YAML.stringify(empty));
+      this.manifestCache = null;
     }
+
+    this.layoutEnsured = true;
   }
 
   readManifest(): VaultManifest {
     this.ensureLayout();
+    const stat = fs.statSync(this.manifestPath);
+    if (
+      this.manifestCache &&
+      this.manifestCache.mtimeMs === stat.mtimeMs &&
+      this.manifestCache.size === stat.size &&
+      this.manifestCache.ino === stat.ino
+    ) {
+      return structuredClone(this.manifestCache.data);
+    }
+
     const rawText = fs.readFileSync(this.manifestPath, "utf8");
     const parsed: unknown = YAML.parse(rawText);
-    return VaultManifestSchema.parse(parsed);
+    const validated = VaultManifestSchema.parse(parsed);
+    this.manifestCache = {
+      mtimeMs: stat.mtimeMs,
+      size: stat.size,
+      ino: stat.ino,
+      data: structuredClone(validated),
+    };
+    return validated;
   }
 
   writeManifest(manifest: VaultManifest): void {
     const validated = VaultManifestSchema.parse(manifest);
     this.ensureLayout();
+    this.manifestCache = null;
     writeFileAtomic(this.manifestPath, YAML.stringify(validated));
+    const stat = fs.statSync(this.manifestPath);
+    this.manifestCache = {
+      mtimeMs: stat.mtimeMs,
+      size: stat.size,
+      ino: stat.ino,
+      data: structuredClone(validated),
+    };
   }
 
   packRootDir(kind: PackKind, slug: string): string {
