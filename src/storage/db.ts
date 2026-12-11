@@ -568,7 +568,6 @@ export class VaultDb {
       try {
         this.db.exec("ROLLBACK");
       } catch {
-        // ignore rollback error when original error is already propagating
       }
       throw err;
     }

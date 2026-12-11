@@ -289,22 +289,19 @@ async function extractTarSafe(
   const maxRawEntries = Math.max(limits.maxFiles * 10, 50_000);
 
   return new Promise<ExtractArchiveResult>((resolve, reject) => {
-    const closeOpenFile = (unlinkPartial: boolean): void => {
+    const cleanupPartialOnError = (): void => {
       if (openFd !== null) {
-        try {
-          fs.closeSync(openFd);
-        } catch {
-          // ignore close failure during abort
-        }
+        const fd = openFd;
         openFd = null;
-      }
-      if (unlinkPartial && partialPath) {
         try {
-          fs.rmSync(partialPath, { force: true });
+          fs.closeSync(fd);
         } catch {
-          // ignore unlink failure during abort
         }
+      }
+      if (partialPath) {
+        const target = partialPath;
         partialPath = null;
+        fs.rmSync(target, { force: true });
       }
     };
 
@@ -313,13 +310,9 @@ async function extractTarSafe(
         return;
       }
       settled = true;
-      closeOpenFile(true);
+      cleanupPartialOnError();
       const error = err instanceof Error ? err : new Error(String(err));
-      try {
-        parser.abort(error);
-      } catch {
-        // abort emits TAR_ABORT
-      }
+      parser.abort(error);
       reject(error);
     };
 
@@ -341,7 +334,7 @@ async function extractTarSafe(
         if (settled) {
           return;
         }
-        if (code === "TAR_ABORT" || code === "TAR_BAD_ARCHIVE") {
+        if (code === "TAR_BAD_ARCHIVE") {
           const msgUnknown: unknown = message;
           fail(msgUnknown instanceof Error ? msgUnknown : new Error(String(msgUnknown)));
           return;
@@ -493,7 +486,16 @@ async function extractTarSafe(
       entry.on("end", () => {
         activeWrites = Math.max(0, activeWrites - 1);
         if (!settled) {
-          closeOpenFile(false);
+          if (openFd !== null) {
+            const fd = openFd;
+            openFd = null;
+            try {
+              fs.closeSync(fd);
+            } catch (err) {
+              fail(err);
+              return;
+            }
+          }
           partialPath = null;
           extractedSet.add(cleanRel);
           maybeFinish();

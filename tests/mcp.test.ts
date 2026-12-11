@@ -207,13 +207,11 @@ function buildRichFixtureVault(opts?: { pdfCount?: number }): FixtureVault {
     name: "MPU6050 IMU",
   });
 
-  // Shared chip: stm32f407
   fs.writeFileSync(
     path.join(vault.categoryDir("chip", "stm32f407", "sdk"), "stm32f4xx_hal_spi.h"),
     STM32_HAL_SPI_H,
     "utf8",
   );
-  // Add a >2MB SDK file to verify searchCode skips huge files
   fs.writeFileSync(
     path.join(vault.categoryDir("chip", "stm32f407", "sdk"), "huge_generated_lut.c"),
     `/* HUGE_LUT_SKIP_MARKER */\n${"// filler line\n".repeat(170_000)}`,
@@ -258,7 +256,6 @@ Shared errata: add pull-up on NSS during reset to avoid SPI clock glitch.
     pdfPaths.push(pdfAbs);
   }
 
-  // Shared chip: nrf52840 (mounted ONLY by ble-tag)
   fs.writeFileSync(
     path.join(vault.categoryDir("chip", "nrf52840", "sdk"), "nrf_radio.h"),
     `void nrf_radio_beacon_start(void);\n`,
@@ -270,21 +267,18 @@ Shared errata: add pull-up on NSS during reset to avoid SPI clock glitch.
     "utf8",
   );
 
-  // Unmounted chip: esp32s3
   fs.writeFileSync(
     path.join(vault.categoryDir("chip", "esp32s3", "sdk"), "esp_wifi.h"),
     `int esp_wifi_secret_unmounted_init(void);\n`,
     "utf8",
   );
 
-  // Component: mpu6050
   fs.writeFileSync(
     path.join(vault.categoryDir("component", "mpu6050", "sdk"), "mpu6050.h"),
     `int mpu6050_read_accel(int16_t *xyz);\n`,
     "utf8",
   );
 
-  // Project A: drone-fc
   vault.createProject({
     slug: "drone-fc",
     name: "Drone Flight Controller",
@@ -314,7 +308,6 @@ Mount MPU6050 flat before gyro bias capture.
     "utf8",
   );
 
-  // Project B: ble-tag (private, isolated from drone-fc)
   vault.createProject({
     slug: "ble-tag",
     name: "BLE Asset Tag",
@@ -346,9 +339,9 @@ Private pairing key rotation interval is 15 minutes on ble-tag hardware.
 describe("anti-bloat primitives", () => {
   it("estimates tokens accurately for ASCII code and CJK text", () => {
     expect(estimateTokens("")).toBe(0);
-    const ascii = "HAL_SPI_Init(hspi);"; // 19 chars -> ceil(19/3.8) = 5
+    const ascii = "HAL_SPI_Init(hspi);";
     expect(estimateTokens(ascii)).toBe(5);
-    const cjk = "嵌入式系统寄存器配置"; // 10 CJK chars -> ceil(10/1.5) = 7
+    const cjk = "嵌入式系统寄存器配置";
     expect(estimateTokens(cjk)).toBe(7);
   });
 
@@ -401,17 +394,15 @@ describe("anti-bloat primitives", () => {
     const codeLines = Array.from({ length: 200 }, (_, i) => `int fn_${i + 1}(void);`);
     const raw = `${header.join("\n")}\n${codeLines.join("\n")}\n`;
 
-    // Even requesting maxLines=500 must clamp <= 150
     const clamped = sliceSourceWithBudget(raw, { maxLines: 500, maxChars: 50_000 });
     expect(clamped.linesReturned).toBe(150);
     expect(clamped.strippedHeaderLines).toBe(4);
     expect(clamped.truncated).toBe(true);
-    expect(clamped.nextStartLine).toBe(155); // 4 stripped + 150 returned + 1
+    expect(clamped.nextStartLine).toBe(155);
     expect(clamped.text).toContain("stripped 4 license header line(s)");
     expect(clamped.text).toContain("L5: int fn_1(void);");
     expect(clamped.text).toContain("L154: int fn_150(void);");
 
-    // Second page starting at nextStartLine has 0 stripped lines note and picks up seamlessly
     const page2 = sliceSourceWithBudget(raw, { startLine: clamped.nextStartLine, maxLines: 120 });
     expect(page2.strippedHeaderLines).toBe(0);
     expect(page2.truncated).toBe(false);
@@ -419,13 +410,11 @@ describe("anti-bloat primitives", () => {
     expect(page2.text).toContain("L155: int fn_151(void);");
     expect(page2.text).toContain("L204: int fn_200(void);");
 
-    // Char budget truncation
     const tightCharSlice = sliceSourceWithBudget(raw, { maxLines: 120, maxChars: 350 });
     expect(tightCharSlice.truncated).toBe(true);
     expect(tightCharSlice.nextStartLine).toBeDefined();
     expect(tightCharSlice.text.length).toBeLessThanOrEqual(350);
 
-    // stripLicense = false reveals line 1..4
     const withLicense = sliceSourceWithBudget(raw, { stripLicense: false, maxLines: 5 });
     expect(withLicense.strippedHeaderLines).toBe(0);
     expect(withLicense.text).toContain("L2:  * Copyright (c) 2025 GigaDevice");
@@ -478,7 +467,6 @@ describe("QueryService scope isolation and 7 tools", () => {
       expect(overviewA.text).not.toContain("nrf52840");
       expect(overviewA.text).not.toContain("esp32s3");
 
-      // Private notes & symbols of Project B and unmounted chips are invisible to Project A
       expect(qsA.getBoardNotes({ topic: "pairing" }).meta.resultCount).toBe(0);
       expect(qsA.getBoardNotes().text).not.toContain("ble_keys.md");
       expect(qsA.lookupSymbol({ query: "ble_tag_secret_init" }).meta.resultCount).toBe(0);
@@ -488,7 +476,6 @@ describe("QueryService scope isolation and 7 tools", () => {
       expect(qsA.lookupRegister({ peripheral: "RADIO" }).meta.resultCount).toBe(0);
       expect(qsA.searchCode({ pattern: "ble_tag_secret_init" }).meta.resultCount).toBe(0);
 
-      // readSource security invariant: rejects any packId outside scope.allowedPackIds
       expect(() =>
         qsA.readSource({ ref: "project:ble-tag:notes/ble_keys.md" }),
       ).toThrow(/access denied|outside active scope/i);
@@ -504,7 +491,6 @@ describe("QueryService scope isolation and 7 tools", () => {
       expect(() => qsA.readSource({ ref: "notes/ble_keys.md" })).toThrow(/not found/i);
       expect(() => qsA.readSource({ ref: "../outside.txt" })).toThrow(/traversal/i);
 
-      // Per-call override resolves scope via vault.resolveScope
       const overrideOverview = qsA.getPlatformOverview({ workspaceDir: fixture.wsDroneDir });
       expect(overrideOverview.meta.scopeMode).toBe("workspace");
       const packOverride = qsA.lookupSymbol({
@@ -523,7 +509,6 @@ describe("QueryService scope isolation and 7 tools", () => {
     try {
       const qs = new QueryService(fixture.vault, fixture.db, { project: "drone-fc" });
 
-      // 1. getPlatformOverview
       const overview = qs.getPlatformOverview();
       expect(overview.meta.estimatedTokens).toBeLessThanOrEqual(1100);
       expect(overview.text).toContain("chip:stm32f407");
@@ -533,7 +518,6 @@ describe("QueryService scope isolation and 7 tools", () => {
       expect(overview.text).toContain("board_bringup.md");
       expect(overview.text).toContain(fixture.pdfPaths[0]!);
 
-      // 2. lookupSymbol: exact case-insensitive match ranks before prefix/FTS
       const symRes = qs.lookupSymbol({ query: "hal_spi_init" });
       expect(symRes.meta.resultCount).toBeGreaterThanOrEqual(2);
       const firstHeaderIdx = symRes.text.indexOf("### HAL_SPI_Init (");
@@ -542,7 +526,6 @@ describe("QueryService scope isolation and 7 tools", () => {
       expect(prefixHeaderIdx).toBeGreaterThan(firstHeaderIdx);
       expect(symRes.text).toContain("chip:stm32f407:sdk/stm32f4xx_hal_spi.h:");
 
-      // 3. lookupRegister: list peripherals, list peripheral registers, exact register+fields, FTS query
       const periphs = qs.lookupRegister();
       expect(periphs.text).toContain("SPI1");
       expect(periphs.text).toContain("USART1");
@@ -562,7 +545,6 @@ describe("QueryService scope isolation and 7 tools", () => {
       const ftsReg = qs.lookupRegister({ query: "divider" });
       expect(ftsReg.text).toContain("SPI1.CR1");
 
-      // 4. searchExamples: L2 cards only (never dumps raw source code!)
       const exRes = qs.searchExamples({ query: "SPI_DMA" });
       expect(exRes.meta.resultCount).toBe(1);
       expect(exRes.text).toContain("SPI_DMA");
@@ -570,7 +552,6 @@ describe("QueryService scope isolation and 7 tools", () => {
       expect(exRes.text).toContain("HAL_SPI_TransmitReceive_DMA");
       expect(exRes.text).not.toContain("EXAMPLE_BODY_ONLY_MARKER_XYZ");
 
-      // 5. readSource: symbol jump & license stripping & exact line numbers
       const readSym = qs.readSource({
         ref: "chip:stm32f407:sdk/stm32f4xx_hal_spi.h",
         symbol: "HAL_SPI_TransmitReceive_DMA",
@@ -591,7 +572,6 @@ describe("QueryService scope isolation and 7 tools", () => {
         qs.readSource({ ref: "chip:stm32f407:pdfs/STM32F407VG_Datasheet.pdf" }),
       ).toThrow(/pdf-mcp/i);
 
-      // 6. searchCode: regex, invalid-regex literal fallback, peripheral filter, >2MB skip
       const regexCode = qs.searchCode({ pattern: "HAL_SPI_\\w+_DMA", scope: "sdk" });
       expect(regexCode.meta.resultCount).toBeGreaterThanOrEqual(2);
       expect(regexCode.text).toContain("stm32f4xx_hal_spi.h");
@@ -605,7 +585,6 @@ describe("QueryService scope isolation and 7 tools", () => {
       expect(hugeSkipped.meta.resultCount).toBe(0);
       expect(hugeSkipped.text).toContain("skipped 1 file(s) >2MB");
 
-      // 7. getBoardNotes: TOC + topic search ranking private project notes above shared chip notes
       const toc = qs.getBoardNotes();
       expect(toc.text).toContain("project:drone-fc:notes/board_bringup.md");
       expect(toc.text).toContain("IMU Calibration");
@@ -737,12 +716,10 @@ describe("CLI entrypoints and live stdio MCP server integration", () => {
       const schemaTokenCount = estimateTokens(serializedToolsJson);
       expect(schemaTokenCount).toBeLessThan(1500);
 
-      // Record measured schema & instruction token footprint in test output
       console.info(
         `[mcp-metrics] tools=${listed.tools.length} schemaChars=${serializedToolsJson.length} schemaTokens=${schemaTokenCount} instructionTokens=${instructionsTokens}`,
       );
 
-      // Call get_platform_overview over stdio JSON-RPC
       const overviewRes = await client.callTool({
         name: "get_platform_overview",
         arguments: {},
@@ -752,7 +729,6 @@ describe("CLI entrypoints and live stdio MCP server integration", () => {
       expect(overviewText).toContain("chip:stm32f407");
       expect(overviewText).not.toContain("ble-tag");
 
-      // Call lookup_symbol over stdio JSON-RPC
       const symbolRes = await client.callTool({
         name: "lookup_symbol",
         arguments: { query: "HAL_SPI_TransmitReceive_DMA" },
@@ -761,7 +737,6 @@ describe("CLI entrypoints and live stdio MCP server integration", () => {
       expect(symbolText).toContain("HAL_SPI_TransmitReceive_DMA");
       expect(symbolText).toContain("chip:stm32f407:sdk/stm32f4xx_hal_spi.h:");
 
-      // Call lookup_register over stdio JSON-RPC
       const regRes = await client.callTool({
         name: "lookup_register",
         arguments: { peripheral: "SPI1", register: "CR1" },
@@ -771,7 +746,6 @@ describe("CLI entrypoints and live stdio MCP server integration", () => {
       expect(regText).toContain("[5:3]");
       expect(regText).toContain("SPE");
 
-      // Call read_source over stdio JSON-RPC
       const readRes = await client.callTool({
         name: "read_source",
         arguments: {
@@ -783,7 +757,6 @@ describe("CLI entrypoints and live stdio MCP server integration", () => {
       expect(readText).toContain("Source: chip:stm32f407:sdk/stm32f4xx_hal_spi.h");
       expect(readText).toContain("return status;");
 
-      // Verify cross-project access returns MCP tool error over stdio JSON-RPC
       const deniedRes = await client.callTool({
         name: "read_source",
         arguments: { ref: "project:ble-tag:notes/ble_keys.md" },

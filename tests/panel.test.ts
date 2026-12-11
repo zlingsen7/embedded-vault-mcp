@@ -183,7 +183,6 @@ describe("Panel HTTP server and REST API integration", () => {
     const { baseUrl, vaultDir, vault, db } = await startTestServer();
     const workspaceDir = makeTempDir("panel-drone-ws-");
 
-    // 1. Create shared chips, component, and isolated projects
     const chip1 = await fetchJson<{ pack: { slug: string; kind: string } }>(`${baseUrl}/api/shared`, {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -249,7 +248,6 @@ describe("Panel HTTP server and REST API integration", () => {
     });
     expect(projB.status).toBe(201);
 
-    // 2. Upload real .zip via multipart/form-data to /api/ingest/stage-upload
     const zipBytes = zipSync({
       "Drivers/STM32F4xx_HAL_Driver/Inc/stm32f4xx_hal_spi.h": strToU8(HAL_SPI_HEADER),
       "svd/STM32F407.svd": strToU8(CHIP_SVD_XML),
@@ -302,7 +300,6 @@ describe("Panel HTTP server and REST API integration", () => {
     expect(commitRes.data.indexResult.symbolsIndexed).toBeGreaterThanOrEqual(3);
     expect(commitRes.data.indexResult.registersIndexed).toBe(1);
 
-    // Also test JSON base64 upload fallback + discard + local path staging
     const jsonUpload = await fetchJson<{ batchId: string; items: Array<{ relPath: string }> }>(
       `${baseUrl}/api/ingest/stage-upload`,
       {
@@ -344,7 +341,6 @@ describe("Panel HTTP server and REST API integration", () => {
     expect(discardRes.status).toBe(200);
     expect(discardRes.data.discarded).toBe(true);
 
-    // 3. Create/edit private board notes and inspect pack assets + content
     const badNote = await fetchJson<{ error: string }>(`${baseUrl}/api/packs/project:drone-fc/notes`, {
       method: "PUT",
       headers: { "content-type": "application/json" },
@@ -381,7 +377,6 @@ describe("Panel HTTP server and REST API integration", () => {
     expect(editNote.status).toBe(200);
     expect(editNote.data.noteSections.map((s) => s.heading)).toContain("IMU Bus");
 
-    // Also add private note to isolated project ble-tag
     await fetchJson(`${baseUrl}/api/packs/project:ble-tag/notes`, {
       method: "PUT",
       headers: { "content-type": "application/json" },
@@ -421,7 +416,6 @@ describe("Panel HTTP server and REST API integration", () => {
     expect(pdfContent.data.isBinary).toBe(true);
     expect(pdfContent.data.content).toBeNull();
 
-    // 4. Reclassify / move asset between Shared & Private packs
     const moveNote = await fetchJson<{ asset: { packId: string; relPath: string; category: string } }>(
       `${baseUrl}/api/assets/reclassify`,
       {
@@ -445,7 +439,6 @@ describe("Panel HTTP server and REST API integration", () => {
       fs.existsSync(path.join(vault.categoryDir("project", "drone-fc", "note"), "moved_errata.md")),
     ).toBe(true);
 
-    // 5. Run Live MCP Query Simulator endpoints and verify strict scope isolation
     const qOverview = await fetchJson<{
       text: string;
       meta: { scopeMode: string; allowedPackIds: string[]; estimatedTokens: number };
@@ -508,7 +501,6 @@ describe("Panel HTTP server and REST API integration", () => {
     expect(qRead.status).toBe(200);
     expect(qRead.data.text).toContain("return (int)size;");
 
-    // Verify cross-project access is denied (403)
     const deniedRead = await fetchJson<{ error: string }>(`${baseUrl}/api/query`, {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -519,7 +511,6 @@ describe("Panel HTTP server and REST API integration", () => {
     });
     expect(deniedRead.status).toBe(403);
 
-    // 6. Client config generation and .embedded-mcp.yaml workspace sync
     const cfgRes = await fetchJson<{
       mcpConfigJson: string;
       workspaceYaml: string;
@@ -554,7 +545,6 @@ describe("Panel HTTP server and REST API integration", () => {
     expect(syncWrite.status).toBe(200);
     expect(fs.existsSync(path.join(workspaceDir, ".embedded-mcp.yaml"))).toBe(true);
 
-    // Update project uses & re-index all
     const patchProj = await fetchJson<{ project: { uses: { components: string[] } } }>(
       `${baseUrl}/api/projects/drone-fc`,
       {
@@ -574,7 +564,6 @@ describe("Panel HTTP server and REST API integration", () => {
     expect(reindexAll.status).toBe(200);
     expect(reindexAll.data.packs).toHaveLength(5);
 
-    // 7. Delete asset & delete packs, verifying disk + SQLite cleanup
     const delAsset = await fetchJson<{ deleted: boolean }>(`${baseUrl}/api/assets`, {
       method: "DELETE",
       headers: { "content-type": "application/json" },

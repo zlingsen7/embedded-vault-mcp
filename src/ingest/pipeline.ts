@@ -417,6 +417,25 @@ export class IngestionManager {
     return StagedBatchSchema.parse(raw);
   }
 
+  private readBatchCreatedAtMs(manifestPath: string): number | null {
+    const rawText = fs.readFileSync(manifestPath, "utf8");
+    let rawJson: unknown;
+    try {
+      rawJson = JSON.parse(rawText) as unknown;
+    } catch (err) {
+      if (err instanceof SyntaxError) {
+        return null;
+      }
+      throw err;
+    }
+    const parsed = StagedBatchSchema.safeParse(rawJson);
+    if (!parsed.success) {
+      return null;
+    }
+    const created = Date.parse(parsed.data.createdAt);
+    return Number.isNaN(created) ? null : created;
+  }
+
   cleanupExpiredBatches(): number {
     if (!fs.existsSync(this.stagingRoot)) {
       return 0;
@@ -431,16 +450,9 @@ export class IngestionManager {
       const manifestPath = path.join(dir, "batch.json");
       let timestampMs = fs.statSync(dir).mtimeMs;
       if (fs.existsSync(manifestPath)) {
-        try {
-          const parsed = StagedBatchSchema.parse(
-            JSON.parse(fs.readFileSync(manifestPath, "utf8")) as unknown,
-          );
-          const created = Date.parse(parsed.createdAt);
-          if (!Number.isNaN(created)) {
-            timestampMs = created;
-          }
-        } catch {
-          // treat corrupt batch metadata as expired if past mtime TTL
+        const createdMs = this.readBatchCreatedAtMs(manifestPath);
+        if (createdMs !== null) {
+          timestampMs = createdMs;
         }
       }
       if (now - timestampMs > this.batchTtlMs) {

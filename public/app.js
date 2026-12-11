@@ -937,13 +937,13 @@ function renderStagedReviewCard(batch) {
           await apiJson(`/api/ingest/batches/${encodeURIComponent(batch.batchId)}`, {
             method: "DELETE",
           });
-        } catch {
-          // ignore if already expired
+          state.stagedBatch = null;
+          state.stagedOverrides = {};
+          renderAll();
+          showToast("已清空暂存批次", "info");
+        } catch (err) {
+          showToast(err instanceof Error ? err.message : String(err), "error");
         }
-        state.stagedBatch = null;
-        state.stagedOverrides = {};
-        renderAll();
-        showToast("已清空暂存批次", "info");
       },
     },
   });
