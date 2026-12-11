@@ -62,11 +62,10 @@ node dist/cli.js panel --vault ~/.embedded-vault --port 4173
 
 Open `http://127.0.0.1:4173` in a browser. The UI uses zero external CDNs and runs fully offline.
 
-1. **Create packs and projects.** Add shared `chip` or `component` packs and private `project` entries in the sidebar.
-2. **Import and classify.** Drag and drop files, folders, or archives (`.zip`, `.tar.gz`, `.tgz`, `.tar`), or scan a local disk path. The staging table extracts supported archives safely, skips OS and build junk (`__MACOSX/`, `.git/`, `.o`, `.elf`), tags peripherals (`SPI`, `USART`, `I2C`, `GPIO`, `DMA`), classifies files (`sdk`, `svd`, `example`, `note`, `pdf`, `ignore`), and lets you adjust any row before committing to SQLite. Archives using `.rar`, `.7z`, `.bz2`, and `.xz` emit a warning to repackage.
-3. **Maintain assets and notes.** Filter pack assets by category, inspect indexed C/C++ symbols and SVD register bit fields, edit Markdown, CSV, or TXT notes inline in `notes/`, move assets between shared and private packs, or mount shared packs onto a private project.
-4. **Live MCP debugger.** Test any of the 7 MCP tools against a project, pack, workspace, or unscoped vault and inspect estimated tokens, truncation status, stripped license header line counts, and active allowed pack IDs.
-5. **Generate client config.** Copy ready-to-use `mcp_config.json`, CLI commands, and `.embedded-mcp.yaml` files.
+1. **Create projects and shared packs.** Add private `project` entries and shared `chip` or `component` packs in the sidebar (`私有项目` / `公共库`).
+2. **Import and classify.** Drag and drop files, folders, or archives (`.zip`, `.tar.gz`, `.tgz`, `.tar`), or scan a local disk path. The staging table extracts supported archives safely, skips OS and build junk (`__MACOSX/`, `.git/`, `.o`, `.elf`), classifies files (`sdk`, `svd`, `example`, `note`, `pdf`, `ignore`), and lets you adjust any row before committing to SQLite. Archives using `.rar`, `.7z`, `.bz2`, and `.xz` emit a warning to repackage.
+3. **Maintain assets and notes.** Filter pack files by category, inspect indexed C/C++ symbols and SVD register bit fields, edit Markdown, CSV, or TXT notes inline in `notes/`, move files between shared and private packs, mount shared packs onto a private project, or manage metadata and `.embedded-mcp.yaml` sync in pack settings.
+4. **Generate client config.** Click **接入 MCP** in the titlebar to copy scoped `mcpServers` JSON or `.embedded-mcp.yaml` configs.
 
 ## CLI commands
 
@@ -98,7 +97,7 @@ The server exposes 7 read-only tools with a total tool schema and instruction fo
 
 ## MCP client configuration
 
-Add the server to Antigravity (`mcp_config.json`), Cursor (`.cursor/mcp.json`), or Claude Desktop (`claude_desktop_config.json`), or copy the generated JSON from the **接入配置与分享** tab in the panel:
+Add the server to Antigravity (`mcp_config.json`), Cursor (`.cursor/mcp.json`), or Claude Desktop (`claude_desktop_config.json`), or copy the generated JSON from the **接入 MCP** modal in the panel:
 
 ```json
 {

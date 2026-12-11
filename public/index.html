@@ -3,73 +3,93 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Embedded Vault MCP · 嵌入式知识库维护面板</title>
+    <title>Embedded Vault MCP</title>
     <link rel="stylesheet" href="/styles.css" />
   </head>
   <body>
     <div class="app-shell">
-      <header class="topbar">
-        <div class="topbar-brand">
-          <div class="brand-mark" aria-hidden="true">EV</div>
-          <div>
-            <div class="brand-title">Embedded Vault MCP</div>
-            <div class="brand-subtitle">嵌入式知识库本地维护与抗膨胀调试台</div>
-          </div>
+      <header class="titlebar">
+        <div class="titlebar-left">
+          <button
+            id="btn-toggle-sidebar"
+            class="icon-btn"
+            type="button"
+            aria-label="切换侧边栏"
+            title="切换侧边栏"
+          ></button>
+          <span id="titlebar-crumb" class="breadcrumb">Embedded Vault MCP</span>
         </div>
-        <div class="topbar-meta">
-          <span id="vault-path-badge" class="meta-pill mono" title="Vault 根目录">加载中...</span>
-          <span id="db-size-badge" class="meta-pill mono" title="SQLite 索引库大小">DB -</span>
-          <span id="schema-token-badge" class="meta-pill mono accent" title="MCP 7 工具 Schema 固定占用">Schema -</span>
-        </div>
-        <div id="top-stats" class="topbar-stats"></div>
-        <div class="topbar-actions">
-          <button id="btn-reindex-all" class="btn btn-secondary" type="button">重建全部索引</button>
+        <div class="titlebar-right">
+          <button id="btn-open-mcp" class="btn ghost sm" type="button"></button>
+          <button
+            id="btn-theme"
+            class="icon-btn"
+            type="button"
+            aria-label="切换主题"
+            title="切换主题"
+          ></button>
         </div>
       </header>
 
-      <div class="workspace-body">
-        <aside class="sidebar">
-          <nav class="sidebar-section">
-            <div class="sidebar-heading">工作台</div>
-            <button class="nav-item active" data-nav="ingest" type="button">导入与自动分类</button>
-            <button class="nav-item" data-nav="debugger" type="button">MCP 调试台</button>
-            <button class="nav-item" data-nav="config" type="button">接入配置与分享</button>
-          </nav>
+      <div class="workspace">
+        <aside id="sidebar" class="sidebar">
+          <div class="sidebar-top">
+            <button id="nav-ingest" class="nav-item active" type="button"></button>
+          </div>
 
-          <section class="sidebar-section">
-            <div class="sidebar-heading-row">
-              <span class="sidebar-heading">公共资料库 · 芯片 (Chips)</span>
-              <button id="btn-new-chip" class="btn-inline" type="button">+ 新建</button>
-            </div>
-            <div id="sidebar-chips" class="pack-list"></div>
-          </section>
+          <div class="sidebar-scroll">
+            <section class="sidebar-section">
+              <div class="section-head">
+                <span>私有项目</span>
+                <button
+                  id="btn-new-project"
+                  class="icon-btn sm"
+                  type="button"
+                  aria-label="新建私有项目"
+                  title="新建私有项目"
+                ></button>
+              </div>
+              <div id="sidebar-projects" class="pack-list"></div>
+            </section>
 
-          <section class="sidebar-section">
-            <div class="sidebar-heading-row">
-              <span class="sidebar-heading">公共资料库 · 器件 (Components)</span>
-              <button id="btn-new-component" class="btn-inline" type="button">+ 新建</button>
-            </div>
-            <div id="sidebar-components" class="pack-list"></div>
-          </section>
+            <section class="sidebar-section">
+              <div class="section-head">
+                <span>公共库</span>
+                <button
+                  id="btn-new-shared"
+                  class="icon-btn sm"
+                  type="button"
+                  aria-label="新建公共库"
+                  title="新建公共库"
+                ></button>
+              </div>
+              <div id="sidebar-shared" class="pack-list"></div>
+            </section>
+          </div>
 
-          <section class="sidebar-section">
-            <div class="sidebar-heading-row">
-              <span class="sidebar-heading">私有项目库 (Projects)</span>
-              <button id="btn-new-project" class="btn-inline" type="button">+ 新建</button>
-            </div>
-            <div id="sidebar-projects" class="pack-list"></div>
-          </section>
+          <footer class="sidebar-foot">
+            <span id="sidebar-status" class="sidebar-status">0 个资料</span>
+            <button
+              id="btn-reindex-all"
+              class="icon-btn sm"
+              type="button"
+              aria-label="刷新索引"
+              title="刷新索引"
+            ></button>
+          </footer>
         </aside>
 
-        <main id="main-view" class="main-content" tabindex="-1"></main>
+        <main id="main-pane" class="main-pane" tabindex="-1">
+          <div id="main-canvas" class="canvas"></div>
+        </main>
       </div>
     </div>
 
     <div id="modal-root" class="modal-backdrop hidden" role="dialog" aria-modal="true">
-      <div class="modal-card">
+      <div id="modal-card" class="modal-card">
         <div class="modal-header">
           <h2 id="modal-title" class="modal-title"></h2>
-          <button id="modal-close" class="btn-icon" type="button" aria-label="关闭">✕</button>
+          <button id="modal-close" class="icon-btn sm" type="button" aria-label="关闭"></button>
         </div>
         <div id="modal-body" class="modal-body"></div>
         <div id="modal-footer" class="modal-footer"></div>

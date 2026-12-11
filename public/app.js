@@ -1,227 +1,102 @@
-const CATEGORY_LABELS = {
-  sdk: "SDK 源码/头文件",
-  svd: "SVD 寄存器",
-  example: "例程",
-  note: "板级/文档笔记",
-  pdf: "PDF 手册",
-  ignore: "忽略",
-};
+const SVG_NS = "http://www.w3.org/2000/svg";
+const THEME_KEY = "emb-vault-theme";
 
-const PDF_SUBTYPE_LABELS = {
-  datasheet: "Datasheet (数据手册)",
-  reference_manual: "Reference Manual (参考手册)",
-  schematic: "Schematic / Pinout (原理图/引脚)",
-  errata: "Silicon Errata (勘误表)",
-  app_note: "App Note (应用笔记)",
-  general: "General PDF (通用文档)",
-};
+const CATEGORY_LABELS = { sdk: "SDK 源码", svd: "SVD 寄存器", example: "例程", note: "笔记", pdf: "PDF 手册", ignore: "忽略" };
+const PDF_SUBTYPE_LABELS = { datasheet: "Datasheet", reference_manual: "参考手册", schematic: "原理图 / 引脚", errata: "勘误表", app_note: "应用笔记", general: "通用 PDF" };
+const KIND_LABELS = { chip: "公共芯片", component: "公共器件", project: "私有项目" };
 
-const KIND_LABELS = {
-  chip: "公共芯片",
-  component: "公共器件",
-  project: "私有项目",
+const ICON_PATHS = {
+  panelLeft: [["rect", { x: 3, y: 3, width: 18, height: 18, rx: 2 }], ["line", { x1: 9, y1: 3, x2: 9, y2: 21 }]],
+  upload: [["path", { d: "M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" }], ["polyline", { points: "17 8 12 3 7 8" }], ["line", { x1: 12, y1: 3, x2: 12, y2: 15 }]],
+  plus: [["line", { x1: 12, y1: 5, x2: 12, y2: 19 }], ["line", { x1: 5, y1: 12, x2: 19, y2: 12 }]],
+  refreshCw: [["polyline", { points: "23 4 23 10 17 10" }], ["polyline", { points: "1 20 1 14 7 14" }], ["path", { d: "M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15" }]],
+  plug: [["path", { d: "M12 22v-5" }], ["path", { d: "M9 8V2" }], ["path", { d: "M15 8V2" }], ["path", { d: "M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z" }]],
+  sun: [["circle", { cx: 12, cy: 12, r: 4 }], ["path", { d: "M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" }]],
+  moon: [["path", { d: "M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" }]],
+  moreHorizontal: [["circle", { cx: 12, cy: 12, r: 1 }], ["circle", { cx: 19, cy: 12, r: 1 }], ["circle", { cx: 5, cy: 12, r: 1 }]],
+  search: [["circle", { cx: 11, cy: 11, r: 8 }], ["line", { x1: 21, y1: 21, x2: 16.65, y2: 16.65 }]],
+  x: [["line", { x1: 18, y1: 6, x2: 6, y2: 18 }], ["line", { x1: 6, y1: 6, x2: 18, y2: 18 }]],
+  fileText: [["path", { d: "M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" }], ["polyline", { points: "14 2 14 8 20 8" }], ["line", { x1: 16, y1: 13, x2: 8, y2: 13 }], ["line", { x1: 16, y1: 17, x2: 8, y2: 17 }]],
+  fileCode: [["path", { d: "M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" }], ["polyline", { points: "14 2 14 8 20 8" }], ["polyline", { points: "10 13 8 15 10 17" }], ["polyline", { points: "14 13 16 15 14 17" }]],
+  cpu: [["rect", { x: 4, y: 4, width: 16, height: 16, rx: 2 }], ["rect", { x: 9, y: 9, width: 6, height: 6 }], ["path", { d: "M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3" }]],
+  bookOpen: [["path", { d: "M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z" }], ["path", { d: "M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z" }]],
+  file: [["path", { d: "M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" }], ["polyline", { points: "14 2 14 8 20 8" }]],
 };
-
-const MCP_TOOL_SPECS = [
-  {
-    name: "get_platform_overview",
-    label: "get_platform_overview · 平台总览 (L0)",
-    desc: "查看当前作用域、已挂载包、外设列表、笔记标题与 PDF 绝对路径目录。",
-    fields: [
-      { key: "pdfQuery", label: "pdfQuery (可选 PDF 过滤关键词)", type: "text", placeholder: "如 datasheet / errata" },
-    ],
-  },
-  {
-    name: "lookup_symbol",
-    label: "lookup_symbol · 符号检索 (L1)",
-    desc: "精确与 FTS5 检索 C/C++ 函数、结构体、枚举、宏定义及行号定位。",
-    fields: [
-      { key: "query", label: "query (必填符号名或关键词)", type: "text", placeholder: "如 HAL_SPI_Init", required: true },
-      { key: "kind", label: "kind (符号类型)", type: "select", options: ["", "function", "struct", "enum", "typedef", "macro"] },
-      { key: "peripheral", label: "peripheral (外设过滤)", type: "text", placeholder: "如 SPI / USART / GPIO" },
-      { key: "limit", label: "limit (1-10)", type: "number", placeholder: "5", min: 1, max: 10 },
-    ],
-  },
-  {
-    name: "lookup_register",
-    label: "lookup_register · 寄存器与位域 (L1)",
-    desc: "查询 CMSIS-SVD 外设列表、寄存器偏移表或精确位域定义。",
-    fields: [
-      { key: "peripheral", label: "peripheral (外设名)", type: "text", placeholder: "如 SPI1" },
-      { key: "register", label: "register (精确寄存器名)", type: "text", placeholder: "如 CR1" },
-      { key: "query", label: "query (FTS5 位域/描述搜索)", type: "text", placeholder: "如 baud rate" },
-      { key: "limit", label: "limit (1-100)", type: "number", placeholder: "20", min: 1, max: 100 },
-    ],
-  },
-  {
-    name: "search_examples",
-    label: "search_examples · 例程卡片 (L2)",
-    desc: "只返回例程摘要卡与 keyFiles 引用，不直接倾倒整份源码。",
-    fields: [
-      { key: "query", label: "query (关键词)", type: "text", placeholder: "如 SPI_DMA" },
-      { key: "peripheral", label: "peripheral (外设)", type: "text", placeholder: "如 SPI" },
-      { key: "limit", label: "limit (1-10)", type: "number", placeholder: "5", min: 1, max: 10 },
-    ],
-  },
-  {
-    name: "read_source",
-    label: "read_source · 源码/笔记切片 (L3)",
-    desc: "按行号或符号精确读取文件片段，默认自动剥离冗长版权头。",
-    fields: [
-      { key: "ref", label: "ref (必填 <packId>:<relPath>)", type: "text", placeholder: "chip:stm32f407:sdk/stm32f4xx_hal_spi.h", required: true },
-      { key: "symbol", label: "symbol (可选跳转符号)", type: "text", placeholder: "如 HAL_SPI_TransmitReceive_DMA" },
-      { key: "startLine", label: "startLine", type: "number", placeholder: "1", min: 1 },
-      { key: "endLine", label: "endLine", type: "number", placeholder: "", min: 1 },
-      { key: "maxLines", label: "maxLines (1-150)", type: "number", placeholder: "120", min: 1, max: 150 },
-      { key: "stripLicense", label: "stripLicense (自动剥离版权头)", type: "checkbox", defaultValue: true },
-    ],
-  },
-  {
-    name: "search_code",
-    label: "search_code · 代码正则搜索",
-    desc: "在 SDK 与例程文件中检索匹配行并附带上下各 1 行上下文。",
-    fields: [
-      { key: "pattern", label: "pattern (必填正则或字面量)", type: "text", placeholder: "如 HAL_SPI_\\w+_DMA", required: true },
-      { key: "scope", label: "scope", type: "select", options: ["all", "sdk", "example"] },
-      { key: "peripheral", label: "peripheral (外设)", type: "text", placeholder: "如 SPI" },
-      { key: "limit", label: "limit (1-30)", type: "number", placeholder: "15", min: 1, max: 30 },
-    ],
-  },
-  {
-    name: "get_board_notes",
-    label: "get_board_notes · 板级与勘误笔记",
-    desc: "私有项目笔记优先排序；不填 topic 时返回目录 TOC。",
-    fields: [
-      { key: "topic", label: "topic (可选主题关键词)", type: "text", placeholder: "如 SPI Clock Glitch" },
-      { key: "limit", label: "limit (1-20)", type: "number", placeholder: "8", min: 1, max: 20 },
-    ],
-  },
-];
 
 const state = {
   overview: null,
   activeView: "ingest",
   activePackId: null,
   packAssets: [],
-  packExamples: [],
   assetCategoryFilter: "all",
   assetSearch: "",
   stagedBatch: null,
   stagedOverrides: {},
   stagedTargetPackId: "",
-  debuggerTool: "get_platform_overview",
-  debuggerScopeMode: "all",
-  debuggerScopeValue: "",
-  debuggerParams: {},
-  debuggerResult: null,
-  configScope: "all",
-  configScopeLoaded: null,
-  configData: null,
+  sidebarCollapsed: false,
+  theme: "light",
 };
+
+function svgIcon(name, size = 16) {
+  const svg = document.createElementNS(SVG_NS, "svg");
+  for (const [k, v] of [["width", size], ["height", size], ["viewBox", "0 0 24 24"], ["fill", "none"], ["stroke", "currentColor"], ["stroke-width", "1.75"], ["stroke-linecap", "round"], ["stroke-linejoin", "round"], ["aria-hidden", "true"]]) {
+    svg.setAttribute(k, String(v));
+  }
+  for (const [tag, attrs] of ICON_PATHS[name] || ICON_PATHS.file) {
+    const shape = document.createElementNS(SVG_NS, tag);
+    for (const [k, v] of Object.entries(attrs)) shape.setAttribute(k, String(v));
+    svg.appendChild(shape);
+  }
+  return svg;
+}
 
 function el(tag, opts = {}, ...children) {
   const node = document.createElement(tag);
-  if (opts.className) node.className = opts.className;
-  if (opts.id) node.id = opts.id;
-  if (opts.type) node.type = opts.type;
+  for (const prop of ["className", "id", "type", "placeholder", "title"]) if (opts[prop]) node[prop] = opts[prop];
   if (opts.value !== undefined) node.value = opts.value;
-  if (opts.placeholder) node.placeholder = opts.placeholder;
-  if (opts.title) node.title = opts.title;
   if (opts.checked !== undefined) node.checked = Boolean(opts.checked);
   if (opts.disabled) node.disabled = true;
-  if (opts.min !== undefined) node.min = String(opts.min);
-  if (opts.max !== undefined) node.max = String(opts.max);
   if (opts.multiple) node.multiple = true;
   if (opts.rows !== undefined) node.rows = opts.rows;
   if (opts.text !== undefined) node.textContent = String(opts.text);
-  if (opts.attrs) {
-    for (const [k, v] of Object.entries(opts.attrs)) {
-      node.setAttribute(k, String(v));
-    }
-  }
-  if (opts.on) {
-    for (const [evt, fn] of Object.entries(opts.on)) {
-      node.addEventListener(evt, fn);
-    }
-  }
+  if (opts.attrs) for (const [k, v] of Object.entries(opts.attrs)) node.setAttribute(k, String(v));
+  if (opts.on) for (const [evt, fn] of Object.entries(opts.on)) node.addEventListener(evt, fn);
   for (const child of children.flat()) {
     if (child === null || child === undefined || child === false) continue;
-    if (typeof child === "string" || typeof child === "number") {
-      node.appendChild(document.createTextNode(String(child)));
-    } else {
-      node.appendChild(child);
-    }
+    node.appendChild(typeof child === "string" || typeof child === "number" ? document.createTextNode(String(child)) : child);
   }
   return node;
 }
 
-function clearNode(node) {
-  while (node.firstChild) {
-    node.removeChild(node.firstChild);
-  }
+const clearNode = (node) => { while (node.firstChild) node.removeChild(node.firstChild); };
+const btn = (text, onClick, className = "btn") => el("button", { className, type: "button", text, on: { click: onClick } });
+const field = (label, control) => el("div", { className: "form-group" }, el("label", { className: "form-label", text: label }), control);
+
+function makeSelect(entries, selectedValue, onChange, className = "select") {
+  const select = el(
+    "select",
+    { className, on: { change: () => onChange(select.value) } },
+    entries.map(([val, label]) => {
+      const opt = el("option", { value: val, text: label });
+      if (val === selectedValue) opt.selected = true;
+      return opt;
+    }),
+  );
+  return select;
 }
 
 function formatBytes(bytes) {
   if (!Number.isFinite(bytes) || bytes < 1024) return `${bytes ?? 0} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
+
+const slugifyName = (raw) => raw.trim().toLowerCase().replace(/[^a-z0-9._-]+/g, "-").replace(/^[^a-z0-9]+/, "").replace(/[-_.]+$/, "").slice(0, 64);
 
 function showToast(message, variant = "info") {
-  const container = document.getElementById("toast-container");
-  const toast = el("div", {
-    className: `toast ${variant === "error" ? "error" : variant === "success" ? "success" : ""}`,
-    text: message,
-  });
-  container.appendChild(toast);
-  setTimeout(() => {
-    toast.remove();
-  }, 4200);
-}
-
-async function apiJson(url, options = {}) {
-  const res = await fetch(url, options);
-  const text = await res.text();
-  let data = null;
-  if (text) {
-    try {
-      data = JSON.parse(text);
-    } catch {
-      data = { error: text };
-    }
-  }
-  if (!res.ok) {
-    throw new Error(data?.error || `HTTP ${res.status}`);
-  }
-  return data;
-}
-
-function allPackEntries() {
-  const manifest = state.overview?.manifest;
-  if (!manifest) return [];
-  const list = [];
-  for (const [slug, cfg] of Object.entries(manifest.chips)) {
-    list.push({ packId: `chip:${slug}`, kind: "chip", slug, cfg });
-  }
-  for (const [slug, cfg] of Object.entries(manifest.components)) {
-    list.push({ packId: `component:${slug}`, kind: "component", slug, cfg });
-  }
-  for (const [slug, cfg] of Object.entries(manifest.projects)) {
-    list.push({ packId: `project:${slug}`, kind: "project", slug, cfg });
-  }
-  return list;
-}
-
-function findPackEntry(packId) {
-  return allPackEntries().find((item) => item.packId === packId) || null;
-}
-
-function parsePackIdClient(packId) {
-  const idx = packId.indexOf(":");
-  return {
-    kind: packId.slice(0, idx),
-    slug: packId.slice(idx + 1),
-  };
+  const toast = el("div", { className: `toast ${variant}` }, el("span", { className: "toast-dot" }), message);
+  document.getElementById("toast-container").appendChild(toast);
+  setTimeout(() => toast.remove(), 3600);
 }
 
 async function copyText(text, label) {
@@ -229,23 +104,156 @@ async function copyText(text, label) {
     await navigator.clipboard.writeText(text);
     showToast(`已复制${label}`, "success");
   } catch {
-    showToast("剪贴板权限受限，请手动选择复制", "error");
+    showToast("剪贴板受限，请手动复制", "error");
   }
+}
+
+async function apiJson(url, options = {}) {
+  const res = await fetch(url, options);
+  const text = await res.text();
+  let data = null;
+  if (text) {
+    try { data = JSON.parse(text); } catch { data = { error: text }; }
+  }
+  if (!res.ok) throw new Error(data?.error || `HTTP ${res.status}`);
+  return data;
+}
+
+const apiMutate = (method, url, body) =>
+  apiJson(url, { method, headers: { "Content-Type": "application/json" }, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) });
+
+function allPackEntries() {
+  const m = state.overview?.manifest;
+  if (!m) return [];
+  return [
+    ...Object.entries(m.projects).map(([slug, cfg]) => ({ packId: `project:${slug}`, kind: "project", slug, cfg })),
+    ...Object.entries(m.chips).map(([slug, cfg]) => ({ packId: `chip:${slug}`, kind: "chip", slug, cfg })),
+    ...Object.entries(m.components).map(([slug, cfg]) => ({ packId: `component:${slug}`, kind: "component", slug, cfg })),
+  ];
+}
+
+const findPackEntry = (packId) => allPackEntries().find((item) => item.packId === packId) || null;
+const parsePackIdClient = (packId) => ({ kind: packId.slice(0, packId.indexOf(":")), slug: packId.slice(packId.indexOf(":") + 1) });
+const packEndpoint = (kind, slug) => (kind === "project" ? `/api/projects/${encodeURIComponent(slug)}` : `/api/shared/${encodeURIComponent(kind)}/${encodeURIComponent(slug)}`);
+
+function buildPackSelectOptions(selectEl, selectedPackId) {
+  clearNode(selectEl);
+  const entries = allPackEntries();
+  for (const [kind, label] of [["project", "私有项目"], ["chip", "公共芯片"], ["component", "公共器件"]]) {
+    const subset = entries.filter((e) => e.kind === kind).sort((a, b) => a.slug.localeCompare(b.slug));
+    if (subset.length === 0) continue;
+    const og = document.createElement("optgroup");
+    og.label = label;
+    for (const item of subset) {
+      const opt = el("option", { value: item.packId, text: `${item.cfg.name} (${item.slug})` });
+      if (item.packId === selectedPackId) opt.selected = true;
+      og.appendChild(opt);
+    }
+    selectEl.appendChild(og);
+  }
+  if (entries.length === 0) selectEl.appendChild(el("option", { value: "", text: "暂无目标包，请先新建" }));
+}
+
+function applyTheme(theme) {
+  state.theme = theme === "dark" ? "dark" : "light";
+  if (state.theme === "dark") document.documentElement.setAttribute("data-theme", "dark");
+  else document.documentElement.removeAttribute("data-theme");
+  try { localStorage.setItem(THEME_KEY, state.theme); } catch {}
+  const themeBtn = document.getElementById("btn-theme");
+  if (themeBtn) {
+    clearNode(themeBtn);
+    themeBtn.appendChild(svgIcon(state.theme === "dark" ? "sun" : "moon", 15));
+  }
+}
+
+function initStaticIcons() {
+  for (const [id, icon, size] of [["btn-toggle-sidebar", "panelLeft", 16], ["btn-new-project", "plus", 14], ["btn-new-shared", "plus", 14], ["btn-reindex-all", "refreshCw", 14], ["modal-close", "x", 15]]) {
+    const node = document.getElementById(id);
+    clearNode(node);
+    node.appendChild(svgIcon(icon, size));
+  }
+  const mcpBtn = document.getElementById("btn-open-mcp");
+  clearNode(mcpBtn);
+  mcpBtn.append(svgIcon("plug", 14), el("span", { text: "接入 MCP" }));
+  const ingestNav = document.getElementById("nav-ingest");
+  clearNode(ingestNav);
+  ingestNav.append(svgIcon("upload", 15), el("span", { text: "导入资料" }));
+}
+
+function renderTitlebar() {
+  const crumb = document.getElementById("titlebar-crumb");
+  clearNode(crumb);
+  crumb.appendChild(el("span", { text: "Embedded Vault MCP", attrs: { style: "cursor:pointer" }, on: { click: () => { state.activeView = "ingest"; state.activePackId = null; renderAll(); } } }));
+  const entry = state.activeView === "pack" && state.activePackId ? findPackEntry(state.activePackId) : null;
+  crumb.append("/", el("span", { className: "breadcrumb-strong", text: entry ? entry.cfg.name : "导入资料" }));
+}
+
+function renderSidebarList(containerId, items, getMeta) {
+  const container = document.getElementById(containerId);
+  clearNode(container);
+  if (items.length === 0) {
+    container.appendChild(el("div", { className: "sidebar-empty", text: containerId === "sidebar-projects" ? "暂无项目" : "暂无芯片或器件" }));
+    return;
+  }
+  for (const item of items) {
+    const active = state.activeView === "pack" && state.activePackId === item.packId;
+    container.appendChild(
+      el(
+        "button",
+        { className: `pack-row ${active ? "active" : ""}`, type: "button", on: { click: () => void openPackView(item.packId) } },
+        el("span", { className: "pack-row-name", text: item.name }),
+        el("span", { className: "pack-row-meta", text: getMeta(item) }),
+      ),
+    );
+  }
+}
+
+function renderSidebar() {
+  if (!state.overview) return;
+  const { vaultDir, manifest, stats } = state.overview;
+  document.getElementById("nav-ingest").classList.toggle("active", state.activeView === "ingest");
+
+  const projects = Object.values(manifest.projects).sort((a, b) => a.slug.localeCompare(b.slug)).map((p) => ({ ...p, packId: `project:${p.slug}` }));
+  renderSidebarList("sidebar-projects", projects, (p) => {
+    const mounted = (p.uses?.chips?.length || 0) + (p.uses?.components?.length || 0);
+    return mounted > 0 ? `${mounted} 公共包` : `${stats.packs?.[p.packId]?.assets ?? 0} 资料`;
+  });
+
+  const shared = [
+    ...Object.values(manifest.chips).map((c) => ({ ...c, packId: `chip:${c.slug}`, kindLabel: "芯片" })),
+    ...Object.values(manifest.components).map((c) => ({ ...c, packId: `component:${c.slug}`, kindLabel: "器件" })),
+  ].sort((a, b) => a.name.localeCompare(b.name));
+  renderSidebarList("sidebar-shared", shared, (item) => item.kindLabel);
+
+  const statusEl = document.getElementById("sidebar-status");
+  statusEl.textContent = `${stats.assets ?? 0} 个资料`;
+  statusEl.title = vaultDir;
+}
+
+function renderAll() {
+  renderTitlebar();
+  renderSidebar();
+  const canvas = document.getElementById("main-canvas");
+  clearNode(canvas);
+  canvas.appendChild(state.activeView === "pack" ? renderPackView() : renderIngestView());
 }
 
 async function refreshOverview() {
   state.overview = await apiJson("/api/overview");
-  renderTopbar();
+  renderTitlebar();
   renderSidebar();
 }
 
+async function reloadPack(packId) {
+  await refreshOverview();
+  await openPackView(packId);
+}
+
 async function openPackView(packId) {
-  const entry = findPackEntry(packId);
-  if (!entry) {
+  if (!findPackEntry(packId)) {
     state.activeView = "ingest";
     state.activePackId = null;
-    renderAll();
-    return;
+    return renderAll();
   }
   state.activeView = "pack";
   state.activePackId = packId;
@@ -253,2234 +261,720 @@ async function openPackView(packId) {
   state.assetSearch = "";
   const data = await apiJson(`/api/packs/${encodeURIComponent(packId)}/assets`);
   state.packAssets = data.assets || [];
-  state.packExamples = data.examples || [];
   renderAll();
-}
-
-function renderTopbar() {
-  if (!state.overview) return;
-  const { vaultDir, manifest, stats, pdfCount, dbSizeBytes, schemaTokenEstimate } = state.overview;
-  document.getElementById("vault-path-badge").textContent = vaultDir;
-  document.getElementById("vault-path-badge").title = `Vault 根目录: ${vaultDir}`;
-  document.getElementById("db-size-badge").textContent = `DB ${formatBytes(dbSizeBytes)}`;
-  document.getElementById("schema-token-badge").textContent = `Schema ~${schemaTokenEstimate} tok`;
-
-  const sharedCount =
-    Object.keys(manifest.chips).length + Object.keys(manifest.components).length;
-  const projectCount = Object.keys(manifest.projects).length;
-
-  const counters = [
-    ["公共包", sharedCount],
-    ["私有项目", projectCount],
-    ["符号", stats.symbols],
-    ["寄存器", stats.registers],
-    ["例程", stats.examples],
-    ["笔记", stats.noteSections],
-    ["PDF", pdfCount ?? 0],
-  ];
-
-  const statsEl = document.getElementById("top-stats");
-  clearNode(statsEl);
-  for (const [label, val] of counters) {
-    statsEl.appendChild(
-      el("div", { className: "stat-chip" }, el("strong", { text: val }), el("span", { text: label })),
-    );
-  }
-}
-
-function renderSidebar() {
-  if (!state.overview) return;
-  const { manifest, stats } = state.overview;
-
-  document.querySelectorAll(".nav-item").forEach((btn) => {
-    btn.classList.toggle("active", state.activeView === btn.dataset.nav);
-  });
-
-  const renderBucket = (containerId, kind, entriesMap) => {
-    const container = document.getElementById(containerId);
-    clearNode(container);
-    const entries = Object.values(entriesMap).sort((a, b) => a.slug.localeCompare(b.slug));
-    if (entries.length === 0) {
-      container.appendChild(el("div", { className: "pack-empty", text: "暂无" }));
-      return;
-    }
-    for (const entry of entries) {
-      const packId = `${kind}:${entry.slug}`;
-      const packStats = stats.packs?.[packId];
-      const active = state.activeView === "pack" && state.activePackId === packId;
-      let badgeEl = null;
-      if (kind === "project") {
-        const mounted = (entry.uses?.chips?.length || 0) + (entry.uses?.components?.length || 0);
-        badgeEl = el("span", { className: "badge badge-project", text: `${mounted} 挂载` });
-      } else {
-        const count = packStats?.assets ?? 0;
-        badgeEl = el("span", {
-          className: `badge ${kind === "chip" ? "badge-chip" : "badge-component"}`,
-          text: `${count}`,
-        });
-      }
-      const btn = el(
-        "button",
-        {
-          className: `pack-item ${active ? "active" : ""}`,
-          type: "button",
-          on: { click: () => void openPackView(packId) },
-        },
-        el(
-          "div",
-          { className: "pack-item-main" },
-          el("span", { className: "pack-item-name", text: entry.name }),
-          el("span", { className: "pack-item-slug", text: entry.slug }),
-        ),
-        badgeEl,
-      );
-      container.appendChild(btn);
-    }
-  };
-
-  renderBucket("sidebar-chips", "chip", manifest.chips);
-  renderBucket("sidebar-components", "component", manifest.components);
-  renderBucket("sidebar-projects", "project", manifest.projects);
-}
-
-function renderAll() {
-  renderTopbar();
-  renderSidebar();
-  const main = document.getElementById("main-view");
-  clearNode(main);
-
-  if (state.activeView === "ingest") {
-    main.appendChild(renderIngestView());
-  } else if (state.activeView === "pack") {
-    main.appendChild(renderPackView());
-  } else if (state.activeView === "debugger") {
-    main.appendChild(renderDebuggerView());
-  } else if (state.activeView === "config") {
-    main.appendChild(renderConfigView());
-  }
 }
 
 async function collectDroppedFiles(dataTransfer) {
   const items = Array.from(dataTransfer.items || []);
-  const hasEntries = items.some((item) => typeof item.webkitGetAsEntry === "function");
-  if (!hasEntries) {
-    return Array.from(dataTransfer.files || []).map((file) => ({
-      file,
-      relPath: file.webkitRelativePath || file.name,
-    }));
+  if (!items.some((item) => typeof item.webkitGetAsEntry === "function")) {
+    return Array.from(dataTransfer.files || []).map((file) => ({ file, relPath: file.webkitRelativePath || file.name }));
   }
-
   const out = [];
   const walkEntry = async (entry, prefix) => {
     if (!entry) return;
     if (entry.isFile) {
       const file = await new Promise((resolve, reject) => entry.file(resolve, reject));
-      const relPath = prefix ? `${prefix}/${entry.name}` : entry.name;
-      out.push({ file, relPath });
+      out.push({ file, relPath: prefix ? `${prefix}/${entry.name}` : entry.name });
     } else if (entry.isDirectory) {
       const reader = entry.createReader();
-      const readBatch = () =>
-        new Promise((resolve, reject) => reader.readEntries(resolve, reject));
-      let entries = await readBatch();
-      while (entries.length > 0) {
+      const readBatch = () => new Promise((resolve, reject) => reader.readEntries(resolve, reject));
+      for (let entries = await readBatch(); entries.length > 0; entries = await readBatch()) {
         const nextPrefix = prefix ? `${prefix}/${entry.name}` : entry.name;
-        for (const child of entries) {
-          await walkEntry(child, nextPrefix);
-        }
-        entries = await readBatch();
+        for (const child of entries) await walkEntry(child, nextPrefix);
       }
     }
   };
-
   for (const item of items) {
     const entry = item.webkitGetAsEntry?.();
-    if (entry) {
-      await walkEntry(entry, "");
-    }
+    if (entry) await walkEntry(entry, "");
   }
   return out;
 }
 
 async function uploadStagedFiles(fileEntries) {
-  if (fileEntries.length === 0) {
-    showToast("未检测到有效文件", "error");
-    return;
-  }
+  if (fileEntries.length === 0) return showToast("未检测到有效文件", "error");
   const form = new FormData();
-  for (const { file, relPath } of fileEntries) {
-    form.append("files", file, relPath || file.name);
-  }
+  for (const { file, relPath } of fileEntries) form.append("files", file, relPath || file.name);
   try {
-    const batch = await apiJson("/api/ingest/stage-upload", {
-      method: "POST",
-      body: form,
-    });
+    const batch = await apiJson("/api/ingest/stage-upload", { method: "POST", body: form });
     setStagedBatch(batch);
-    showToast(
-      `已解析 ${batch.items.length} 个有效文件（忽略 ${batch.ignoredItems.length} 个构建/杂项）`,
-      "success",
-    );
+    showToast(`已解析 ${batch.items.length} 个文件`, "success");
   } catch (err) {
-    showToast(`上传解析失败：${err.message}`, "error");
+    showToast(`解析失败：${err.message}`, "error");
   }
 }
 
 function setStagedBatch(batch) {
   state.stagedBatch = batch;
   state.stagedOverrides = {};
-  const entries = allPackEntries();
   if (!state.stagedTargetPackId || !findPackEntry(state.stagedTargetPackId)) {
-    state.stagedTargetPackId = entries[0]?.packId || "";
+    state.stagedTargetPackId = allPackEntries()[0]?.packId || "";
   }
   renderAll();
 }
 
-function buildPackSelectOptions(selectEl, selectedPackId) {
-  clearNode(selectEl);
-  const groups = [
-    { label: "公共芯片 (Chips)", kind: "chip" },
-    { label: "公共器件 (Components)", kind: "component" },
-    { label: "私有项目 (Projects)", kind: "project" },
-  ];
-  const entries = allPackEntries();
-  for (const grp of groups) {
-    const subset = entries.filter((e) => e.kind === grp.kind);
-    if (subset.length === 0) continue;
-    const og = document.createElement("optgroup");
-    og.label = grp.label;
-    for (const item of subset) {
-      const opt = el("option", { value: item.packId, text: `${item.cfg.name} (${item.packId})` });
-      if (item.packId === selectedPackId) opt.selected = true;
-      og.appendChild(opt);
-    }
-    selectEl.appendChild(og);
-  }
-  if (entries.length === 0) {
-    selectEl.appendChild(el("option", { value: "", text: "请先创建芯片/器件/项目包" }));
-  }
-}
-
-function renderIngestView() {
-  const container = el("div", { className: "view-container" });
-
-  container.appendChild(
-    el(
-      "div",
-      { className: "card" },
-      el(
-        "div",
-        { className: "card-header" },
-        el(
-          "div",
-          {},
-          el("h1", { className: "card-title", text: "导入与规则自动分类工作台" }),
-          el("p", {
-            className: "card-desc",
-            text: "支持直接拖入单文件、目录或 .zip / .tar.gz / .tgz 压缩包。本地自动解压并按规则分类，确认后再写入目标库并建立增量 SQLite 索引。",
-          }),
-        ),
-      ),
-      el(
-        "div",
-        { className: "scope-explainer" },
-        el(
-          "div",
-          { className: "scope-box" },
-          el(
-            "div",
-            { className: "scope-box-title" },
-            el("span", { className: "badge badge-chip", text: "公共资料库" }),
-            el("span", { text: "芯片 SDK / SVD / 公共外设器件" }),
-          ),
-          el("p", {
-            text: "存放跨项目复用的 HAL 库、CMSIS-SVD、原厂例程与通用传感器驱动，不绑定单一硬件板卡。",
-          }),
-        ),
-        el(
-          "div",
-          { className: "scope-box" },
-          el(
-            "div",
-            { className: "scope-box-title" },
-            el("span", { className: "badge badge-project", text: "私有项目库" }),
-            el("span", { text: "板级引脚 / 原理图 / 私有固件" }),
-          ),
-          el("p", {
-            text: "仅在当前项目作用域可见并按需挂载公共包，确保多项目并行开发零串台、Token 预算不膨胀。",
-          }),
-        ),
-      ),
-    ),
-  );
-
-  const fileInput = el("input", {
-    type: "file",
-    multiple: true,
-    className: "hidden",
-    on: {
-      change: () => {
-        const files = Array.from(fileInput.files || []).map((f) => ({
-          file: f,
-          relPath: f.webkitRelativePath || f.name,
-        }));
-        fileInput.value = "";
-        void uploadStagedFiles(files);
-      },
-    },
-  });
-
-  const dirInput = el("input", {
-    type: "file",
-    multiple: true,
-    className: "hidden",
-    attrs: { webkitdirectory: "", directory: "" },
-    on: {
-      change: () => {
-        const files = Array.from(dirInput.files || []).map((f) => ({
-          file: f,
-          relPath: f.webkitRelativePath || f.name,
-        }));
-        dirInput.value = "";
-        void uploadStagedFiles(files);
-      },
-    },
-  });
-
-  const dropzone = el(
-    "div",
-    {
-      className: "dropzone",
-      on: {
-        dragover: (e) => {
-          e.preventDefault();
-          dropzone.classList.add("dragover");
-        },
-        dragleave: () => dropzone.classList.remove("dragover"),
-        drop: async (e) => {
-          e.preventDefault();
-          dropzone.classList.remove("dragover");
-          const files = await collectDroppedFiles(e.dataTransfer);
-          await uploadStagedFiles(files);
-        },
-      },
-    },
-    fileInput,
-    dirInput,
-    el("div", { className: "dropzone-title", text: "拖拽文件、文件夹或压缩包到此处" }),
-    el("div", {
-      className: "dropzone-hint",
-      text: "支持 .zip / .tar.gz / .tgz / .tar 自动解包（自动跳过 __MACOSX、.git、.o/.elf 构建产物）",
-    }),
-    el(
-      "div",
-      { className: "dropzone-actions" },
-      el("button", {
-        className: "btn btn-primary",
-        type: "button",
-        text: "选择文件 / 压缩包",
-        on: { click: () => fileInput.click() },
-      }),
-      el("button", {
-        className: "btn btn-secondary",
-        type: "button",
-        text: "选择文件夹",
-        on: { click: () => dirInput.click() },
-      }),
-    ),
-  );
-
-  const localPathInput = el("input", {
-    className: "input mono",
-    type: "text",
-    placeholder: "/Users/.../STM32Cube_FW_F4 或 /path/to/bundle.zip",
-  });
-
-  const localPathCard = el(
-    "div",
-    {},
-    el("div", { className: "form-label", text: "或直接扫描本机磁盘目录 / 本地压缩包" }),
-    el(
-      "div",
-      { className: "form-group", attrs: { style: "margin-top:6px" } },
-      localPathInput,
-    ),
-    el("button", {
-      className: "btn btn-secondary",
-      type: "button",
-      text: "扫描本地路径并预览分类",
-      on: {
-        click: async () => {
-          const localPath = localPathInput.value.trim();
-          if (!localPath) {
-            showToast("请输入本地目录或压缩包路径", "error");
-            return;
-          }
-          try {
-            const batch = await apiJson("/api/ingest/stage-path", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ localPath }),
-            });
-            setStagedBatch(batch);
-            showToast(`已扫描本地路径：${batch.items.length} 个有效文件`, "success");
-          } catch (err) {
-            showToast(`扫描失败：${err.message}`, "error");
-          }
-        },
-      },
-    }),
-  );
-
-  container.appendChild(
-    el(
-      "div",
-      { className: "card" },
-      el("div", { className: "ingest-grid" }, dropzone, localPathCard),
-    ),
-  );
-
-  if (state.stagedBatch) {
-    container.appendChild(renderStagedReviewCard(state.stagedBatch));
-  }
-
-  return container;
-}
-
-function getEffectiveOverride(item) {
-  return state.stagedOverrides[item.id] || {
-    category: item.category,
-    pdfSubtype: item.pdfSubtype || "general",
-  };
-}
+const getEffectiveOverride = (item) => state.stagedOverrides[item.id] || { category: item.category, pdfSubtype: item.pdfSubtype || "general" };
 
 function updateItemOverride(item, patch) {
-  const current = getEffectiveOverride(item);
-  state.stagedOverrides[item.id] = { ...current, ...patch };
+  state.stagedOverrides[item.id] = { ...getEffectiveOverride(item), ...patch };
   renderAll();
 }
 
 function renderStagedTableRow(item) {
   const effective = getEffectiveOverride(item);
-  const catSelect = el(
-    "select",
-    {
-      className: "select select-compact",
-      on: {
-        change: () =>
-          updateItemOverride(item, {
-            category: catSelect.value,
-            pdfSubtype: catSelect.value === "pdf" ? effective.pdfSubtype || "general" : undefined,
-          }),
-      },
-    },
-    ...Object.entries(CATEGORY_LABELS).map(([val, label]) => {
-      const opt = el("option", { value: val, text: label });
-      if (effective.category === val) opt.selected = true;
-      return opt;
-    }),
+  const catSelect = makeSelect(
+    Object.entries(CATEGORY_LABELS),
+    effective.category,
+    (val) => updateItemOverride(item, { category: val, pdfSubtype: val === "pdf" ? effective.pdfSubtype || "general" : undefined }),
+    "select select-compact",
   );
-
-  let subtypeSelect = null;
-  if (effective.category === "pdf") {
-    subtypeSelect = el(
-      "select",
-      {
-        className: "select select-compact",
-        on: {
-          change: () => updateItemOverride(item, { pdfSubtype: subtypeSelect.value }),
-        },
-      },
-      ...Object.entries(PDF_SUBTYPE_LABELS).map(([val, label]) => {
-        const opt = el("option", { value: val, text: label });
-        if ((effective.pdfSubtype || "general") === val) opt.selected = true;
-        return opt;
-      }),
-    );
-  }
-
-  const confBadgeClass =
-    item.confidence === "high"
-      ? "badge-ok"
-      : item.confidence === "medium"
-        ? "badge-warn"
-        : "badge-neutral";
-
-  return el(
-    "tr",
-    {},
-    el(
-      "td",
-      {},
-      el("div", { className: "mono", text: item.relPath }),
-      el("div", { className: "sub-text", text: `来源: ${item.sourceName}` }),
-    ),
-    el(
-      "td",
-      {},
-      el("div", { className: "row-actions" }, catSelect, subtypeSelect),
-    ),
-    el(
-      "td",
-      {},
-      item.peripheral
-        ? el("span", { className: "badge badge-chip mono", text: item.peripheral })
-        : el("span", { className: "sub-text", text: "-" }),
-    ),
-    el(
-      "td",
-      {},
-      el("span", { className: `badge ${confBadgeClass}`, text: item.confidence }),
-      " ",
-      el("span", { className: "sub-text", text: item.reason }),
-    ),
-    el("td", { className: "mono", text: formatBytes(item.sizeBytes) }),
-  );
+  const subtypeSelect = effective.category === "pdf"
+    ? makeSelect(Object.entries(PDF_SUBTYPE_LABELS), effective.pdfSubtype || "general", (val) => updateItemOverride(item, { pdfSubtype: val }), "select select-compact")
+    : null;
+  const meta = [item.peripheral, item.reason, formatBytes(item.sizeBytes)].filter(Boolean).join(" · ");
+  return el("tr", {}, el("td", {}, el("div", { className: "review-path", text: item.relPath })), el("td", {}, el("div", { className: "form-row" }, catSelect, subtypeSelect)), el("td", { className: "review-meta", text: meta }));
 }
 
-function renderStagedReviewCard(batch) {
-  const card = el("div", { className: "card" });
-
-  const totalBytes = [...batch.items, ...batch.ignoredItems].reduce(
-    (sum, item) => sum + item.sizeBytes,
-    0,
+function renderStagedReview(batch) {
+  const section = el("section", { className: "staged-section" });
+  section.appendChild(
+    el("div", { className: "staged-head" }, el("h2", { className: "section-title", text: `待导入文件 (${batch.items.length})` }), el("span", { className: "muted", text: batch.ignoredItems.length > 0 ? `已忽略 ${batch.ignoredItems.length} 项` : "" })),
   );
-
-  card.appendChild(
-    el(
-      "div",
-      { className: "card-header" },
-      el(
-        "div",
-        {},
-        el("h2", { className: "card-title", text: "自动分类预览与人工校正" }),
-        el("p", {
-          className: "card-desc",
-          text: "确认或调整每条资源的分类与 PDF 子类型后，选择目标库提交导入。",
-        }),
-      ),
-      el(
-        "div",
-        { className: "telemetry-bar" },
-        el("span", { className: "badge badge-ok", text: `待导入 ${batch.items.length} 项` }),
-        el("span", { className: "badge badge-neutral", text: `忽略 ${batch.ignoredItems.length} 项` }),
-        el("span", { className: "badge badge-chip", text: `压缩包解压 ${batch.archiveCount} 个` }),
-        el("span", { className: "badge badge-neutral mono", text: formatBytes(totalBytes) }),
-      ),
-    ),
-  );
-
-  if (batch.warnings.length > 0) {
-    card.appendChild(
-      el(
-        "div",
-        { className: "alert alert-warn" },
-        el("strong", { text: "解包提示与告警：" }),
-        el(
-          "ul",
-          {},
-          batch.warnings.map((w) => el("li", { text: w })),
-        ),
-      ),
-    );
-  }
+  if (batch.warnings.length > 0) section.appendChild(el("ul", { className: "warn-list" }, batch.warnings.map((w) => el("li", { text: w }))));
 
   if (batch.items.length > 0) {
-    card.appendChild(
-      el(
-        "div",
-        { className: "table-wrap" },
-        el(
-          "table",
-          {},
-          el(
-            "thead",
-            {},
-            el(
-              "tr",
-              {},
-              el("th", { text: "文件路径" }),
-              el("th", { text: "目标分类" }),
-              el("th", { text: "外设" }),
-              el("th", { text: "分类依据" }),
-              el("th", { text: "大小" }),
-            ),
-          ),
-          el(
-            "tbody",
-            {},
-            batch.items.map((item) => renderStagedTableRow(item)),
-          ),
-        ),
-      ),
+    section.appendChild(
+      el("table", { className: "review-table" }, el("thead", {}, el("tr", {}, el("th", { text: "文件" }), el("th", { text: "分类" }), el("th", { text: "依据" }))), el("tbody", {}, batch.items.map(renderStagedTableRow))),
     );
   } else {
-    card.appendChild(
-      el("div", {
-        className: "alert alert-info",
-        text: "当前没有默认纳入的有效文件，请在下方“已忽略文件”中手动调整或补充文件。",
-      }),
-    );
+    section.appendChild(el("p", { className: "muted", text: "未识别到待导入文件，可在下方忽略列表中手动改回。" }));
   }
 
   if (batch.ignoredItems.length > 0) {
-    const details = el(
-      "details",
-      { className: "details-box" },
-      el("summary", {
-        text: `已默认忽略 ${batch.ignoredItems.length} 个构建产物 / 杂项（展开可手动改回纳入）`,
-      }),
-      el(
-        "div",
-        { className: "table-wrap", attrs: { style: "margin-top:8px" } },
-        el(
-          "table",
-          {},
-          el(
-            "thead",
-            {},
-            el(
-              "tr",
-              {},
-              el("th", { text: "文件路径" }),
-              el("th", { text: "分类调整" }),
-              el("th", { text: "外设" }),
-              el("th", { text: "忽略原因" }),
-              el("th", { text: "大小" }),
-            ),
-          ),
-          el(
-            "tbody",
-            {},
-            batch.ignoredItems.map((item) => renderStagedTableRow(item)),
-          ),
-        ),
-      ),
+    section.appendChild(
+      el("details", { className: "ignored-details" }, el("summary", { text: `查看已自动忽略的 ${batch.ignoredItems.length} 个构建/系统杂项` }), el("table", { className: "review-table" }, el("tbody", {}, batch.ignoredItems.map(renderStagedTableRow)))),
     );
-    card.appendChild(details);
   }
 
-  const targetSelect = el("select", {
-    className: "select",
-    on: {
-      change: () => {
-        state.stagedTargetPackId = targetSelect.value;
-      },
-    },
-  });
+  const targetSelect = el("select", { className: "select", on: { change: () => (state.stagedTargetPackId = targetSelect.value) } });
   buildPackSelectOptions(targetSelect, state.stagedTargetPackId);
-  if (targetSelect.value && !state.stagedTargetPackId) {
-    state.stagedTargetPackId = targetSelect.value;
-  }
+  if (targetSelect.value && !state.stagedTargetPackId) state.stagedTargetPackId = targetSelect.value;
 
   const commitBtn = el("button", {
-    className: "btn btn-primary",
+    className: "btn primary",
     type: "button",
-    text: "确认导入并建立索引",
+    text: "确认导入",
     disabled: !state.stagedTargetPackId,
     on: {
       click: async () => {
         const packId = targetSelect.value;
-        if (!packId) {
-          showToast("请先选择或创建一个目标包", "error");
-          return;
-        }
+        if (!packId) return showToast("请先新建或选择目标库", "error");
         const { kind, slug } = parsePackIdClient(packId);
         const overrides = {};
         for (const item of [...batch.items, ...batch.ignoredItems]) {
           const eff = state.stagedOverrides[item.id];
-          if (eff) {
-            overrides[item.id] = {
-              category: eff.category,
-              ...(eff.category === "pdf" && eff.pdfSubtype ? { pdfSubtype: eff.pdfSubtype } : {}),
-            };
-          }
+          if (eff) overrides[item.id] = { category: eff.category, ...(eff.category === "pdf" && eff.pdfSubtype ? { pdfSubtype: eff.pdfSubtype } : {}) };
         }
         commitBtn.disabled = true;
-        commitBtn.textContent = "导入与索引中...";
+        commitBtn.textContent = "导入中...";
         try {
-          const res = await apiJson(
-            `/api/ingest/batches/${encodeURIComponent(batch.batchId)}/commit`,
-            {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({
-                packKind: kind,
-                packSlug: slug,
-                ...(Object.keys(overrides).length > 0 ? { overrides } : {}),
-              }),
-            },
-          );
+          const res = await apiMutate("POST", `/api/ingest/batches/${encodeURIComponent(batch.batchId)}/commit`, { packKind: kind, packSlug: slug, ...(Object.keys(overrides).length > 0 ? { overrides } : {}) });
           state.stagedBatch = null;
           state.stagedOverrides = {};
           await refreshOverview();
-          showToast(
-            `已导入 ${res.importedCount} 个文件到 ${res.packId}（索引 ${res.indexResult.symbolsIndexed} 符号 / ${res.indexResult.registersIndexed} 寄存器）`,
-            "success",
-          );
+          showToast(`已导入 ${res.importedCount} 个文件到 ${res.packId}`, "success");
           await openPackView(res.packId);
         } catch (err) {
           commitBtn.disabled = false;
-          commitBtn.textContent = "确认导入并建立索引";
+          commitBtn.textContent = "确认导入";
           showToast(`导入失败：${err.message}`, "error");
         }
       },
     },
   });
 
-  const discardBtn = el("button", {
-    className: "btn btn-secondary",
-    type: "button",
-    text: "放弃暂存",
-    on: {
-      click: async () => {
-        try {
-          await apiJson(`/api/ingest/batches/${encodeURIComponent(batch.batchId)}`, {
-            method: "DELETE",
-          });
-          state.stagedBatch = null;
-          state.stagedOverrides = {};
-          renderAll();
-          showToast("已清空暂存批次", "info");
-        } catch (err) {
-          showToast(err instanceof Error ? err.message : String(err), "error");
-        }
-      },
-    },
-  });
-
-  card.appendChild(
-    el(
-      "div",
-      { className: "commit-bar" },
-      el(
-        "div",
-        { className: "form-row", attrs: { style: "flex:1" } },
-        el(
-          "div",
-          { className: "form-group" },
-          el("label", { className: "form-label", text: "导入目标包" }),
-          targetSelect,
-        ),
-        el("button", {
-          className: "btn btn-secondary",
-          type: "button",
-          text: "+ 新建目标包",
-          on: {
-            click: () =>
-              openCreatePackModal("chip", (createdPackId) => {
-                state.stagedTargetPackId = createdPackId;
-                renderAll();
-              }),
-          },
-        }),
-      ),
-      el("div", { className: "row-actions" }, discardBtn, commitBtn),
-    ),
-  );
-
-  return card;
-}
-
-function renderPackView() {
-  const entry = findPackEntry(state.activePackId);
-  if (!entry) {
-    return el("div", { className: "card", text: "未找到选中的知识包。" });
-  }
-  const { packId, kind, slug, cfg } = entry;
-  const container = el("div", { className: "view-container" });
-
-  const kindBadgeClass =
-    kind === "chip" ? "badge-chip" : kind === "component" ? "badge-component" : "badge-project";
-
-  container.appendChild(
-    el(
-      "div",
-      { className: "card" },
-      el(
-        "div",
-        { className: "card-header" },
-        el(
-          "div",
-          {},
-          el(
-            "div",
-            { className: "row-actions", attrs: { style: "align-items:center;margin-bottom:6px" } },
-            el("span", { className: `badge ${kindBadgeClass}`, text: KIND_LABELS[kind] }),
-            el("span", { className: "badge badge-neutral mono", text: packId }),
-          ),
-          el("h1", { className: "card-title", text: cfg.name }),
-          el("p", {
-            className: "card-desc",
-            text: cfg.description || "暂无描述",
-          }),
-        ),
-        el(
-          "div",
-          { className: "row-actions", attrs: { style: "flex-wrap:wrap" } },
-          el("button", {
-            className: "btn btn-primary btn-sm",
-            type: "button",
-            text: "+ 新建笔记",
-            on: { click: () => openNoteModal(packId, null) },
-          }),
-          el("button", {
-            className: "btn btn-secondary btn-sm",
-            type: "button",
-            text: "导入到此包",
-            on: {
-              click: () => {
-                state.stagedTargetPackId = packId;
-                state.activeView = "ingest";
-                renderAll();
-              },
-            },
-          }),
-          el("button", {
-            className: "btn btn-secondary btn-sm",
-            type: "button",
-            text: "编辑信息",
-            on: { click: () => openEditPackModal(entry) },
-          }),
-          el("button", {
-            className: "btn btn-secondary btn-sm",
-            type: "button",
-            text: "重索引此包",
-            on: {
-              click: async () => {
-                try {
-                  const res = await apiJson("/api/index", {
-                    method: "POST",
-                    headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({ packId, force: true }),
-                  });
-                  await refreshOverview();
-                  await openPackView(packId);
-                  showToast(
-                    `重索引完成：${res.symbolsIndexed} 符号，${res.registersIndexed} 寄存器`,
-                    "success",
-                  );
-                } catch (err) {
-                  showToast(`重索引失败：${err.message}`, "error");
-                }
-              },
-            },
-          }),
-          el("button", {
-            className: "btn btn-danger btn-sm",
-            type: "button",
-            text: "删除包",
-            on: { click: () => openDeletePackModal(entry) },
-          }),
-        ),
-      ),
-    ),
-  );
-
-  if (kind === "project") {
-    container.appendChild(renderProjectConfigPanel(slug, cfg));
-  }
-
-  const assetsCard = el("div", { className: "card" });
-  const catCounts = { all: state.packAssets.length, sdk: 0, svd: 0, example: 0, note: 0, pdf: 0 };
-  for (const asset of state.packAssets) {
-    if (catCounts[asset.category] !== undefined) {
-      catCounts[asset.category] += 1;
-    }
-  }
-
-  const tabs = el("div", { className: "tabs" });
-  const tabDefs = [
-    ["all", `全部 (${catCounts.all})`],
-    ["sdk", `SDK (${catCounts.sdk})`],
-    ["svd", `SVD (${catCounts.svd})`],
-    ["example", `例程 (${catCounts.example})`],
-    ["note", `笔记 (${catCounts.note})`],
-    ["pdf", `PDF (${catCounts.pdf})`],
-  ];
-  for (const [key, label] of tabDefs) {
-    tabs.appendChild(
-      el("button", {
-        className: `tab-btn ${state.assetCategoryFilter === key ? "active" : ""}`,
-        type: "button",
-        text: label,
-        on: {
-          click: () => {
-            state.assetCategoryFilter = key;
-            renderAll();
-          },
-        },
-      }),
-    );
-  }
-
-  const searchInput = el("input", {
-    className: "input",
-    type: "search",
-    placeholder: "筛选路径或文件名...",
-    value: state.assetSearch,
-    attrs: { style: "width:240px" },
-    on: {
-      input: () => {
-        state.assetSearch = searchInput.value;
-        renderAssetTableBody(tbody, packId);
-      },
-    },
-  });
-
-  const tbody = el("tbody");
-  renderAssetTableBody(tbody, packId);
-
-  assetsCard.appendChild(
-    el(
-      "div",
-      { className: "toolbar" },
-      tabs,
-      searchInput,
-    ),
-  );
-
-  assetsCard.appendChild(
-    el(
-      "div",
-      { className: "table-wrap" },
-      el(
-        "table",
-        {},
-        el(
-          "thead",
-          {},
-          el(
-            "tr",
-            {},
-            el("th", { text: "路径" }),
-            el("th", { text: "分类" }),
-            el("th", { text: "索引结构 / 子类型" }),
-            el("th", { text: "大小" }),
-            el("th", { text: "操作" }),
-          ),
-        ),
-        tbody,
-      ),
-    ),
-  );
-
-  if (state.packExamples.length > 0) {
-    assetsCard.appendChild(
-      el(
-        "details",
-        { className: "details-box" },
-        el("summary", { text: `已生成 ${state.packExamples.length} 张例程 L2 摘要卡` }),
-        el(
-          "div",
-          { className: "table-wrap", attrs: { style: "margin-top:8px" } },
-          el(
-            "table",
-            {},
-            el(
-              "thead",
-              {},
-              el(
-                "tr",
-                {},
-                el("th", { text: "例程名称 / 目录" }),
-                el("th", { text: "外设" }),
-                el("th", { text: "标签" }),
-                el("th", { text: "摘要" }),
-              ),
-            ),
-            el(
-              "tbody",
-              {},
-              state.packExamples.map((ex) =>
-                el(
-                  "tr",
-                  {},
-                  el(
-                    "td",
-                    {},
-                    el("div", { text: ex.name }),
-                    el("div", { className: "sub-text mono", text: ex.relDir }),
-                  ),
-                  el(
-                    "td",
-                    {},
-                    ex.peripheral
-                      ? el("span", { className: "badge badge-chip mono", text: ex.peripheral })
-                      : "-",
-                  ),
-                  el("td", { className: "mono sub-text", text: ex.tags.join(", ") || "-" }),
-                  el("td", { text: ex.summary }),
-                ),
-              ),
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-
-  container.appendChild(assetsCard);
-  return container;
-}
-
-function renderAssetTableBody(tbody, packId) {
-  clearNode(tbody);
-  const query = state.assetSearch.trim().toLowerCase();
-  const filtered = state.packAssets.filter((asset) => {
-    if (state.assetCategoryFilter !== "all" && asset.category !== state.assetCategoryFilter) {
-      return false;
-    }
-    if (query && !asset.relPath.toLowerCase().includes(query)) {
-      return false;
-    }
-    return true;
-  });
-
-  if (filtered.length === 0) {
-    tbody.appendChild(
-      el(
-        "tr",
-        {},
-        el("td", {
-          attrs: { colspan: "5" },
-          className: "sub-text",
-          text: "当前筛选条件下没有资产文件。",
-        }),
-      ),
-    );
-    return;
-  }
-
-  for (const asset of filtered) {
-    const indexParts = [];
-    if (asset.symbolCount > 0) indexParts.push(`${asset.symbolCount} 符号`);
-    if (asset.registerCount > 0) indexParts.push(`${asset.registerCount} 寄存器`);
-    if (asset.noteSectionCount > 0) indexParts.push(`${asset.noteSectionCount} 章节`);
-    if (asset.pdfSubtype) indexParts.push(`[${asset.pdfSubtype}]`);
-    if (asset.origin === "local") indexParts.push("workspace 本地绑定");
-
-    const isEditableNote = asset.category === "note" && asset.origin === "vault";
-    const isVaultOwned = asset.origin === "vault";
-
-    const actions = el(
-      "div",
-      { className: "row-actions" },
-      el("button", {
-        className: "btn btn-secondary btn-sm",
-        type: "button",
-        text: isEditableNote ? "查看 / 编辑" : "查看",
-        on: { click: () => void openInspectAssetModal(asset) },
-      }),
-    );
-
-    if (isVaultOwned) {
-      actions.appendChild(
-        el("button", {
-          className: "btn btn-secondary btn-sm",
-          type: "button",
-          text: "移动 / 重分类",
-          on: { click: () => openReclassifyModal(asset) },
-        }),
-      );
-      actions.appendChild(
-        el("button", {
-          className: "btn btn-danger btn-sm",
-          type: "button",
-          text: "删除",
-          on: {
-            click: () => {
-              openConfirmModal(
-                "确认删除资产",
-                `确定从磁盘和索引中永久删除 ${asset.packId}:${asset.relPath} 吗？`,
-                async () => {
-                  await apiJson("/api/assets", {
-                    method: "DELETE",
-                    headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({ packId: asset.packId, relPath: asset.relPath }),
-                  });
-                  await refreshOverview();
-                  await openPackView(packId);
-                  showToast(`已删除 ${asset.relPath}`, "success");
-                },
-              );
-            },
-          },
-        }),
-      );
-    }
-
-    tbody.appendChild(
-      el(
-        "tr",
-        {},
-        el(
-          "td",
-          {},
-          el("div", { className: "mono", text: asset.relPath }),
-          asset.origin === "local"
-            ? el("div", { className: "sub-text mono", text: asset.absPath })
-            : null,
-        ),
-        el(
-          "td",
-          {},
-          el("span", {
-            className: `badge badge-cat-${asset.category}`,
-            text: asset.category.toUpperCase(),
-          }),
-        ),
-        el("td", { className: "sub-text", text: indexParts.join(" · ") || "-" }),
-        el("td", { className: "mono", text: formatBytes(asset.sizeBytes) }),
-        el("td", {}, actions),
-      ),
-    );
-  }
-}
-
-function renderProjectConfigPanel(slug, project) {
-  const manifest = state.overview.manifest;
-  const allChips = Object.values(manifest.chips).sort((a, b) => a.slug.localeCompare(b.slug));
-  const allComps = Object.values(manifest.components).sort((a, b) => a.slug.localeCompare(b.slug));
-
-  const saveUses = async (nextChips, nextComps) => {
+  const cancelBtn = btn("取消", async () => {
     try {
-      await apiJson(`/api/projects/${encodeURIComponent(slug)}`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ uses: { chips: nextChips, components: nextComps } }),
-      });
+      await apiMutate("DELETE", `/api/ingest/batches/${encodeURIComponent(batch.batchId)}`);
+      state.stagedBatch = null;
+      state.stagedOverrides = {};
+      renderAll();
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  }, "btn ghost");
+
+  section.appendChild(
+    el("div", { className: "commit-bar" }, el("div", { className: "commit-target" }, targetSelect, btn("+ 新建目标包", () => openCreatePackModal("any", (id) => { state.stagedTargetPackId = id; renderAll(); }), "btn ghost sm")), el("div", { className: "form-row" }, cancelBtn, commitBtn)),
+  );
+  return section;
+}
+
+function makeFilePicker(isDir) {
+  const input = el("input", {
+    type: "file",
+    multiple: true,
+    className: "hidden",
+    ...(isDir ? { attrs: { webkitdirectory: "", directory: "" } } : {}),
+    on: {
+      change: () => {
+        const files = Array.from(input.files || []).map((f) => ({ file: f, relPath: f.webkitRelativePath || f.name }));
+        input.value = "";
+        void uploadStagedFiles(files);
+      },
+    },
+  });
+  return input;
+}
+
+function renderIngestView() {
+  const view = el("div", {}, el("div", { className: "page-head" }, el("h1", { className: "page-title", text: "导入资料" })));
+  const fileInput = makeFilePicker(false);
+  const dirInput = makeFilePicker(true);
+
+  const dropzone = el(
+    "div",
+    {
+      className: "dropzone",
+      on: {
+        dragover: (e) => { e.preventDefault(); dropzone.classList.add("dragover"); },
+        dragleave: () => dropzone.classList.remove("dragover"),
+        drop: async (e) => {
+          e.preventDefault();
+          dropzone.classList.remove("dragover");
+          await uploadStagedFiles(await collectDroppedFiles(e.dataTransfer));
+        },
+      },
+    },
+    fileInput,
+    dirInput,
+    el("div", { className: "dropzone-icon" }, svgIcon("upload", 24)),
+    el("div", { className: "dropzone-title", text: "拖入文件、文件夹或 .zip / .tar.gz 压缩包" }),
+    el("div", { className: "dropzone-hint", text: "自动分类 SDK、SVD、例程、笔记与 PDF 手册，并过滤构建杂项" }),
+    el("div", { className: "dropzone-actions" }, btn("选择文件", () => fileInput.click()), btn("选择文件夹", () => dirInput.click(), "btn ghost")),
+  );
+
+  const localPathInput = el("input", { className: "input mono", type: "text", placeholder: "或输入本地路径导入，如 /Users/.../STM32Cube_FW_F4" });
+  const scanLocalPath = async () => {
+    const localPath = localPathInput.value.trim();
+    if (!localPath) return showToast("请输入本地目录或压缩包路径", "error");
+    try {
+      const batch = await apiMutate("POST", "/api/ingest/stage-path", { localPath });
+      setStagedBatch(batch);
+      showToast(`已扫描 ${batch.items.length} 个文件`, "success");
+    } catch (err) {
+      showToast(`扫描失败：${err.message}`, "error");
+    }
+  };
+  localPathInput.addEventListener("keydown", (e) => { if (e.key === "Enter") void scanLocalPath(); });
+
+  view.append(
+    dropzone,
+    el("div", { className: "path-row" }, localPathInput, btn("导入路径", () => void scanLocalPath())),
+    el("div", { className: "explainer" }, el("p", { text: "公共库放跨项目复用的芯片 SDK、SVD 与器件资料，按需挂载到项目。" }), el("p", { text: "私有项目放本项目专属板级笔记、原理图与工程文件，查询作用域彼此隔离。" })),
+  );
+  if (state.stagedBatch) view.appendChild(renderStagedReview(state.stagedBatch));
+  return view;
+}
+
+function categoryIconName(category) {
+  if (category === "sdk" || category === "example") return "fileCode";
+  if (category === "svd") return "cpu";
+  if (category === "note") return "fileText";
+  if (category === "pdf") return "bookOpen";
+  return "file";
+}
+
+function renderMountRow(slug, project) {
+  const m = state.overview.manifest;
+  const sharedItems = [
+    ...Object.values(m.chips).map((c) => ({ ...c, kindLabel: "芯片" })),
+    ...Object.values(m.components).map((c) => ({ ...c, kindLabel: "器件" })),
+  ].sort((a, b) => a.name.localeCompare(b.name));
+
+  const saveUses = async (chips, components) => {
+    try {
+      await apiMutate("PATCH", `/api/projects/${encodeURIComponent(slug)}`, { uses: { chips, components } });
       await refreshOverview();
       renderAll();
-      showToast("已更新项目挂载的公共包", "success");
     } catch (err) {
       showToast(`更新挂载失败：${err.message}`, "error");
     }
   };
 
-  const chipPills = el("div", { className: "check-pills" });
-  if (allChips.length === 0) {
-    chipPills.appendChild(el("span", { className: "sub-text", text: "暂无公共芯片包" }));
-  } else {
-    for (const chip of allChips) {
-      const checked = project.uses.chips.includes(chip.slug);
-      const input = el("input", {
-        type: "checkbox",
-        checked,
-        on: {
-          change: () => {
-            const set = new Set(project.uses.chips);
-            if (input.checked) set.add(chip.slug);
-            else set.delete(chip.slug);
-            void saveUses(Array.from(set), project.uses.components);
-          },
-        },
-      });
-      chipPills.appendChild(
-        el("label", { className: "check-pill" }, input, el("span", { text: `${chip.name} (${chip.slug})` })),
-      );
-    }
+  const row = el("div", { className: "mount-row" }, el("span", { className: "mount-label", text: "挂载的公共库" }));
+  if (sharedItems.length === 0) {
+    row.appendChild(btn("+ 添加公共芯片/器件", () => openCreatePackModal("shared"), "btn ghost sm"));
+    return row;
   }
 
-  const compPills = el("div", { className: "check-pills" });
-  if (allComps.length === 0) {
-    compPills.appendChild(el("span", { className: "sub-text", text: "暂无公共器件包" }));
-  } else {
-    for (const comp of allComps) {
-      const checked = project.uses.components.includes(comp.slug);
-      const input = el("input", {
-        type: "checkbox",
-        checked,
-        on: {
-          change: () => {
-            const set = new Set(project.uses.components);
-            if (input.checked) set.add(comp.slug);
-            else set.delete(comp.slug);
-            void saveUses(project.uses.chips, Array.from(set));
-          },
-        },
-      });
-      compPills.appendChild(
-        el("label", { className: "check-pill" }, input, el("span", { text: `${comp.name} (${comp.slug})` })),
-      );
-    }
-  }
-
-  const wsInput = el("input", {
-    className: "input mono",
-    type: "text",
-    value: project.workspacePath || "",
-    placeholder: "/Users/.../my-firmware-repo",
-  });
-
-  const syncWorkspace = async (direction) => {
-    const workspaceDir = wsInput.value.trim() || undefined;
-    try {
-      const res = await apiJson(
-        `/api/projects/${encodeURIComponent(slug)}/sync-workspace`,
+  for (const item of sharedItems) {
+    const isChip = item.kind === "chip";
+    const active = isChip ? project.uses.chips.includes(item.slug) : project.uses.components.includes(item.slug);
+    row.appendChild(
+      el(
+        "button",
         {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            ...(workspaceDir ? { workspaceDir } : {}),
-            direction,
-          }),
-        },
-      );
-      await refreshOverview();
-      await openPackView(`project:${slug}`);
-      showToast(
-        direction === "write"
-          ? `已导出 ${res.configPath || ".embedded-mcp.yaml"}`
-          : "已从工作区 .embedded-mcp.yaml 同步并重建索引",
-        "success",
-      );
-    } catch (err) {
-      showToast(`同步工作区失败：${err.message}`, "error");
-    }
-  };
-
-  return el(
-    "div",
-    { className: "card" },
-    el(
-      "div",
-      { className: "card-header" },
-      el(
-        "div",
-        {},
-        el("h2", { className: "card-title", text: "项目挂载与工作区联动" }),
-        el("p", {
-          className: "card-desc",
-          text: "仅挂载的公共芯片/器件包与本项目的私有资产会在 MCP 查询中生效。",
-        }),
-      ),
-      el("button", {
-        className: "btn btn-primary btn-sm",
-        type: "button",
-        text: "生成本项目 MCP 配置",
-        on: {
-          click: () => {
-            state.configScope = `project:${slug}`;
-            state.activeView = "config";
-            renderAll();
+          className: `mount-pill ${active ? "active" : ""}`,
+          type: "button",
+          on: {
+            click: () => {
+              const chips = new Set(project.uses.chips);
+              const comps = new Set(project.uses.components);
+              const set = isChip ? chips : comps;
+              if (set.has(item.slug)) set.delete(item.slug);
+              else set.add(item.slug);
+              void saveUses(Array.from(chips), Array.from(comps));
+            },
           },
         },
-      }),
-    ),
-    el(
-      "div",
-      { className: "mount-grid" },
-      el("div", { className: "mount-group" }, el("div", { className: "mount-group-title", text: "挂载公共芯片 (Chips)" }), chipPills),
-      el("div", { className: "mount-group" }, el("div", { className: "mount-group-title", text: "挂载公共器件 (Components)" }), compPills),
-    ),
-    el(
-      "div",
-      { className: "form-row", attrs: { style: "margin-top:14px" } },
-      el(
-        "div",
-        { className: "form-group" },
-        el("label", { className: "form-label", text: "本地固件工程工作区路径 (workspacePath)" }),
-        wsInput,
+        el("span", { className: "mount-pill-kind", text: item.kindLabel }),
+        item.name,
       ),
-      el("button", {
-        className: "btn btn-secondary",
-        type: "button",
-        text: "保存路径",
-        on: {
-          click: async () => {
-            try {
-              const trimmed = wsInput.value.trim();
-              await apiJson(`/api/projects/${encodeURIComponent(slug)}`, {
-                method: "PATCH",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ workspacePath: trimmed || null }),
-              });
-              await refreshOverview();
-              await openPackView(`project:${slug}`);
-              showToast("工作区路径已更新", "success");
-            } catch (err) {
-              showToast(`保存失败：${err.message}`, "error");
-            }
-          },
-        },
-      }),
-      el("button", {
-        className: "btn btn-secondary",
-        type: "button",
-        text: "导出 .embedded-mcp.yaml",
-        on: { click: () => void syncWorkspace("write") },
-      }),
-      el("button", {
-        className: "btn btn-secondary",
-        type: "button",
-        text: "从工作区同步",
-        on: { click: () => void syncWorkspace("read") },
-      }),
-    ),
-    renderLocalAssetsDetails(slug, project),
-  );
-}
-
-function renderLocalAssetsDetails(slug, project) {
-  const categories = [
-    ["sdk", "SDK 目录/文件"],
-    ["svd", "SVD 文件"],
-    ["examples", "例程目录"],
-    ["notes", "板级笔记"],
-    ["pdfs", "PDF 手册"],
-  ];
-  const inputs = {};
-  const fields = el("div", { className: "mount-grid", attrs: { style: "margin-top:8px" } });
-  for (const [key, label] of categories) {
-    const area = el("textarea", {
-      className: "textarea",
-      rows: 3,
-      attrs: { style: "min-height:66px" },
-      value: (project.localAssets?.[key] || []).join("\n"),
-      placeholder: "每行一个本地文件或目录绝对路径",
-    });
-    inputs[key] = area;
-    fields.appendChild(
-      el("div", { className: "form-group", attrs: { style: "margin-bottom:0" } }, el("label", { className: "form-label", text: label }), area),
     );
   }
-  const parseLines = (raw) =>
-    raw
-      .split(/\r?\n/)
-      .map((line) => line.trim())
-      .filter((line) => line.length > 0);
-
-  return el(
-    "details",
-    { className: "details-box" },
-    el("summary", { text: "本地工作区关联路径 (localAssets，按需直连外部固件仓库目录)" }),
-    fields,
-    el(
-      "div",
-      { attrs: { style: "margin-top:10px" } },
-      el("button", {
-        className: "btn btn-secondary btn-sm",
-        type: "button",
-        text: "保存 localAssets 并重建索引",
-        on: {
-          click: async () => {
-            try {
-              const localAssets = {};
-              for (const [key] of categories) {
-                localAssets[key] = parseLines(inputs[key].value);
-              }
-              await apiJson(`/api/projects/${encodeURIComponent(slug)}`, {
-                method: "PATCH",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ localAssets }),
-              });
-              await refreshOverview();
-              await openPackView(`project:${slug}`);
-              showToast("已更新 localAssets 并重建项目索引", "success");
-            } catch (err) {
-              showToast(`保存 localAssets 失败：${err.message}`, "error");
-            }
-          },
-        },
-      }),
-    ),
-  );
+  return row;
 }
 
-function renderDebuggerView() {
-  const container = el("div", { className: "view-container" });
-  const entries = allPackEntries();
-  const projects = entries.filter((e) => e.kind === "project");
-
-  const modeSelect = el(
-    "select",
-    {
-      className: "select",
-      on: {
-        change: () => {
-          state.debuggerScopeMode = modeSelect.value;
-          if (state.debuggerScopeMode === "project") {
-            state.debuggerScopeValue = projects[0]?.slug || "";
-          } else if (state.debuggerScopeMode === "pack") {
-            state.debuggerScopeValue = entries[0]?.packId || "";
-          } else {
-            state.debuggerScopeValue = "";
-          }
-          renderAll();
-        },
-      },
-    },
-    ...[
-      ["all", "全部 Vault (unscoped)"],
-      ["project", "私有项目隔离 (project)"],
-      ["pack", "单个知识包 (packId)"],
-      ["workspace", "工作区路径 (workspaceDir)"],
-    ].map(([val, label]) => {
-      const opt = el("option", { value: val, text: label });
-      if (state.debuggerScopeMode === val) opt.selected = true;
-      return opt;
-    }),
+function renderFileList(listEl, packId) {
+  clearNode(listEl);
+  const query = state.assetSearch.trim().toLowerCase();
+  const filtered = state.packAssets.filter(
+    (asset) => (state.assetCategoryFilter === "all" || asset.category === state.assetCategoryFilter) && (!query || asset.relPath.toLowerCase().includes(query)),
   );
 
-  let scopeTargetNode = null;
-  if (state.debuggerScopeMode === "project") {
-    const sel = el("select", {
-      className: "select",
-      on: { change: () => { state.debuggerScopeValue = sel.value; } },
-    });
-    if (projects.length === 0) {
-      sel.appendChild(el("option", { value: "", text: "暂无私有项目" }));
-    } else {
-      for (const p of projects) {
-        const opt = el("option", { value: p.slug, text: `${p.cfg.name} (${p.slug})` });
-        if (state.debuggerScopeValue === p.slug) opt.selected = true;
-        sel.appendChild(opt);
-      }
-      if (!state.debuggerScopeValue) state.debuggerScopeValue = projects[0].slug;
-    }
-    scopeTargetNode = sel;
-  } else if (state.debuggerScopeMode === "pack") {
-    const sel = el("select", {
-      className: "select",
-      on: { change: () => { state.debuggerScopeValue = sel.value; } },
-    });
-    buildPackSelectOptions(sel, state.debuggerScopeValue);
-    if (!state.debuggerScopeValue && sel.value) state.debuggerScopeValue = sel.value;
-    scopeTargetNode = sel;
-  } else if (state.debuggerScopeMode === "workspace") {
-    const inp = el("input", {
-      className: "input mono",
-      type: "text",
-      value: state.debuggerScopeValue,
-      placeholder: "/path/to/workspace",
-      on: { input: () => { state.debuggerScopeValue = inp.value; } },
-    });
-    scopeTargetNode = inp;
+  if (filtered.length === 0) {
+    listEl.appendChild(el("div", { className: "empty-state", text: state.packAssets.length === 0 ? "当前包暂无资料，点击右上角「导入」或「新建笔记」。" : "没有匹配的文件。" }));
+    return;
   }
 
-  const toolSelect = el(
-    "select",
-    {
-      className: "select",
-      on: {
-        change: () => {
-          state.debuggerTool = toolSelect.value;
-          state.debuggerParams = {};
-          renderAll();
-        },
-      },
-    },
-    ...MCP_TOOL_SPECS.map((spec) => {
-      const opt = el("option", { value: spec.name, text: spec.label });
-      if (spec.name === state.debuggerTool) opt.selected = true;
-      return opt;
-    }),
-  );
+  for (const asset of filtered) {
+    const infoParts = [];
+    if (asset.symbolCount > 0) infoParts.push(`${asset.symbolCount} 符号`);
+    else if (asset.registerCount > 0) infoParts.push(`${asset.registerCount} 寄存器`);
+    else if (asset.noteSectionCount > 0) infoParts.push(`${asset.noteSectionCount} 章节`);
+    else if (asset.pdfSubtype) infoParts.push(PDF_SUBTYPE_LABELS[asset.pdfSubtype] || asset.pdfSubtype);
+    infoParts.push(formatBytes(asset.sizeBytes));
 
-  const spec = MCP_TOOL_SPECS.find((s) => s.name === state.debuggerTool) || MCP_TOOL_SPECS[0];
-  const fieldsGrid = el("div", { className: "form-row", attrs: { style: "margin-top:12px" } });
-
-  for (const field of spec.fields) {
-    const val = state.debuggerParams[field.key];
-    let control;
-    if (field.type === "select") {
-      control = el(
-        "select",
-        {
-          className: "select",
-          on: { change: () => { state.debuggerParams[field.key] = control.value; } },
-        },
-        ...field.options.map((optVal) => {
-          const opt = el("option", { value: optVal, text: optVal || "(默认)" });
-          if ((val ?? field.options[0]) === optVal) opt.selected = true;
-          return opt;
-        }),
-      );
-    } else if (field.type === "checkbox") {
-      const checked = val !== undefined ? Boolean(val) : Boolean(field.defaultValue);
-      control = el("input", {
-        type: "checkbox",
-        checked,
-        on: { change: () => { state.debuggerParams[field.key] = control.checked; } },
-      });
-      fieldsGrid.appendChild(
-        el("label", { className: "check-pill" }, control, el("span", { text: field.label })),
-      );
-      continue;
-    } else {
-      control = el("input", {
-        className: "input mono",
-        type: field.type,
-        value: val !== undefined ? String(val) : "",
-        placeholder: field.placeholder || "",
-        min: field.min,
-        max: field.max,
-        on: { input: () => { state.debuggerParams[field.key] = control.value; } },
-      });
-    }
-    fieldsGrid.appendChild(
-      el("div", { className: "form-group" }, el("label", { className: "form-label", text: field.label }), control),
-    );
-  }
-
-  const runBtn = el("button", {
-    className: "btn btn-primary",
-    type: "button",
-    text: "执行查询",
-    on: {
-      click: async () => {
-        const params = {};
-        if (state.debuggerScopeMode === "project" && state.debuggerScopeValue) {
-          params.project = state.debuggerScopeValue;
-        } else if (state.debuggerScopeMode === "pack" && state.debuggerScopeValue) {
-          params.packId = state.debuggerScopeValue;
-        } else if (state.debuggerScopeMode === "workspace" && state.debuggerScopeValue.trim()) {
-          params.workspaceDir = state.debuggerScopeValue.trim();
-        }
-
-        for (const field of spec.fields) {
-          const raw = state.debuggerParams[field.key];
-          if (field.type === "checkbox") {
-            if (raw !== undefined) params[field.key] = Boolean(raw);
-          } else if (field.type === "number") {
-            if (raw !== undefined && String(raw).trim() !== "") {
-              params[field.key] = Number(raw);
-            }
-          } else if (raw !== undefined && String(raw).trim() !== "") {
-            params[field.key] = String(raw).trim();
-          }
-        }
-
-        runBtn.disabled = true;
-        runBtn.textContent = "查询中...";
-        try {
-          state.debuggerResult = await apiJson("/api/query", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ tool: spec.name, params }),
+    const actions = el("div", { className: "file-actions" });
+    if (asset.origin === "vault") {
+      actions.append(
+        btn("移动", (e) => { e.stopPropagation(); openReclassifyModal(asset); }, "btn ghost sm"),
+        btn("删除", (e) => {
+          e.stopPropagation();
+          openConfirmModal("删除文件", `确定从磁盘和索引中删除 ${asset.relPath} 吗？`, "删除", async () => {
+            await apiMutate("DELETE", "/api/assets", { packId: asset.packId, relPath: asset.relPath });
+            await reloadPack(packId);
+            showToast(`已删除 ${asset.relPath}`, "success");
           });
-          renderAll();
-        } catch (err) {
-          showToast(`查询失败：${err.message}`, "error");
-          runBtn.disabled = false;
-          runBtn.textContent = "执行查询";
-        }
-      },
-    },
-  });
-
-  container.appendChild(
-    el(
-      "div",
-      { className: "card" },
-      el(
-        "div",
-        { className: "card-header" },
-        el(
-          "div",
-          {},
-          el("h1", { className: "card-title", text: "MCP 调试台 (Live Token Simulator)" }),
-          el("p", { className: "card-desc", text: spec.desc }),
-        ),
-        runBtn,
-      ),
-      el(
-        "div",
-        { className: "form-row" },
-        el("div", { className: "form-group" }, el("label", { className: "form-label", text: "作用域隔离模式" }), modeSelect),
-        scopeTargetNode
-          ? el("div", { className: "form-group" }, el("label", { className: "form-label", text: "作用域目标" }), scopeTargetNode)
-          : null,
-        el("div", { className: "form-group" }, el("label", { className: "form-label", text: "MCP 工具" }), toolSelect),
-      ),
-      fieldsGrid,
-    ),
-  );
-
-  if (state.debuggerResult) {
-    const { text, meta } = state.debuggerResult;
-    const telemetry = el(
-      "div",
-      { className: "telemetry-bar" },
-      el("span", { className: "badge badge-chip mono", text: `估算 Token: ${meta.estimatedTokens}` }),
-      el("span", {
-        className: `badge ${meta.truncated ? "badge-warn" : "badge-ok"}`,
-        text: `是否截断: ${meta.truncated ? "是 (预算上限保护)" : "否"}`,
-      }),
-      meta.strippedHeaderLines !== undefined
-        ? el("span", { className: "badge badge-neutral", text: `剥离版权头行数: ${meta.strippedHeaderLines}` })
-        : null,
-      el("span", { className: "badge badge-neutral", text: `命中数量: ${meta.resultCount}` }),
-      el("span", {
-        className: "badge badge-project mono",
-        text: `生效隔离包 (${meta.scopeMode}): ${meta.allowedPackIds.join(", ") || "无"}`,
-      }),
-    );
-
-    container.appendChild(
-      el(
-        "div",
-        { className: "card" },
-        el(
-          "div",
-          { className: "card-header" },
-          el("h2", { className: "card-title", text: "返回内容与抗膨胀遥测" }),
-          el("button", {
-            className: "btn btn-secondary btn-sm",
-            type: "button",
-            text: "复制返回结果",
-            on: { click: () => void copyText(text, "查询输出") },
-          }),
-        ),
-        telemetry,
-        el("pre", { className: "code-block", text }),
-      ),
-    );
-  }
-
-  return container;
-}
-
-async function fetchConfigForScope(scopeValue) {
-  state.configScopeLoaded = scopeValue;
-  let url = "/api/config";
-  if (scopeValue.startsWith("project:")) {
-    const slug = scopeValue.slice("project:".length);
-    url = `/api/projects/${encodeURIComponent(slug)}/config`;
-  } else if (scopeValue !== "all") {
-    url = `/api/config?packId=${encodeURIComponent(scopeValue)}`;
-  }
-  try {
-    state.configData = await apiJson(url);
-    renderAll();
-  } catch (err) {
-    state.configData = null;
-    showToast(`获取接入配置失败：${err.message}`, "error");
-  }
-}
-
-function renderConfigView() {
-  const container = el("div", { className: "view-container" });
-  const entries = allPackEntries();
-
-  const scopeSelect = el(
-    "select",
-    {
-      className: "select",
-      on: {
-        change: () => {
-          state.configScope = scopeSelect.value;
-          state.configData = null;
-          state.configScopeLoaded = null;
-          void fetchConfigForScope(state.configScope);
-        },
-      },
-    },
-    el("option", { value: "all", text: "全局 / 按当前工作区自动识别" }),
-    ...entries.map((item) => {
-      const opt = el("option", {
-        value: item.packId,
-        text: `${KIND_LABELS[item.kind]}: ${item.cfg.name} (${item.packId})`,
-      });
-      if (state.configScope === item.packId) opt.selected = true;
-      return opt;
-    }),
-  );
-
-  if (state.configScopeLoaded !== state.configScope) {
-    void fetchConfigForScope(state.configScope);
-  }
-
-  container.appendChild(
-    el(
-      "div",
-      { className: "card" },
-      el(
-        "div",
-        { className: "card-header" },
-        el(
-          "div",
-          {},
-          el("h1", { className: "card-title", text: "一键生成 MCP 接入配置" }),
-          el("p", {
-            className: "card-desc",
-            text: "支持 Antigravity、Cursor 与 Claude Desktop。建议为每个私有项目使用独立的 --project 隔离作用域。",
-          }),
-        ),
-      ),
-      el(
-        "div",
-        { className: "form-group" },
-        el("label", { className: "form-label", text: "选择接入作用域" }),
-        scopeSelect,
-      ),
-    ),
-  );
-
-  if (state.configData) {
-    const cfg = state.configData;
-    container.appendChild(
-      el(
-        "div",
-        { className: "card" },
-        el(
-          "div",
-          { className: "card-header" },
-          el("h2", { className: "card-title", text: "MCP 客户端配置 (mcp_config.json / .cursor/mcp.json)" }),
-          el("button", {
-            className: "btn btn-primary btn-sm",
-            type: "button",
-            text: "一键复制 JSON",
-            on: { click: () => void copyText(cfg.mcpConfigJson, " MCP JSON 配置") },
-          }),
-        ),
-        el("pre", { className: "code-block", text: cfg.mcpConfigJson }),
-      ),
-    );
-
-    container.appendChild(
-      el(
-        "div",
-        { className: "card" },
-        el(
-          "div",
-          { className: "card-header" },
-          el("h2", { className: "card-title", text: "CLI 直接启动命令" }),
-          el("button", {
-            className: "btn btn-secondary btn-sm",
-            type: "button",
-            text: "复制命令",
-            on: { click: () => void copyText(cfg.cliCommand, "启动命令") },
-          }),
-        ),
-        el("pre", { className: "code-block", text: cfg.cliCommand }),
-      ),
-    );
-
-    if (cfg.workspaceYaml) {
-      container.appendChild(
-        el(
-          "div",
-          { className: "card" },
-          el(
-            "div",
-            { className: "card-header" },
-            el("h2", { className: "card-title", text: "项目工作区绑定文件 (.embedded-mcp.yaml)" }),
-            el("button", {
-              className: "btn btn-secondary btn-sm",
-              type: "button",
-              text: "复制 YAML",
-              on: { click: () => void copyText(cfg.workspaceYaml, " .embedded-mcp.yaml") },
-            }),
-          ),
-          el("pre", { className: "code-block", text: cfg.workspaceYaml }),
-        ),
+        }, "btn ghost sm"),
       );
     }
-  }
 
-  container.appendChild(
+    listEl.appendChild(
+      el(
+        "div",
+        {
+          className: "file-row",
+          attrs: { tabindex: "0" },
+          on: { click: () => void openInspectAssetModal(asset), keydown: (e) => { if (e.key === "Enter") void openInspectAssetModal(asset); } },
+        },
+        el("span", { className: "file-icon" }, svgIcon(categoryIconName(asset.category), 15)),
+        el("span", { className: "file-path", text: asset.relPath, title: asset.relPath }),
+        el("span", { className: "file-meta", text: infoParts.join(" · ") }),
+        actions,
+      ),
+    );
+  }
+}
+
+function renderPackView() {
+  const entry = findPackEntry(state.activePackId);
+  if (!entry) return el("div", { className: "empty-state", text: "未找到选中的知识包。" });
+  const { packId, kind, slug, cfg } = entry;
+  const view = el("div");
+
+  view.appendChild(
     el(
       "div",
-      { className: "card" },
-      el("h2", { className: "card-title", text: "与 pdf-mcp 双 MCP 协同建议" }),
-      el("p", {
-        className: "card-desc",
-        text: "embedded-vault-mcp 不向模型倾倒 PDF 原文，而是通过 get_platform_overview 返回按类型（datasheet / reference_manual / schematic / errata）分类的 PDF 绝对路径。遇到需要精读寄存器时序图或电气特性表时，由 Agent 直接把该 absPath 交给 pdf-mcp 分页检索。",
-      }),
+      { className: "page-head" },
+      el("div", {}, el("div", { className: "page-kicker" }, KIND_LABELS[kind], el("span", { className: "mono", text: slug })), el("h1", { className: "page-title", text: cfg.name }), cfg.description ? el("p", { className: "page-desc", text: cfg.description }) : null),
+      el(
+        "div",
+        { className: "head-actions" },
+        btn("导入", () => { state.stagedTargetPackId = packId; state.activeView = "ingest"; renderAll(); }, "btn primary"),
+        btn("新建笔记", () => openNoteModal(packId, null)),
+        el("button", { className: "icon-btn", type: "button", title: "设置", attrs: { "aria-label": "设置" }, on: { click: () => openPackSettingsModal(entry) } }, svgIcon("moreHorizontal", 16)),
+      ),
     ),
   );
 
-  return container;
+  if (kind === "project") view.appendChild(renderMountRow(slug, cfg));
+
+  const segmented = el(
+    "div",
+    { className: "segmented" },
+    [["all", "全部"], ["sdk", "SDK"], ["svd", "SVD"], ["example", "例程"], ["note", "笔记"], ["pdf", "PDF"]].map(([key, label]) =>
+      btn(label, () => { state.assetCategoryFilter = key; renderAll(); }, `seg-btn ${state.assetCategoryFilter === key ? "active" : ""}`),
+    ),
+  );
+  const fileList = el("div", { className: "file-list" });
+  renderFileList(fileList, packId);
+  const searchInput = el("input", { className: "search-input", type: "search", placeholder: "搜索文件...", value: state.assetSearch, on: { input: () => { state.assetSearch = searchInput.value; renderFileList(fileList, packId); } } });
+
+  view.append(el("div", { className: "pack-toolbar" }, segmented, el("div", { className: "search-wrap" }, el("span", { className: "search-icon" }, svgIcon("search", 13)), searchInput)), fileList);
+  return view;
 }
 
-function showModal(title, bodyNode, footerNodes) {
+function showModal(title, bodyNode, footerNodes, opts = {}) {
   const root = document.getElementById("modal-root");
+  document.getElementById("modal-card").classList.toggle("wide", Boolean(opts.wide));
   document.getElementById("modal-title").textContent = title;
   const body = document.getElementById("modal-body");
   const footer = document.getElementById("modal-footer");
   clearNode(body);
   clearNode(footer);
   body.appendChild(bodyNode);
-  for (const node of footerNodes) {
-    footer.appendChild(node);
-  }
+  for (const node of footerNodes) if (node) footer.appendChild(node);
   root.classList.remove("hidden");
 }
 
-function closeModal() {
-  document.getElementById("modal-root").classList.add("hidden");
-}
+const closeModal = () => document.getElementById("modal-root").classList.add("hidden");
 
-function openCreatePackModal(defaultKind, onCreated) {
-  let kind = defaultKind;
-  const kindSelect = el(
-    "select",
-    {
-      className: "select",
-      on: {
-        change: () => {
-          kind = kindSelect.value;
-          wsGroup.classList.toggle("hidden", kind !== "project");
-        },
-      },
-    },
-    ...[
-      ["chip", "公共芯片 (chip)"],
-      ["component", "公共器件 (component)"],
-      ["project", "私有项目 (project)"],
-    ].map(([val, label]) => {
-      const opt = el("option", { value: val, text: label });
-      if (val === kind) opt.selected = true;
-      return opt;
-    }),
-  );
+function openCreatePackModal(mode, onCreated) {
+  let kind = mode === "project" ? "project" : "chip";
+  let slugTouched = false;
+  const nameInput = el("input", { className: "input", type: "text", placeholder: mode === "project" ? "如 飞控主板" : "如 STM32F407VG" });
+  const slugInput = el("input", { className: "input mono", type: "text", placeholder: mode === "project" ? "如 drone-fc" : "如 stm32f407" });
+  const descInput = el("input", { className: "input", type: "text", placeholder: "可选简短说明" });
 
-  const slugInput = el("input", { className: "input mono", type: "text", placeholder: "如 stm32f407 / bme280 / drone-fc" });
-  const nameInput = el("input", { className: "input", type: "text", placeholder: "如 STM32F407VG / 飞控主板" });
-  const descInput = el("input", { className: "input", type: "text", placeholder: "可选说明" });
-  const wsInput = el("input", { className: "input mono", type: "text", placeholder: "可选本地工程根目录路径" });
+  nameInput.addEventListener("input", () => { if (!slugTouched) slugInput.value = slugifyName(nameInput.value); });
+  slugInput.addEventListener("input", () => { slugTouched = slugInput.value.trim().length > 0; });
 
-  const wsGroup = el(
-    "div",
-    { className: `form-group ${kind !== "project" ? "hidden" : ""}` },
-    el("label", { className: "form-label", text: "工作区路径 (可选)" }),
-    wsInput,
-  );
+  const form = el("div");
+  if (mode === "shared" || mode === "any") {
+    const choices = mode === "any" ? [["chip", "芯片"], ["component", "器件"], ["project", "私有项目"]] : [["chip", "芯片"], ["component", "器件"]];
+    const seg = el("div", { className: "segmented" });
+    for (const [val, label] of choices) {
+      seg.appendChild(
+        el("button", {
+          className: `seg-btn ${kind === val ? "active" : ""}`,
+          type: "button",
+          text: label,
+          attrs: { "data-val": val },
+          on: { click: () => { kind = val; seg.querySelectorAll(".seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.val === kind)); } },
+        }),
+      );
+    }
+    form.appendChild(field("类型", seg));
+  }
+  form.append(field("名称", nameInput), field("标识 (slug)", slugInput), field("简介 (可选)", descInput));
 
-  const form = el(
-    "div",
-    {},
-    el("div", { className: "form-group" }, el("label", { className: "form-label", text: "包类型" }), kindSelect),
-    el("div", { className: "form-group" }, el("label", { className: "form-label", text: "Slug (小写字母/数字/._-)" }), slugInput),
-    el("div", { className: "form-group" }, el("label", { className: "form-label", text: "显示名称" }), nameInput),
-    el("div", { className: "form-group" }, el("label", { className: "form-label", text: "描述" }), descInput),
-    wsGroup,
-  );
-
-  const saveBtn = el("button", {
-    className: "btn btn-primary",
-    type: "button",
-    text: "创建",
-    on: {
-      click: async () => {
-        const slug = slugInput.value.trim();
-        const name = nameInput.value.trim();
-        const description = descInput.value.trim();
-        const workspacePath = wsInput.value.trim();
-        try {
-          if (kind === "project") {
-            await apiJson("/api/projects", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({
-                slug,
-                name,
-                description,
-                ...(workspacePath ? { workspacePath } : {}),
-              }),
-            });
-          } else {
-            await apiJson("/api/shared", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ kind, slug, name, description }),
-            });
-          }
-          const createdId = `${kind}:${slug}`;
-          closeModal();
-          await refreshOverview();
-          showToast(`已创建 ${createdId}`, "success");
-          if (onCreated) onCreated(createdId);
-          else await openPackView(createdId);
-        } catch (err) {
-          showToast(`创建失败：${err.message}`, "error");
-        }
-      },
-    },
-  });
-
-  showModal("新建知识包", form, [
-    el("button", { className: "btn btn-secondary", type: "button", text: "取消", on: { click: closeModal } }),
-    saveBtn,
-  ]);
-}
-
-function openEditPackModal(entry) {
-  const nameInput = el("input", { className: "input", type: "text", value: entry.cfg.name });
-  const descInput = el("input", { className: "input", type: "text", value: entry.cfg.description || "" });
-
-  const form = el(
-    "div",
-    {},
-    el("div", { className: "form-group" }, el("label", { className: "form-label", text: "名称" }), nameInput),
-    el("div", { className: "form-group" }, el("label", { className: "form-label", text: "描述" }), descInput),
-  );
-
-  showModal("编辑知识包信息", form, [
-    el("button", { className: "btn btn-secondary", type: "button", text: "取消", on: { click: closeModal } }),
-    el("button", {
-      className: "btn btn-primary",
-      type: "button",
-      text: "保存",
-      on: {
-        click: async () => {
-          try {
-            const url =
-              entry.kind === "project"
-                ? `/api/projects/${encodeURIComponent(entry.slug)}`
-                : `/api/shared/${encodeURIComponent(entry.kind)}/${encodeURIComponent(entry.slug)}`;
-            await apiJson(url, {
-              method: "PATCH",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({
-                name: nameInput.value.trim(),
-                description: descInput.value,
-              }),
-            });
-            closeModal();
-            await refreshOverview();
-            await openPackView(entry.packId);
-            showToast("已保存包信息", "success");
-          } catch (err) {
-            showToast(`保存失败：${err.message}`, "error");
-          }
-        },
-      },
-    }),
-  ]);
-}
-
-function openDeletePackModal(entry) {
-  openConfirmModal(
-    "删除知识包",
-    `确定删除 ${entry.packId} 吗？该包磁盘文件与 SQLite 索引将被一并清理。`,
-    async () => {
-      const url =
-        entry.kind === "project"
-          ? `/api/projects/${encodeURIComponent(entry.slug)}`
-          : `/api/shared/${encodeURIComponent(entry.kind)}/${encodeURIComponent(entry.slug)}`;
-      await apiJson(url, { method: "DELETE" });
-      state.activePackId = null;
-      state.activeView = "ingest";
+  const submit = async () => {
+    const name = nameInput.value.trim();
+    const slug = slugInput.value.trim();
+    const description = descInput.value.trim();
+    if (!name) return showToast("请输入名称", "error");
+    if (!/^[a-z0-9][a-z0-9._-]{0,63}$/.test(slug)) return showToast("标识需以小写字母或数字开头，仅含 [a-z0-9._-]", "error");
+    try {
+      await apiMutate("POST", kind === "project" ? "/api/projects" : "/api/shared", kind === "project" ? { slug, name, description } : { kind, slug, name, description });
+      const createdId = `${kind}:${slug}`;
+      closeModal();
       await refreshOverview();
-      renderAll();
-      showToast(`已删除 ${entry.packId}`, "success");
-    },
-  );
+      showToast(`已创建 ${name}`, "success");
+      if (onCreated) onCreated(createdId);
+      else await openPackView(createdId);
+    } catch (err) {
+      showToast(`创建失败：${err.message}`, "error");
+    }
+  };
+  form.addEventListener("keydown", (e) => { if (e.key === "Enter") void submit(); });
+
+  const title = mode === "project" ? "新建私有项目" : mode === "shared" ? "新建公共库" : "新建目标包";
+  showModal(title, form, [btn("取消", closeModal, "btn ghost"), btn("创建", () => void submit(), "btn primary")]);
+  setTimeout(() => nameInput.focus(), 20);
 }
 
-function openConfirmModal(title, message, onConfirm) {
-  showModal(title, el("p", { text: message }), [
-    el("button", { className: "btn btn-secondary", type: "button", text: "取消", on: { click: closeModal } }),
-    el("button", {
-      className: "btn btn-danger",
-      type: "button",
-      text: "确认删除",
-      on: {
-        click: async () => {
+function openPackSettingsModal(entry) {
+  const { packId, kind, slug, cfg } = entry;
+  const nameInput = el("input", { className: "input", type: "text", value: cfg.name });
+  const descInput = el("input", { className: "input", type: "text", value: cfg.description || "" });
+  const body = el("div", {}, field("名称", nameInput), field("简介", descInput));
+
+  let wsInput = null;
+  if (kind === "project") {
+    wsInput = el("input", { className: "input mono", type: "text", value: cfg.workspacePath || "", placeholder: "/Users/.../firmware-repo" });
+    const syncWorkspace = async (direction) => {
+      const workspaceDir = wsInput.value.trim() || undefined;
+      try {
+        const res = await apiMutate("POST", `/api/projects/${encodeURIComponent(slug)}/sync-workspace`, { ...(workspaceDir ? { workspaceDir } : {}), direction });
+        await reloadPack(packId);
+        closeModal();
+        showToast(direction === "write" ? `已导出 ${res.configPath || ".embedded-mcp.yaml"}` : "已从工作区同步", "success");
+      } catch (err) {
+        showToast(`同步失败：${err.message}`, "error");
+      }
+    };
+    body.append(
+      el("hr", { className: "settings-divider" }),
+      field("本地工作区路径 (.embedded-mcp.yaml)", wsInput),
+      el("div", { className: "form-row" }, btn("导出 .embedded-mcp.yaml", () => void syncWorkspace("write"), "btn sm"), btn("从工作区同步", () => void syncWorkspace("read"), "btn sm")),
+    );
+  }
+
+  body.append(
+    el("hr", { className: "settings-divider" }),
+    el(
+      "div",
+      { className: "danger-zone" },
+      el("span", { className: "muted", text: `标识 ${packId}` }),
+      el(
+        "div",
+        { className: "form-row" },
+        btn("重建索引", async () => {
           try {
-            await onConfirm();
-            closeModal();
+            const res = await apiMutate("POST", "/api/index", { packId, force: true });
+            await reloadPack(packId);
+            showToast(`已索引 ${res.symbolsIndexed} 符号 / ${res.registersIndexed} 寄存器`, "success");
           } catch (err) {
-            showToast(`操作失败：${err.message}`, "error");
+            showToast(`重建失败：${err.message}`, "error");
           }
-        },
-      },
-    }),
+        }, "btn sm"),
+        btn(kind === "project" ? "删除项目" : "删除公共包", () => openConfirmModal("删除知识包", `确定永久删除 ${cfg.name} (${packId}) 及其全部文件与索引吗？`, "确认删除", async () => {
+          await apiMutate("DELETE", packEndpoint(kind, slug));
+          state.activePackId = null;
+          state.activeView = "ingest";
+          await refreshOverview();
+          renderAll();
+          showToast(`已删除 ${cfg.name}`, "success");
+        }), "btn danger sm"),
+      ),
+    ),
+  );
+
+  const saveSettings = async () => {
+    const name = nameInput.value.trim();
+    if (!name) return showToast("名称不能为空", "error");
+    try {
+      const payload = kind === "project" ? { name, description: descInput.value, workspacePath: wsInput.value.trim() || null } : { name, description: descInput.value };
+      await apiMutate("PATCH", packEndpoint(kind, slug), payload);
+      closeModal();
+      await reloadPack(packId);
+      showToast("已保存设置", "success");
+    } catch (err) {
+      showToast(`保存失败：${err.message}`, "error");
+    }
+  };
+
+  showModal(`设置 · ${cfg.name}`, body, [btn("取消", closeModal, "btn ghost"), btn("保存", () => void saveSettings(), "btn primary")]);
+}
+
+function openConfirmModal(title, message, confirmLabel, onConfirm) {
+  showModal(title, el("p", { text: message, attrs: { style: "margin:0" } }), [
+    btn("取消", closeModal, "btn ghost"),
+    btn(confirmLabel, async () => { try { await onConfirm(); closeModal(); } catch (err) { showToast(`操作失败：${err.message}`, "error"); } }, "btn danger"),
   ]);
 }
 
 function openNoteModal(packId, existingAsset, existingContent = "") {
   const isNew = !existingAsset;
-  const relInput = el("input", {
-    className: "input mono",
-    type: "text",
-    value: existingAsset ? existingAsset.relPath.replace(/^notes\//, "") : "board_pinout.md",
-    disabled: !isNew,
-    placeholder: "board_pinout.md 或 pins.csv",
-  });
-  const contentArea = el("textarea", {
-    className: "textarea",
-    rows: 16,
-    value: existingContent || (isNew ? "# 板级硬件笔记\n\n## 引脚分配\n\n- SPI1: PA5/PA6/PA7\n" : ""),
-  });
+  const relInput = el("input", { className: "input mono", type: "text", value: existingAsset ? existingAsset.relPath.replace(/^notes\//, "") : "board_pinout.md", disabled: !isNew, placeholder: "board_pinout.md" });
+  const contentArea = el("textarea", { className: "textarea", rows: 16, value: existingContent || (isNew ? "# 硬件笔记\n\n## 引脚与总线\n\n" : "") });
 
-  const body = el(
-    "div",
-    {},
-    el("div", { className: "form-group" }, el("label", { className: "form-label", text: "notes/ 下相对文件名 (.md / .csv / .txt)" }), relInput),
-    el("div", { className: "form-group" }, el("label", { className: "form-label", text: "笔记内容" }), contentArea),
+  showModal(
+    isNew ? "新建笔记" : existingAsset.relPath,
+    el("div", {}, field("笔记路径 (notes/)", relInput), field("内容", contentArea)),
+    [
+      btn("关闭", closeModal, "btn ghost"),
+      btn("保存", async () => {
+        try {
+          const relPath = relInput.value.trim();
+          await apiMutate("PUT", `/api/packs/${encodeURIComponent(packId)}/notes`, { relPath, content: contentArea.value });
+          closeModal();
+          await reloadPack(packId);
+          showToast(`已保存 ${relPath.replace(/^notes\//, "")}`, "success");
+        } catch (err) {
+          showToast(`保存失败：${err.message}`, "error");
+        }
+      }, "btn primary"),
+    ],
+    { wide: true },
   );
-
-  showModal(isNew ? `新建笔记 (${packId})` : `编辑笔记 (${existingAsset.relPath})`, body, [
-    el("button", { className: "btn btn-secondary", type: "button", text: "关闭", on: { click: closeModal } }),
-    el("button", {
-      className: "btn btn-primary",
-      type: "button",
-      text: "保存并重建索引",
-      on: {
-        click: async () => {
-          try {
-            const relPath = relInput.value.trim();
-            await apiJson(`/api/packs/${encodeURIComponent(packId)}/notes`, {
-              method: "PUT",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ relPath, content: contentArea.value }),
-            });
-            closeModal();
-            await refreshOverview();
-            await openPackView(packId);
-            showToast(`笔记已保存并索引：notes/${relPath.replace(/^notes\//, "")}`, "success");
-          } catch (err) {
-            showToast(`保存笔记失败：${err.message}`, "error");
-          }
-        },
-      },
-    }),
-  ]);
+  setTimeout(() => (isNew ? relInput : contentArea).focus(), 20);
 }
+
+const buildInspectSection = (summaryText, rows) =>
+  el("details", { className: "inspect-section" }, el("summary", { text: summaryText }), el("table", { className: "review-table" }, el("tbody", {}, rows)));
 
 async function openInspectAssetModal(asset) {
   try {
-    const data = await apiJson(
-      `/api/assets/content?packId=${encodeURIComponent(asset.packId)}&relPath=${encodeURIComponent(asset.relPath)}`,
-    );
+    const data = await apiJson(`/api/assets/content?packId=${encodeURIComponent(asset.packId)}&relPath=${encodeURIComponent(asset.relPath)}`);
+    if (asset.category === "note" && asset.origin === "vault" && !data.isBinary) return openNoteModal(asset.packId, asset, data.content || "");
 
-    if (asset.category === "note" && asset.origin === "vault" && !data.isBinary) {
-      openNoteModal(asset.packId, asset, data.content || "");
-      return;
-    }
-
-    const body = el("div");
-    body.appendChild(
-      el(
-        "div",
-        { className: "telemetry-bar" },
-        el("span", { className: "badge badge-neutral mono", text: `${asset.packId}:${asset.relPath}` }),
-        el("span", { className: `badge badge-cat-${asset.category}`, text: asset.category.toUpperCase() }),
-        el("span", { className: "badge badge-neutral mono", text: formatBytes(asset.sizeBytes) }),
-        data.truncated ? el("span", { className: "badge badge-warn", text: "预览已截断至 200KB" }) : null,
-      ),
+    const body = el(
+      "div",
+      {},
+      el("div", { className: "inspect-meta" }, el("span", { text: CATEGORY_LABELS[asset.category] || asset.category }), el("span", { className: "mono", text: formatBytes(asset.sizeBytes) }), asset.pdfSubtype ? el("span", { text: PDF_SUBTYPE_LABELS[asset.pdfSubtype] || asset.pdfSubtype }) : null, data.truncated ? el("span", { text: "已截断至 200 KB" }) : null),
     );
+    const footer = [btn("关闭", closeModal, "btn primary")];
 
     if (asset.category === "pdf") {
-      body.appendChild(
-        el("div", {
-          className: "alert alert-info",
-          text: `PDF 文档不加载全文到面板，绝对路径：${asset.absPath}（可交给 pdf-mcp 检索）。`,
-        }),
-      );
+      body.append(el("pre", { className: "code-block", text: asset.absPath }), el("p", { className: "muted", attrs: { style: "margin:10px 0 0;font-size:12px" }, text: "供 pdf-mcp 按需分页读取本地 PDF 原文。" }));
+      footer.unshift(btn("复制路径", () => void copyText(asset.absPath, " PDF 路径")));
     } else if (data.isBinary) {
-      body.appendChild(
-        el("div", { className: "alert alert-info", text: "二进制文件不支持文本预览。" }),
-      );
+      body.appendChild(el("p", { className: "muted", text: "二进制文件不支持文本预览。" }));
     } else {
       body.appendChild(el("pre", { className: "preview-block", text: data.content || "" }));
     }
 
     if (data.symbols?.length > 0) {
-      body.appendChild(
-        el(
-          "details",
-          { className: "details-box", attrs: { open: "" } },
-          el("summary", { text: `已索引 C/C++ 符号 (${data.symbols.length})` }),
-          el(
-            "div",
-            { className: "table-wrap", attrs: { style: "margin-top:8px" } },
-            el(
-              "table",
-              {},
-              el("thead", {}, el("tr", {}, el("th", { text: "名称" }), el("th", { text: "类型" }), el("th", { text: "行号" }), el("th", { text: "签名" }))),
-              el(
-                "tbody",
-                {},
-                data.symbols.map((s) =>
-                  el("tr", {}, el("td", { className: "mono", text: s.name }), el("td", { text: s.kind }), el("td", { className: "mono", text: `${s.startLine}-${s.endLine}` }), el("td", { className: "mono", text: s.signature })),
-                ),
-              ),
-            ),
-          ),
-        ),
-      );
+      body.appendChild(buildInspectSection(`符号 (${data.symbols.length})`, data.symbols.map((s) => el("tr", {}, el("td", { className: "review-path", text: s.name }), el("td", { className: "review-meta", text: `${s.kind} · L${s.startLine}-${s.endLine}` }), el("td", { className: "review-meta mono", text: s.signature })))));
     }
-
     if (data.registers?.length > 0) {
-      body.appendChild(
-        el(
-          "details",
-          { className: "details-box", attrs: { open: "" } },
-          el("summary", { text: `已索引 SVD 寄存器 (${data.registers.length})` }),
-          el(
-            "div",
-            { className: "table-wrap", attrs: { style: "margin-top:8px" } },
-            el(
-              "table",
-              {},
-              el("thead", {}, el("tr", {}, el("th", { text: "外设" }), el("th", { text: "寄存器" }), el("th", { text: "偏移" }), el("th", { text: "位域数" }))),
-              el(
-                "tbody",
-                {},
-                data.registers.map((r) =>
-                  el("tr", {}, el("td", { className: "mono", text: r.peripheral }), el("td", { className: "mono", text: r.registerName }), el("td", { className: "mono", text: r.addressOffset }), el("td", { className: "mono", text: String(r.fields?.length || 0) })),
-                ),
-              ),
-            ),
-          ),
-        ),
-      );
+      body.appendChild(buildInspectSection(`寄存器 (${data.registers.length})`, data.registers.map((r) => el("tr", {}, el("td", { className: "review-path", text: `${r.peripheral}.${r.registerName}` }), el("td", { className: "review-meta mono", text: r.addressOffset }), el("td", { className: "review-meta", text: `${r.fields?.length || 0} 位域` })))));
     }
 
-    showModal(`资产详情 · ${asset.relPath}`, body, [
-      el("button", { className: "btn btn-primary", type: "button", text: "关闭", on: { click: closeModal } }),
-    ]);
+    showModal(asset.relPath, body, footer, { wide: true });
   } catch (err) {
-    showToast(`加载资产详情失败：${err.message}`, "error");
+    showToast(`读取失败：${err.message}`, "error");
   }
 }
 
 function openReclassifyModal(asset) {
   const targetPackSelect = el("select", { className: "select" });
   buildPackSelectOptions(targetPackSelect, asset.packId);
-
-  const targetCatSelect = el(
-    "select",
-    {
-      className: "select",
-      on: {
-        change: () => subtypeGroup.classList.toggle("hidden", targetCatSelect.value !== "pdf"),
-      },
-    },
-    ...["sdk", "svd", "example", "note", "pdf"].map((cat) => {
-      const opt = el("option", { value: cat, text: CATEGORY_LABELS[cat] });
-      if (cat === asset.category) opt.selected = true;
-      return opt;
-    }),
-  );
-
-  const strippedSubRel = asset.relPath.replace(/^(sdk|svd|examples|notes|pdfs)\//, "");
-  const targetRelInput = el("input", {
-    className: "input mono",
-    type: "text",
-    value: strippedSubRel,
+  let targetCategory = asset.category;
+  const targetCatSelect = makeSelect(["sdk", "svd", "example", "note", "pdf"].map((cat) => [cat, CATEGORY_LABELS[cat]]), asset.category, (val) => {
+    targetCategory = val;
+    subtypeGroup.classList.toggle("hidden", val !== "pdf");
   });
+  const targetRelInput = el("input", { className: "input mono", type: "text", value: asset.relPath.replace(/^(sdk|svd|examples|notes|pdfs)\//, "") });
+  let pdfSubtype = asset.pdfSubtype || "general";
+  const subtypeGroup = field("PDF 类型", makeSelect(Object.entries(PDF_SUBTYPE_LABELS), pdfSubtype, (val) => (pdfSubtype = val)));
+  subtypeGroup.classList.toggle("hidden", asset.category !== "pdf");
 
-  const subtypeSelect = el(
-    "select",
-    { className: "select" },
-    ...Object.entries(PDF_SUBTYPE_LABELS).map(([val, label]) => {
-      const opt = el("option", { value: val, text: label });
-      if ((asset.pdfSubtype || "general") === val) opt.selected = true;
-      return opt;
-    }),
-  );
-  const subtypeGroup = el(
-    "div",
-    { className: `form-group ${asset.category !== "pdf" ? "hidden" : ""}` },
-    el("label", { className: "form-label", text: "PDF 子类型" }),
-    subtypeSelect,
-  );
-
-  const body = el(
-    "div",
-    {},
-    el("div", { className: "alert alert-info mono", text: `当前位置：${asset.packId}:${asset.relPath}` }),
-    el("div", { className: "form-group" }, el("label", { className: "form-label", text: "目标包（支持在公共库与私有项目之间迁移）" }), targetPackSelect),
-    el("div", { className: "form-group" }, el("label", { className: "form-label", text: "目标分类" }), targetCatSelect),
-    el("div", { className: "form-group" }, el("label", { className: "form-label", text: "分类目录内相对路径" }), targetRelInput),
-    subtypeGroup,
-  );
-
-  showModal("移动 / 重分类资产", body, [
-    el("button", { className: "btn btn-secondary", type: "button", text: "取消", on: { click: closeModal } }),
-    el("button", {
-      className: "btn btn-primary",
-      type: "button",
-      text: "执行移动并更新索引",
-      on: {
-        click: async () => {
-          try {
-            const targetPackId = targetPackSelect.value;
-            const targetCategory = targetCatSelect.value;
-            const targetRelPath = targetRelInput.value.trim();
-            await apiJson("/api/assets/reclassify", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({
-                packId: asset.packId,
-                relPath: asset.relPath,
-                targetCategory,
-                targetPackId,
-                ...(targetRelPath ? { targetRelPath } : {}),
-                ...(targetCategory === "pdf" ? { pdfSubtype: subtypeSelect.value } : {}),
-              }),
-            });
-            closeModal();
-            await refreshOverview();
-            await openPackView(state.activePackId || targetPackId);
-            showToast("资产已移动并重新建立索引", "success");
-          } catch (err) {
-            showToast(`移动失败：${err.message}`, "error");
-          }
-        },
-      },
-    }),
+  showModal("移动文件", el("div", {}, field("目标库", targetPackSelect), field("分类", targetCatSelect), field("相对路径", targetRelInput), subtypeGroup), [
+    btn("取消", closeModal, "btn ghost"),
+    btn("确定", async () => {
+      try {
+        const targetPackId = targetPackSelect.value;
+        const targetRelPath = targetRelInput.value.trim();
+        await apiMutate("POST", "/api/assets/reclassify", {
+          packId: asset.packId,
+          relPath: asset.relPath,
+          targetCategory,
+          targetPackId,
+          ...(targetRelPath ? { targetRelPath } : {}),
+          ...(targetCategory === "pdf" ? { pdfSubtype } : {}),
+        });
+        closeModal();
+        await reloadPack(state.activePackId || targetPackId);
+        showToast("文件已移动", "success");
+      } catch (err) {
+        showToast(`移动失败：${err.message}`, "error");
+      }
+    }, "btn primary"),
   ]);
 }
 
-function wireStaticListeners() {
-  document.querySelectorAll(".nav-item").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      state.activeView = btn.dataset.nav;
-      if (state.activeView !== "pack") {
-        state.activePackId = null;
-      }
-      renderAll();
-    });
+function openMcpConfigModal() {
+  let currentScope = state.activeView === "pack" && state.activePackId?.startsWith("project:") ? state.activePackId : "all";
+  let activeTab = "json";
+  let cfgData = null;
+
+  const scopeSelect = makeSelect(
+    [["all", "全部 Vault（默认）"], ...allPackEntries().map((item) => [item.packId, `${KIND_LABELS[item.kind]} · ${item.cfg.name}`])],
+    currentScope,
+    (val) => { currentScope = val; void loadScope(); },
+  );
+  const tabBar = el("div", { className: "segmented hidden", attrs: { style: "margin-bottom:12px" } });
+  const codePre = el("pre", { className: "code-block", text: "加载中..." });
+  const copyBtn = el("button", {
+    className: "btn primary",
+    type: "button",
+    text: "复制配置",
+    disabled: true,
+    on: {
+      click: () => {
+        if (!cfgData) return;
+        const text = activeTab === "yaml" && cfgData.workspaceYaml ? cfgData.workspaceYaml : cfgData.mcpConfigJson;
+        void copyText(text, activeTab === "yaml" ? " YAML" : " MCP 配置");
+      },
+    },
   });
 
-  document.getElementById("btn-new-chip").addEventListener("click", () => openCreatePackModal("chip"));
-  document.getElementById("btn-new-component").addEventListener("click", () => openCreatePackModal("component"));
+  const renderConfigContent = () => {
+    if (!cfgData) return;
+    const hasYaml = Boolean(cfgData.workspaceYaml);
+    tabBar.classList.toggle("hidden", !hasYaml);
+    if (!hasYaml) activeTab = "json";
+    clearNode(tabBar);
+    if (hasYaml) {
+      for (const [key, label] of [["json", "mcpServers JSON"], ["yaml", ".embedded-mcp.yaml"]]) {
+        tabBar.appendChild(btn(label, () => { activeTab = key; renderConfigContent(); }, `seg-btn ${activeTab === key ? "active" : ""}`));
+      }
+    }
+    codePre.textContent = activeTab === "yaml" && cfgData.workspaceYaml ? cfgData.workspaceYaml : cfgData.mcpConfigJson;
+    copyBtn.disabled = false;
+  };
+
+  const loadScope = async () => {
+    copyBtn.disabled = true;
+    codePre.textContent = "加载中...";
+    let url = "/api/config";
+    if (currentScope.startsWith("project:")) url = `/api/projects/${encodeURIComponent(currentScope.slice("project:".length))}/config`;
+    else if (currentScope !== "all") url = `/api/config?packId=${encodeURIComponent(currentScope)}`;
+    try {
+      cfgData = await apiJson(url);
+      renderConfigContent();
+    } catch (err) {
+      codePre.textContent = `加载失败：${err.message}`;
+    }
+  };
+
+  showModal("接入 MCP", el("div", {}, field("作用域", scopeSelect), tabBar, codePre), [btn("关闭", closeModal, "btn ghost"), copyBtn], { wide: true });
+  void loadScope();
+}
+
+function wireStaticListeners() {
+  document.getElementById("btn-toggle-sidebar").addEventListener("click", () => {
+    state.sidebarCollapsed = !state.sidebarCollapsed;
+    document.getElementById("sidebar").classList.toggle("collapsed", state.sidebarCollapsed);
+  });
+  document.getElementById("btn-theme").addEventListener("click", () => applyTheme(state.theme === "dark" ? "light" : "dark"));
+  document.getElementById("btn-open-mcp").addEventListener("click", () => openMcpConfigModal());
+  document.getElementById("nav-ingest").addEventListener("click", () => { state.activeView = "ingest"; state.activePackId = null; renderAll(); });
   document.getElementById("btn-new-project").addEventListener("click", () => openCreatePackModal("project"));
+  document.getElementById("btn-new-shared").addEventListener("click", () => openCreatePackModal("shared"));
 
   document.getElementById("btn-reindex-all").addEventListener("click", async () => {
-    const btn = document.getElementById("btn-reindex-all");
-    btn.disabled = true;
-    btn.textContent = "索引中...";
+    const reindexBtn = document.getElementById("btn-reindex-all");
+    reindexBtn.disabled = true;
+    reindexBtn.classList.add("spin");
     try {
-      const res = await apiJson("/api/index", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({}),
-      });
+      const res = await apiMutate("POST", "/api/index", {});
       await refreshOverview();
-      if (state.activeView === "pack" && state.activePackId) {
-        await openPackView(state.activePackId);
-      } else {
-        renderAll();
-      }
-      showToast(
-        `全库索引完成：${res.packs.length} 个包，新增/更新 ${res.totalIndexedAssets}，跳过 ${res.totalSkippedAssets}`,
-        "success",
-      );
+      if (state.activeView === "pack" && state.activePackId) await openPackView(state.activePackId);
+      else renderAll();
+      showToast(`索引完成：更新 ${res.totalIndexedAssets} 项`, "success");
     } catch (err) {
       showToast(`索引失败：${err.message}`, "error");
     } finally {
-      btn.disabled = false;
-      btn.textContent = "重建全部索引";
+      reindexBtn.disabled = false;
+      reindexBtn.classList.remove("spin");
     }
   });
 
   document.getElementById("modal-close").addEventListener("click", closeModal);
-  document.getElementById("modal-root").addEventListener("click", (e) => {
-    if (e.target.id === "modal-root") closeModal();
-  });
-  document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape") closeModal();
-  });
+  document.getElementById("modal-root").addEventListener("click", (e) => { if (e.target.id === "modal-root") closeModal(); });
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeModal(); });
 }
 
 async function boot() {
+  let savedTheme = "light";
+  try { savedTheme = localStorage.getItem(THEME_KEY) || "light"; } catch {}
+  initStaticIcons();
+  applyTheme(savedTheme);
   wireStaticListeners();
   try {
     await refreshOverview();
