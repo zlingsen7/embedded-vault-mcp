@@ -1,0 +1,999 @@
+import fs from "node:fs";
+import {
+  AssetRecord,
+  ExampleRecord,
+  NoteSectionRecord,
+  PackId,
+  PackIdSchema,
+  RegisterRecord,
+  ResolvedScope,
+  ScopeMode,
+  SymbolKind,
+  SymbolRecord,
+} from "../domain/types.js";
+import { detectPeripheral } from "../ingest/classifier.js";
+import { VaultDb } from "../storage/db.js";
+import { VaultManager } from "../vault/layout.js";
+import {
+  OVERVIEW_PDF_COLLAPSE_THRESHOLD,
+  capTextBudget,
+  estimateTokens,
+  sliceSourceWithBudget,
+} from "./anti_bloat.js";
+
+const OVERVIEW_CHAR_BUDGET = 3800;
+const SYMBOL_CHAR_BUDGET = 4800;
+const REGISTER_CHAR_BUDGET = 4000;
+const EXAMPLE_CHAR_BUDGET = 3200;
+const SOURCE_CHAR_BUDGET = 6800;
+const CODE_SEARCH_CHAR_BUDGET = 4000;
+const NOTES_CHAR_BUDGET = 4800;
+const MAX_CODE_SEARCH_FILE_BYTES = 2 * 1024 * 1024;
+
+export interface QueryScopeOverride {
+  project?: string;
+  workspaceDir?: string;
+  packId?: string;
+}
+
+export interface QueryResultMeta {
+  scopeMode: ScopeMode;
+  allowedPackIds: PackId[];
+  estimatedTokens: number;
+  truncated: boolean;
+  strippedHeaderLines?: number;
+  resultCount: number;
+}
+
+export interface QueryResult {
+  text: string;
+  meta: QueryResultMeta;
+}
+
+export interface GetPlatformOverviewOptions extends QueryScopeOverride {
+  pdfQuery?: string;
+}
+
+export interface LookupSymbolOptions extends QueryScopeOverride {
+  query: string;
+  kind?: SymbolKind;
+  peripheral?: string;
+  limit?: number;
+}
+
+export interface LookupRegisterOptions extends QueryScopeOverride {
+  peripheral?: string;
+  register?: string;
+  query?: string;
+  limit?: number;
+}
+
+export interface SearchExamplesOptions extends QueryScopeOverride {
+  query?: string;
+  peripheral?: string;
+  limit?: number;
+}
+
+export interface ReadSourceOptions extends QueryScopeOverride {
+  ref: string;
+  symbol?: string;
+  startLine?: number;
+  endLine?: number;
+  maxLines?: number;
+  stripLicense?: boolean;
+}
+
+export interface SearchCodeOptions extends QueryScopeOverride {
+  pattern: string;
+  scope?: "sdk" | "example" | "all";
+  peripheral?: string;
+  limit?: number;
+}
+
+export interface GetBoardNotesOptions extends QueryScopeOverride {
+  topic?: string;
+  limit?: number;
+}
+
+function clampBounded(val: number | undefined, fallback: number, min: number, max: number): number {
+  if (val === undefined || !Number.isFinite(val)) {
+    return fallback;
+  }
+  return Math.max(min, Math.min(max, Math.floor(val)));
+}
+
+function escapeMarkdownCell(raw: string | null | undefined): string {
+  if (!raw) {
+    return "";
+  }
+  return raw.replace(/\|/g, "\\|").replace(/\s+/g, " ").trim();
+}
+
+function truncateText(raw: string, maxChars: number): string {
+  const cleaned = raw.trim();
+  if (cleaned.length <= maxChars) {
+    return cleaned;
+  }
+  return `${cleaned.slice(0, Math.max(0, maxChars - 3)).trimEnd()}...`;
+}
+
+function formatPreviewLines(preview: string, maxLines = 12, maxChars = 600): string {
+  const lines = preview.split("\n").slice(0, maxLines).join("\n");
+  return truncateText(lines, maxChars);
+}
+
+function formatBitRange(bitOffset: number, bitWidth: number): string {
+  if (bitWidth <= 1) {
+    return `[${bitOffset}]`;
+  }
+  return `[${bitOffset + bitWidth - 1}:${bitOffset}]`;
+}
+
+function isPrivatePack(packId: PackId): boolean {
+  return packId.startsWith("project:");
+}
+
+function formatExampleKeyFileRef(ex: ExampleRecord, keyFile: string): string {
+  if (ex.relDir === ".") {
+    return `${ex.packId}:examples/${keyFile}`;
+  }
+  if (ex.relDir.startsWith("local/")) {
+    return `${ex.packId}:${ex.relDir}/${keyFile}`;
+  }
+  return `${ex.packId}:examples/${ex.relDir}/${keyFile}`;
+}
+
+function normalizeRelPathCandidate(raw: string): string {
+  const posix = raw.replace(/\\/g, "/").replace(/^\.\//, "").trim();
+  if (!posix || posix.includes("\0")) {
+    throw new Error(`Invalid source ref "${raw}"`);
+  }
+  if (posix.startsWith("/") || /^[a-zA-Z]:/.test(posix)) {
+    throw new Error(`Absolute paths are not allowed in source ref "${raw}"`);
+  }
+  if (posix.split("/").some((seg) => seg === "..")) {
+    throw new Error(`Path traversal rejected in source ref "${raw}"`);
+  }
+  return posix;
+}
+
+export class QueryService {
+  constructor(
+    private readonly vault: VaultManager,
+    private readonly db: VaultDb,
+    private readonly defaultScope?: QueryScopeOverride,
+  ) {}
+
+  private resolveCallScope(opts?: QueryScopeOverride): ResolvedScope {
+    const packId = opts?.packId?.trim() || undefined;
+    const project = opts?.project?.trim() || undefined;
+    const workspaceDir = opts?.workspaceDir?.trim() || undefined;
+
+    if (packId || project || workspaceDir) {
+      return this.vault.resolveScope({ packId, project, workspaceDir });
+    }
+    return this.vault.resolveScope(this.defaultScope);
+  }
+
+  private buildResult(
+    text: string,
+    maxChars: number,
+    scope: ResolvedScope,
+    resultCount: number,
+  ): QueryResult {
+    const capped = capTextBudget(text, maxChars);
+    return {
+      text: capped.text,
+      meta: {
+        scopeMode: scope.mode,
+        allowedPackIds: scope.allowedPackIds,
+        estimatedTokens: capped.estimatedTokens,
+        truncated: capped.truncated,
+        resultCount,
+      },
+    };
+  }
+
+  getPlatformOverview(opts?: GetPlatformOverviewOptions): QueryResult {
+    const scope = this.resolveCallScope(opts);
+    const manifest = this.vault.readManifest();
+    const stats = this.db.getStats(scope.allowedPackIds);
+    const peripherals = this.db.listDistinctPeripherals(scope.allowedPackIds);
+    const noteSections = this.db.listNoteSections({
+      packIds: scope.allowedPackIds,
+      limit: 200,
+    });
+    const pdfAssets = this.db.listAssets({
+      packIds: scope.allowedPackIds,
+      category: "pdf",
+    });
+
+    const privateLabels: string[] = [];
+    const sharedLabels: string[] = [];
+    for (const packId of scope.allowedPackIds) {
+      const colonIdx = packId.indexOf(":");
+      const kind = packId.slice(0, colonIdx);
+      const slug = packId.slice(colonIdx + 1);
+      if (kind === "project") {
+        const name = manifest.projects[slug]?.name;
+        privateLabels.push(name ? `${packId} (${name})` : packId);
+      } else if (kind === "chip") {
+        const name = manifest.chips[slug]?.name;
+        sharedLabels.push(name ? `${packId} (${name})` : packId);
+      } else {
+        const name = manifest.components[slug]?.name;
+        sharedLabels.push(name ? `${packId} (${name})` : packId);
+      }
+    }
+
+    const lines: string[] = [];
+    lines.push(`# Embedded Platform Overview (scope: ${scope.mode})`);
+    lines.push(scope.description);
+    lines.push(`Private packs: ${privateLabels.length > 0 ? privateLabels.join(", ") : "none"}`);
+    lines.push(`Shared packs: ${sharedLabels.length > 0 ? sharedLabels.join(", ") : "none"}`);
+    lines.push(
+      `Indexed: ${stats.assets} assets, ${stats.symbols} symbols, ${stats.registers} registers, ${stats.examples} examples, ${stats.noteSections} note sections`,
+    );
+    lines.push(
+      `Peripherals (${peripherals.length}): ${peripherals.length > 0 ? peripherals.join(", ") : "none"}`,
+    );
+
+    lines.push("");
+    lines.push("## Notes Outline");
+    if (noteSections.length === 0) {
+      lines.push("(no indexed notes in scope)");
+    } else {
+      const grouped = new Map<string, { packId: PackId; relPath: string; headings: string[] }>();
+      for (const sec of noteSections) {
+        const key = `${sec.packId}:${sec.relPath}`;
+        let group = grouped.get(key);
+        if (!group) {
+          group = { packId: sec.packId, relPath: sec.relPath, headings: [] };
+          grouped.set(key, group);
+        }
+        if (group.headings.length < 6) {
+          group.headings.push(sec.heading);
+        }
+      }
+      const orderedGroups = Array.from(grouped.values()).sort((a, b) => {
+        const privDiff = Number(isPrivatePack(b.packId)) - Number(isPrivatePack(a.packId));
+        if (privDiff !== 0) return privDiff;
+        return `${a.packId}:${a.relPath}`.localeCompare(`${b.packId}:${b.relPath}`);
+      });
+      for (const group of orderedGroups) {
+        lines.push(`- ${group.packId}:${group.relPath}: ${group.headings.join("; ")}`);
+      }
+    }
+
+    lines.push("");
+    lines.push("## PDF Catalog (for pdf-mcp)");
+    const pdfQuery = opts?.pdfQuery?.trim() ?? "";
+    if (pdfAssets.length === 0) {
+      lines.push("(no PDFs in scope)");
+    } else if (!pdfQuery && pdfAssets.length > OVERVIEW_PDF_COLLAPSE_THRESHOLD) {
+      const subtypeCounts = new Map<string, number>();
+      for (const pdf of pdfAssets) {
+        const subtype = pdf.pdfSubtype ?? "general";
+        subtypeCounts.set(subtype, (subtypeCounts.get(subtype) ?? 0) + 1);
+      }
+      const breakdown = Array.from(subtypeCounts.entries())
+        .sort((a, b) => a[0].localeCompare(b[0]))
+        .map(([subtype, cnt]) => `${subtype}: ${cnt}`)
+        .join(", ");
+      lines.push(
+        `Collapsed ${pdfAssets.length} PDFs (>${OVERVIEW_PDF_COLLAPSE_THRESHOLD} threshold): ${breakdown}.`,
+      );
+      lines.push(
+        'Pass `pdfQuery` (e.g. "datasheet", "errata", or a chip/peripheral term) to expand matching PDFs and absolute paths.',
+      );
+    } else {
+      const queryLower = pdfQuery.toLowerCase();
+      const matched = pdfQuery
+        ? pdfAssets.filter((pdf) =>
+            `${pdf.packId} ${pdf.relPath} ${pdf.absPath} ${pdf.pdfSubtype ?? ""} ${pdf.summary ?? ""}`
+              .toLowerCase()
+              .includes(queryLower),
+          )
+        : pdfAssets;
+      if (matched.length === 0) {
+        lines.push(`No PDFs matching "${pdfQuery}" (${pdfAssets.length} total in scope).`);
+      } else {
+        for (const pdf of matched) {
+          lines.push(`- [${pdf.pdfSubtype ?? "general"}] (${pdf.packId}) ${pdf.absPath}`);
+        }
+      }
+    }
+
+    return this.buildResult(
+      lines.join("\n"),
+      OVERVIEW_CHAR_BUDGET,
+      scope,
+      scope.allowedPackIds.length,
+    );
+  }
+
+  lookupSymbol(opts: LookupSymbolOptions): QueryResult {
+    const scope = this.resolveCallScope(opts);
+    const query = opts.query.trim();
+    if (!query) {
+      return this.buildResult(
+        "Provide a non-empty symbol `query`.",
+        SYMBOL_CHAR_BUDGET,
+        scope,
+        0,
+      );
+    }
+
+    const limit = clampBounded(opts.limit, 5, 1, 10);
+    const exactMatches = this.db.findSymbolsExact({
+      name: query,
+      packIds: scope.allowedPackIds,
+      kind: opts.kind,
+      peripheral: opts.peripheral,
+      limit,
+    });
+
+    const results: SymbolRecord[] = [];
+    const seenIds = new Set<number>();
+    for (const sym of exactMatches) {
+      if (!seenIds.has(sym.id)) {
+        seenIds.add(sym.id);
+        results.push(sym);
+      }
+    }
+
+    if (results.length < limit) {
+      const ftsMatches = this.db.searchSymbols({
+        query,
+        packIds: scope.allowedPackIds,
+        kind: opts.kind,
+        peripheral: opts.peripheral,
+        limit: limit * 2,
+      });
+      for (const sym of ftsMatches) {
+        if (results.length >= limit) {
+          break;
+        }
+        if (!seenIds.has(sym.id)) {
+          seenIds.add(sym.id);
+          results.push(sym);
+        }
+      }
+    }
+
+    if (results.length === 0) {
+      return this.buildResult(
+        `No symbols found matching "${query}" (scope: ${scope.mode}).`,
+        SYMBOL_CHAR_BUDGET,
+        scope,
+        0,
+      );
+    }
+
+    const blocks: string[] = [
+      `Found ${results.length} symbol(s) for "${query}" (scope: ${scope.mode}):`,
+    ];
+    for (const sym of results) {
+      const metaTags = [sym.kind, ...(sym.peripheral ? [sym.peripheral] : [])].join(", ");
+      const itemLines = [
+        `### ${sym.name} (${metaTags})`,
+        `Ref: ${sym.packId}:${sym.relPath}:${sym.startLine}-${sym.endLine}`,
+        `Sig: ${sym.signature}`,
+      ];
+      if (sym.docComment) {
+        itemLines.push(`Doc: ${truncateText(sym.docComment, 220)}`);
+      }
+      if (sym.bodyPreview) {
+        itemLines.push("Preview:");
+        itemLines.push("```c");
+        itemLines.push(formatPreviewLines(sym.bodyPreview));
+        itemLines.push("```");
+      }
+      blocks.push(itemLines.join("\n"));
+    }
+
+    return this.buildResult(blocks.join("\n\n"), SYMBOL_CHAR_BUDGET, scope, results.length);
+  }
+
+  lookupRegister(opts?: LookupRegisterOptions): QueryResult {
+    const scope = this.resolveCallScope(opts);
+    const peripheral = opts?.peripheral?.trim() || undefined;
+    const register = opts?.register?.trim() || undefined;
+    const query = opts?.query?.trim() || undefined;
+
+    if (peripheral && register) {
+      const limit = clampBounded(opts?.limit, 5, 1, 10);
+      const regs = this.db.listRegistersForPeripheral({
+        peripheral,
+        registerName: register,
+        packIds: scope.allowedPackIds,
+        limit,
+      });
+
+      if (regs.length === 0) {
+        return this.buildResult(
+          `No register "${register}" found in peripheral "${peripheral}" (scope: ${scope.mode}).`,
+          REGISTER_CHAR_BUDGET,
+          scope,
+          0,
+        );
+      }
+
+      const sections = regs.map((reg) => formatRegisterDetail(reg));
+      return this.buildResult(
+        sections.join("\n\n"),
+        REGISTER_CHAR_BUDGET,
+        scope,
+        regs.length,
+      );
+    }
+
+    if (peripheral && !query) {
+      const limit = clampBounded(opts?.limit, 50, 1, 100);
+      const regs = this.db.listRegistersForPeripheral({
+        peripheral,
+        packIds: scope.allowedPackIds,
+        limit,
+      });
+
+      if (regs.length === 0) {
+        return this.buildResult(
+          `No registers found for peripheral "${peripheral}" (scope: ${scope.mode}).`,
+          REGISTER_CHAR_BUDGET,
+          scope,
+          0,
+        );
+      }
+
+      const lines = [
+        `## ${regs[0]?.peripheral ?? peripheral} Registers (${regs.length})`,
+        "| Register | Offset | Reset | Pack | Description |",
+        "| --- | --- | --- | --- | --- |",
+      ];
+      for (const reg of regs) {
+        lines.push(
+          `| ${escapeMarkdownCell(reg.registerName)} | ${escapeMarkdownCell(reg.addressOffset)} | ${escapeMarkdownCell(reg.resetValue ?? "n/a")} | ${reg.packId} | ${escapeMarkdownCell(truncateText(reg.description ?? "", 90))} |`,
+        );
+      }
+      return this.buildResult(lines.join("\n"), REGISTER_CHAR_BUDGET, scope, regs.length);
+    }
+
+    const effectiveQuery = query ?? register;
+    if (effectiveQuery) {
+      const limit = clampBounded(opts?.limit, 10, 1, 25);
+      const regs = this.db.searchRegisters({
+        query: effectiveQuery,
+        peripheral,
+        packIds: scope.allowedPackIds,
+        limit,
+      });
+
+      if (regs.length === 0) {
+        return this.buildResult(
+          `No registers matched "${effectiveQuery}" (scope: ${scope.mode}).`,
+          REGISTER_CHAR_BUDGET,
+          scope,
+          0,
+        );
+      }
+
+      if (regs.length <= 3) {
+        return this.buildResult(
+          regs.map((reg) => formatRegisterDetail(reg)).join("\n\n"),
+          REGISTER_CHAR_BUDGET,
+          scope,
+          regs.length,
+        );
+      }
+
+      const lines = [
+        `Matched ${regs.length} register(s) for "${effectiveQuery}":`,
+        "| Peripheral | Register | Offset | Reset | Description |",
+        "| --- | --- | --- | --- | --- |",
+      ];
+      for (const reg of regs) {
+        lines.push(
+          `| ${escapeMarkdownCell(reg.peripheral)} | ${escapeMarkdownCell(reg.registerName)} | ${escapeMarkdownCell(reg.addressOffset)} | ${escapeMarkdownCell(reg.resetValue ?? "n/a")} | ${escapeMarkdownCell(truncateText(reg.description ?? "", 90))} |`,
+        );
+      }
+      return this.buildResult(lines.join("\n"), REGISTER_CHAR_BUDGET, scope, regs.length);
+    }
+
+    const peripherals = this.db.listRegisterPeripherals(scope.allowedPackIds);
+    if (peripherals.length === 0) {
+      return this.buildResult(
+        `No SVD register peripherals indexed in active scope (${scope.mode}).`,
+        REGISTER_CHAR_BUDGET,
+        scope,
+        0,
+      );
+    }
+
+    const lines = [
+      `Available SVD Peripherals (${peripherals.length}):`,
+      "| Peripheral | Pack | Registers |",
+      "| --- | --- | --- |",
+    ];
+    for (const p of peripherals) {
+      lines.push(`| ${escapeMarkdownCell(p.peripheral)} | ${p.packId} | ${p.registerCount} |`);
+    }
+    return this.buildResult(lines.join("\n"), REGISTER_CHAR_BUDGET, scope, peripherals.length);
+  }
+
+  searchExamples(opts?: SearchExamplesOptions): QueryResult {
+    const scope = this.resolveCallScope(opts);
+    const limit = clampBounded(opts?.limit, 5, 1, 10);
+    const query = opts?.query?.trim() || undefined;
+    const peripheral = opts?.peripheral?.trim() || undefined;
+
+    const examples = query
+      ? this.db.searchExamples({
+          query,
+          packIds: scope.allowedPackIds,
+          peripheral,
+          limit,
+        })
+      : this.db.listExamples({
+          packIds: scope.allowedPackIds,
+          peripheral,
+          limit,
+        });
+
+    if (examples.length === 0) {
+      return this.buildResult(
+        `No examples found${query ? ` for "${query}"` : ""} (scope: ${scope.mode}).`,
+        EXAMPLE_CHAR_BUDGET,
+        scope,
+        0,
+      );
+    }
+
+    const cards: string[] = [
+      `Examples (${examples.length}, L2 summary cards; use read_source on keyFiles for code):`,
+    ];
+    for (const ex of examples) {
+      const refs = ex.keyFiles.slice(0, 8).map((kf) => formatExampleKeyFileRef(ex, kf));
+      cards.push(
+        [
+          `- **${ex.name}** (${ex.packId} | dir: ${ex.relDir} | peripheral: ${ex.peripheral ?? "general"})`,
+          `  Summary: ${truncateText(ex.summary, 280)}`,
+          `  Tags: ${ex.tags.length > 0 ? ex.tags.join(", ") : "none"}`,
+          `  Key files: ${refs.length > 0 ? refs.join(", ") : "none"}`,
+        ].join("\n"),
+      );
+    }
+
+    return this.buildResult(cards.join("\n"), EXAMPLE_CHAR_BUDGET, scope, examples.length);
+  }
+
+  readSource(opts: ReadSourceOptions): QueryResult {
+    const scope = this.resolveCallScope(opts);
+    const assetAndRange = this.resolveScopedAssetRef(opts.ref, scope);
+    const { asset } = assetAndRange;
+
+    if (asset.category === "pdf") {
+      throw new Error(
+        `Cannot read binary PDF "${asset.packId}:${asset.relPath}" as source; pass "${asset.absPath}" to pdf-mcp.`,
+      );
+    }
+    if (!fs.existsSync(asset.absPath) || !fs.statSync(asset.absPath).isFile()) {
+      throw new Error(`Source file missing on disk for "${asset.packId}:${asset.relPath}"`);
+    }
+
+    let startLine = opts.startLine ?? assetAndRange.startLine;
+    let endLine = opts.endLine ?? assetAndRange.endLine;
+    let matchedSymbol: SymbolRecord | undefined;
+
+    if (opts.symbol?.trim()) {
+      const symQuery = opts.symbol.trim();
+      const exactCandidates = this.db
+        .findSymbolsExact({
+          name: symQuery,
+          packIds: [asset.packId],
+          limit: 25,
+        })
+        .filter((s) => s.assetId === asset.id || s.relPath === asset.relPath);
+      const candidates =
+        exactCandidates.length > 0
+          ? exactCandidates
+          : this.db
+              .searchSymbols({
+                query: symQuery,
+                packIds: [asset.packId],
+                limit: 25,
+              })
+              .filter((s) => s.assetId === asset.id || s.relPath === asset.relPath);
+
+      matchedSymbol = candidates[0];
+      if (!matchedSymbol) {
+        throw new Error(
+          `Symbol "${symQuery}" not found in "${asset.packId}:${asset.relPath}"`,
+        );
+      }
+      if (startLine === undefined) {
+        startLine = matchedSymbol.startLine;
+      }
+      if (endLine === undefined) {
+        endLine = matchedSymbol.endLine;
+      }
+    }
+
+    const rawText = fs.readFileSync(asset.absPath, "utf8");
+    const header = `Source: ${asset.packId}:${asset.relPath}${
+      matchedSymbol ? ` (${matchedSymbol.kind} ${matchedSymbol.name})` : ""
+    }`;
+
+    const slice = sliceSourceWithBudget(rawText, {
+      startLine,
+      endLine,
+      maxLines: opts.maxLines,
+      maxChars: Math.max(200, SOURCE_CHAR_BUDGET - header.length - 1),
+      stripLicense: opts.stripLicense,
+    });
+
+    const fullText = slice.text ? `${header}\n${slice.text}` : `${header}\n(no lines in requested range)`;
+    return {
+      text: fullText,
+      meta: {
+        scopeMode: scope.mode,
+        allowedPackIds: scope.allowedPackIds,
+        estimatedTokens: estimateTokens(fullText),
+        truncated: slice.truncated,
+        strippedHeaderLines: slice.strippedHeaderLines,
+        resultCount: slice.linesReturned,
+      },
+    };
+  }
+
+  searchCode(opts: SearchCodeOptions): QueryResult {
+    const scope = this.resolveCallScope(opts);
+    const pattern = opts.pattern.trim();
+    if (!pattern) {
+      return this.buildResult(
+        "Provide a non-empty search `pattern`.",
+        CODE_SEARCH_CHAR_BUDGET,
+        scope,
+        0,
+      );
+    }
+
+    const codeScope = opts.scope ?? "all";
+    const limit = clampBounded(opts.limit, 15, 1, 30);
+    const targetPeripheral = opts.peripheral?.trim().toLowerCase() || undefined;
+
+    let regex: RegExp | null = null;
+    try {
+      regex = new RegExp(pattern, "i");
+    } catch {
+      regex = null;
+    }
+    const literalLower = pattern.toLowerCase();
+    const lineMatches = (line: string): boolean =>
+      regex ? regex.test(line) : line.toLowerCase().includes(literalLower);
+
+    const assets = this.db.listAssets({ packIds: scope.allowedPackIds }).filter((asset) => {
+      if (codeScope === "sdk") return asset.category === "sdk";
+      if (codeScope === "example") return asset.category === "example";
+      return asset.category === "sdk" || asset.category === "example";
+    });
+
+    interface CodeMatch {
+      packId: PackId;
+      relPath: string;
+      lineNo: number;
+      prevLine?: string;
+      line: string;
+      nextLine?: string;
+    }
+
+    const matches: CodeMatch[] = [];
+    let skippedLarge = 0;
+    let hasMore = false;
+
+    for (const asset of assets) {
+      if (asset.sizeBytes > MAX_CODE_SEARCH_FILE_BYTES) {
+        skippedLarge += 1;
+        continue;
+      }
+      if (!fs.existsSync(asset.absPath)) {
+        continue;
+      }
+      const stat = fs.statSync(asset.absPath);
+      if (!stat.isFile() || stat.size > MAX_CODE_SEARCH_FILE_BYTES) {
+        if (stat.isFile() && stat.size > MAX_CODE_SEARCH_FILE_BYTES) {
+          skippedLarge += 1;
+        }
+        continue;
+      }
+
+      const buf = fs.readFileSync(asset.absPath);
+      if (buf.subarray(0, 4096).includes(0)) {
+        continue;
+      }
+      const content = buf.toString("utf8");
+
+      if (targetPeripheral) {
+        const detected = detectPeripheral(asset.relPath, content.slice(0, 4096));
+        if (!detected || detected.toLowerCase() !== targetPeripheral) {
+          continue;
+        }
+      }
+
+      const lines = content.replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
+      for (let idx = 0; idx < lines.length; idx += 1) {
+        const line = lines[idx] ?? "";
+        if (!lineMatches(line)) {
+          continue;
+        }
+        if (matches.length >= limit) {
+          hasMore = true;
+          break;
+        }
+        matches.push({
+          packId: asset.packId,
+          relPath: asset.relPath,
+          lineNo: idx + 1,
+          ...(idx > 0 ? { prevLine: lines[idx - 1] } : {}),
+          line,
+          ...(idx + 1 < lines.length ? { nextLine: lines[idx + 1] } : {}),
+        });
+      }
+
+      if (hasMore) {
+        break;
+      }
+    }
+
+    if (matches.length === 0) {
+      const skippedNote = skippedLarge > 0 ? ` (skipped ${skippedLarge} file(s) >2MB)` : "";
+      return this.buildResult(
+        `No code matches for "${pattern}" in ${codeScope} scope.${skippedNote}`,
+        CODE_SEARCH_CHAR_BUDGET,
+        scope,
+        0,
+      );
+    }
+
+    const out: string[] = [
+      `Code matches for "${pattern}" (${matches.length}${hasMore ? "+" : ""}, mode: ${regex ? "regex" : "literal"}):`,
+    ];
+    for (const m of matches) {
+      out.push(`- ${m.packId}:${m.relPath}:${m.lineNo}`);
+      if (m.prevLine !== undefined) {
+        out.push(`  L${m.lineNo - 1}: ${truncateText(m.prevLine, 180)}`);
+      }
+      out.push(`> L${m.lineNo}: ${truncateText(m.line, 200)}`);
+      if (m.nextLine !== undefined) {
+        out.push(`  L${m.lineNo + 1}: ${truncateText(m.nextLine, 180)}`);
+      }
+    }
+    if (skippedLarge > 0) {
+      out.push(`Note: skipped ${skippedLarge} file(s) larger than 2MB.`);
+    }
+
+    const capped = capTextBudget(out.join("\n"), CODE_SEARCH_CHAR_BUDGET);
+    return {
+      text: capped.text,
+      meta: {
+        scopeMode: scope.mode,
+        allowedPackIds: scope.allowedPackIds,
+        estimatedTokens: capped.estimatedTokens,
+        truncated: capped.truncated || hasMore,
+        resultCount: matches.length,
+      },
+    };
+  }
+
+  getBoardNotes(opts?: GetBoardNotesOptions): QueryResult {
+    const scope = this.resolveCallScope(opts);
+    const topic = opts?.topic?.trim() || undefined;
+
+    if (topic) {
+      const limit = clampBounded(opts?.limit, 8, 1, 20);
+      const rawMatches = this.db.searchNoteSections({
+        query: topic,
+        packIds: scope.allowedPackIds,
+        limit: limit * 2,
+      });
+
+      const ranked = rawMatches
+        .map((sec, idx) => ({ sec, idx }))
+        .sort((a, b) => {
+          const privDiff = Number(isPrivatePack(b.sec.packId)) - Number(isPrivatePack(a.sec.packId));
+          if (privDiff !== 0) return privDiff;
+          return a.idx - b.idx;
+        })
+        .slice(0, limit)
+        .map((entry) => entry.sec);
+
+      if (ranked.length === 0) {
+        return this.buildResult(
+          `No board/pack notes matched "${topic}" (scope: ${scope.mode}).`,
+          NOTES_CHAR_BUDGET,
+          scope,
+          0,
+        );
+      }
+
+      const blocks: string[] = [
+        `Matched ${ranked.length} note section(s) for "${topic}" (private project notes prioritized):`,
+      ];
+      for (const sec of ranked) {
+        const headingPrefix = "#".repeat(Math.max(1, Math.min(4, sec.level)));
+        blocks.push(
+          [
+            `### [${sec.packId}] ${sec.relPath}:${sec.startLine}-${sec.endLine} ${headingPrefix} ${sec.heading}`,
+            truncateText(sec.content || "(empty section)", 1200),
+          ].join("\n"),
+        );
+      }
+      return this.buildResult(blocks.join("\n\n"), NOTES_CHAR_BUDGET, scope, ranked.length);
+    }
+
+    const sections = this.db.listNoteSections({
+      packIds: scope.allowedPackIds,
+      limit: 200,
+    });
+
+    if (sections.length === 0) {
+      return this.buildResult(
+        `No indexed notes found in active scope (${scope.mode}).`,
+        NOTES_CHAR_BUDGET,
+        scope,
+        0,
+      );
+    }
+
+    const grouped = new Map<
+      string,
+      { packId: PackId; relPath: string; items: NoteSectionRecord[] }
+    >();
+    for (const sec of sections) {
+      const key = `${sec.packId}:${sec.relPath}`;
+      let group = grouped.get(key);
+      if (!group) {
+        group = { packId: sec.packId, relPath: sec.relPath, items: [] };
+        grouped.set(key, group);
+      }
+      group.items.push(sec);
+    }
+
+    const ordered = Array.from(grouped.values()).sort((a, b) => {
+      const privDiff = Number(isPrivatePack(b.packId)) - Number(isPrivatePack(a.packId));
+      if (privDiff !== 0) return privDiff;
+      return `${a.packId}:${a.relPath}`.localeCompare(`${b.packId}:${b.relPath}`);
+    });
+
+    const lines: string[] = [
+      `Board & pack notes TOC (${sections.length} section(s) in scope; pass \`topic\` to read content):`,
+    ];
+    for (const group of ordered) {
+      lines.push(`- ${group.packId}:${group.relPath}`);
+      for (const sec of group.items) {
+        const indent = "  ".repeat(Math.max(1, sec.level));
+        lines.push(`${indent}- L${sec.startLine}: ${sec.heading}`);
+      }
+    }
+
+    return this.buildResult(lines.join("\n"), NOTES_CHAR_BUDGET, scope, sections.length);
+  }
+
+  private resolveScopedAssetRef(
+    rawRef: string,
+    scope: ResolvedScope,
+  ): { asset: AssetRecord; startLine?: number; endLine?: number } {
+    const trimmed = rawRef.trim();
+    if (!trimmed || trimmed.includes("\0")) {
+      throw new Error(`Invalid source ref "${rawRef}"`);
+    }
+
+    const firstColon = trimmed.indexOf(":");
+    const secondColon = firstColon > 0 ? trimmed.indexOf(":", firstColon + 1) : -1;
+
+    if (secondColon > firstColon + 1) {
+      const rawPackId = trimmed.slice(0, secondColon);
+      const packId = PackIdSchema.parse(rawPackId);
+
+      if (!scope.allowedPackIds.includes(packId)) {
+        throw new Error(
+          `Access denied: pack "${packId}" is outside active scope (${scope.mode})`,
+        );
+      }
+
+      const rawRest = trimmed.slice(secondColon + 1);
+      const cleanRest = normalizeRelPathCandidate(rawRest);
+      const exactAsset = this.db.getAssetByPath(packId, cleanRest);
+      if (exactAsset) {
+        return { asset: exactAsset };
+      }
+
+      const lineRangeMatch = cleanRest.match(/^(.+?):(\d+)(?:-(\d+))?$/);
+      if (lineRangeMatch && lineRangeMatch[1] && lineRangeMatch[2]) {
+        const pathPart = normalizeRelPathCandidate(lineRangeMatch[1]);
+        const asset = this.db.getAssetByPath(packId, pathPart);
+        if (asset) {
+          const startLine = Number.parseInt(lineRangeMatch[2], 10);
+          const endLine = lineRangeMatch[3] ? Number.parseInt(lineRangeMatch[3], 10) : undefined;
+          return { asset, startLine, endLine };
+        }
+      }
+
+      throw new Error(`Asset "${cleanRest}" not found in "${packId}"`);
+    }
+
+    const findExactInScope = (candidateRel: string): AssetRecord | null => {
+      const hits: AssetRecord[] = [];
+      for (const allowedPackId of scope.allowedPackIds) {
+        const hit = this.db.getAssetByPath(allowedPackId, candidateRel);
+        if (hit) {
+          hits.push(hit);
+        }
+      }
+      if (hits.length === 1 && hits[0]) {
+        return hits[0];
+      }
+      if (hits.length > 1) {
+        const refs = hits.map((a) => `${a.packId}:${a.relPath}`).join(", ");
+        throw new Error(`Ambiguous source ref "${rawRef}": matches ${refs}`);
+      }
+      return null;
+    };
+
+    const cleanRel = normalizeRelPathCandidate(trimmed);
+    const exactMatch = findExactInScope(cleanRel);
+    if (exactMatch) {
+      return { asset: exactMatch };
+    }
+
+    const lineRangeMatch = cleanRel.match(/^(.+?):(\d+)(?:-(\d+))?$/);
+    const pathCandidate = lineRangeMatch?.[1] ? normalizeRelPathCandidate(lineRangeMatch[1]) : cleanRel;
+    const parsedStart = lineRangeMatch?.[2] ? Number.parseInt(lineRangeMatch[2], 10) : undefined;
+    const parsedEnd = lineRangeMatch?.[3] ? Number.parseInt(lineRangeMatch[3], 10) : undefined;
+
+    if (pathCandidate !== cleanRel) {
+      const rangeMatch = findExactInScope(pathCandidate);
+      if (rangeMatch) {
+        return { asset: rangeMatch, startLine: parsedStart, endLine: parsedEnd };
+      }
+    }
+
+    const scopedAssets = this.db.listAssets({ packIds: scope.allowedPackIds });
+    const suffixMatches = scopedAssets.filter(
+      (a) => a.relPath === pathCandidate || a.relPath.endsWith(`/${pathCandidate}`),
+    );
+    if (suffixMatches.length === 1 && suffixMatches[0]) {
+      return {
+        asset: suffixMatches[0],
+        ...(pathCandidate !== cleanRel ? { startLine: parsedStart, endLine: parsedEnd } : {}),
+      };
+    }
+    if (suffixMatches.length > 1) {
+      const refs = suffixMatches.map((a) => `${a.packId}:${a.relPath}`).join(", ");
+      throw new Error(`Ambiguous source ref "${rawRef}": matches ${refs}`);
+    }
+
+    throw new Error(`Source ref "${rawRef}" not found in active scope (${scope.mode})`);
+  }
+}
+
+function formatRegisterDetail(reg: RegisterRecord): string {
+  const lines: string[] = [
+    `### ${reg.peripheral}.${reg.registerName} (${reg.packId})`,
+    `Offset: ${reg.addressOffset} | Reset: ${reg.resetValue ?? "n/a"} | Size: ${reg.sizeBits ?? "?"}b | Access: ${reg.access ?? "n/a"}`,
+  ];
+  if (reg.description) {
+    lines.push(escapeMarkdownCell(reg.description));
+  }
+  if (reg.fields.length === 0) {
+    lines.push("(no bit fields defined)");
+    return lines.join("\n");
+  }
+  lines.push("| Bits | Name | Access | Description |");
+  lines.push("| --- | --- | --- | --- |");
+  for (const field of reg.fields) {
+    lines.push(
+      `| ${formatBitRange(field.bitOffset, field.bitWidth)} | ${escapeMarkdownCell(field.name)} | ${escapeMarkdownCell(field.access ?? reg.access ?? "n/a")} | ${escapeMarkdownCell(field.description ?? "")} |`,
+    );
+  }
+  return lines.join("\n");
+}

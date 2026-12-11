@@ -361,6 +361,26 @@ const PackCountRowSchema = z.object({
   cnt: z.number().int(),
 });
 
+const RegisterPeripheralRowSchema = z
+  .object({
+    pack_id: PackIdSchema,
+    peripheral: z.string(),
+    cnt: z.number().int(),
+  })
+  .transform((r) => ({
+    packId: r.pack_id,
+    peripheral: r.peripheral,
+    registerCount: r.cnt,
+  }));
+
+const DistinctPeripheralRowSchema = z.object({
+  peripheral: z.string(),
+});
+
+function escapeSqlLikePrefix(raw: string): string {
+  return `${raw.replace(/[\\%_]/g, (ch) => `\\${ch}`)}%`;
+}
+
 export function sanitizeFtsQuery(raw: string): string {
   const tokens = raw.match(/[\p{L}\p{N}_]+\*?/gu);
   if (!tokens || tokens.length === 0) {
@@ -796,7 +816,7 @@ export class VaultDb {
       params.push(SymbolKindSchema.parse(opts.kind));
     }
     if (opts.peripheral) {
-      conditions.push("s.peripheral = ?");
+      conditions.push("LOWER(s.peripheral) = LOWER(?)");
       params.push(opts.peripheral);
     }
 
@@ -811,6 +831,188 @@ export class VaultDb {
       )
       .all(...params);
     return rows.map((row) => SymbolRowSchema.parse(row));
+  }
+
+  findSymbolsExact(opts: {
+    name: string;
+    packIds?: string[];
+    kind?: SymbolKind;
+    peripheral?: string;
+    limit?: number;
+  }): SymbolRecord[] {
+    const trimmed = opts.name.trim();
+    if (!trimmed) {
+      return [];
+    }
+    const filter = packFilterClause("pack_id", opts.packIds);
+    if (!filter) {
+      return [];
+    }
+
+    const lower = trimmed.toLowerCase();
+    const prefixPattern = escapeSqlLikePrefix(lower);
+    const conditions = ["(LOWER(name) = ? OR LOWER(name) LIKE ? ESCAPE '\\')"];
+    const params: SQLInputValue[] = [lower, prefixPattern];
+
+    if (filter.clause) {
+      conditions.push(filter.clause);
+      params.push(...filter.params);
+    }
+    if (opts.kind) {
+      conditions.push("kind = ?");
+      params.push(SymbolKindSchema.parse(opts.kind));
+    }
+    if (opts.peripheral?.trim()) {
+      conditions.push("LOWER(peripheral) = LOWER(?)");
+      params.push(opts.peripheral.trim());
+    }
+
+    params.push(lower, clampLimit(opts.limit));
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM symbols
+         WHERE ${conditions.join(" AND ")}
+         ORDER BY CASE WHEN LOWER(name) = ? THEN 0 ELSE 1 END, LENGTH(name) ASC, name ASC, id ASC
+         LIMIT ?`,
+      )
+      .all(...params);
+    return rows.map((row) => SymbolRowSchema.parse(row));
+  }
+
+  listRegisterPeripherals(
+    packIds?: string[],
+  ): Array<{ packId: PackId; peripheral: string; registerCount: number }> {
+    const filter = packFilterClause("pack_id", packIds);
+    if (!filter) {
+      return [];
+    }
+    const whereSql = filter.clause ? `WHERE ${filter.clause}` : "";
+    const rows = this.db
+      .prepare(
+        `SELECT pack_id, peripheral, COUNT(*) AS cnt
+         FROM registers
+         ${whereSql}
+         GROUP BY pack_id, peripheral
+         ORDER BY pack_id ASC, peripheral ASC`,
+      )
+      .all(...filter.params);
+    return rows.map((row) => RegisterPeripheralRowSchema.parse(row));
+  }
+
+  listRegistersForPeripheral(opts: {
+    peripheral: string;
+    registerName?: string;
+    packIds?: string[];
+    limit?: number;
+  }): RegisterRecord[] {
+    const peripheral = opts.peripheral.trim();
+    if (!peripheral) {
+      return [];
+    }
+    const filter = packFilterClause("pack_id", opts.packIds);
+    if (!filter) {
+      return [];
+    }
+
+    const conditions = ["LOWER(peripheral) = LOWER(?)"];
+    const params: SQLInputValue[] = [peripheral];
+
+    if (filter.clause) {
+      conditions.push(filter.clause);
+      params.push(...filter.params);
+    }
+    if (opts.registerName?.trim()) {
+      conditions.push("LOWER(register_name) = LOWER(?)");
+      params.push(opts.registerName.trim());
+    }
+
+    params.push(clampLimit(opts.limit));
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM registers
+         WHERE ${conditions.join(" AND ")}
+         ORDER BY pack_id ASC, id ASC
+         LIMIT ?`,
+      )
+      .all(...params);
+    return rows.map((row) => RegisterRowSchema.parse(row));
+  }
+
+  listExamples(opts?: {
+    packIds?: string[];
+    peripheral?: string;
+    limit?: number;
+  }): ExampleRecord[] {
+    const filter = packFilterClause("pack_id", opts?.packIds);
+    if (!filter) {
+      return [];
+    }
+
+    const conditions: string[] = [];
+    const params: SQLInputValue[] = [];
+
+    if (filter.clause) {
+      conditions.push(filter.clause);
+      params.push(...filter.params);
+    }
+    if (opts?.peripheral?.trim()) {
+      conditions.push("LOWER(peripheral) = LOWER(?)");
+      params.push(opts.peripheral.trim());
+    }
+
+    const whereSql = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
+    params.push(clampLimit(opts?.limit));
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM examples
+         ${whereSql}
+         ORDER BY pack_id ASC, name ASC, id ASC
+         LIMIT ?`,
+      )
+      .all(...params);
+    return rows.map((row) => ExampleRowSchema.parse(row));
+  }
+
+  listNoteSections(opts?: { packIds?: string[]; limit?: number }): NoteSectionRecord[] {
+    const filter = packFilterClause("pack_id", opts?.packIds);
+    if (!filter) {
+      return [];
+    }
+
+    const whereSql = filter.clause ? `WHERE ${filter.clause}` : "";
+    const params: SQLInputValue[] = [...filter.params, clampLimit(opts?.limit)];
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM note_sections
+         ${whereSql}
+         ORDER BY pack_id ASC, rel_path ASC, start_line ASC, id ASC
+         LIMIT ?`,
+      )
+      .all(...params);
+    return rows.map((row) => NoteSectionRowSchema.parse(row));
+  }
+
+  listDistinctPeripherals(packIds?: string[]): string[] {
+    const filter = packFilterClause("pack_id", packIds);
+    if (!filter) {
+      return [];
+    }
+
+    const andPack = filter.clause ? `AND ${filter.clause}` : "";
+    const params: SQLInputValue[] = [...filter.params, ...filter.params, ...filter.params];
+    const rows = this.db
+      .prepare(
+        `SELECT DISTINCT peripheral FROM (
+           SELECT peripheral FROM symbols WHERE peripheral IS NOT NULL AND TRIM(peripheral) != '' ${andPack}
+           UNION
+           SELECT peripheral FROM registers WHERE peripheral IS NOT NULL AND TRIM(peripheral) != '' ${andPack}
+           UNION
+           SELECT peripheral FROM examples WHERE peripheral IS NOT NULL AND TRIM(peripheral) != '' ${andPack}
+         )
+         ORDER BY peripheral ASC`,
+      )
+      .all(...params);
+    return rows.map((row) => DistinctPeripheralRowSchema.parse(row).peripheral);
   }
 
   searchRegisters(opts: {
@@ -836,7 +1038,7 @@ export class VaultDb {
       params.push(...filter.params);
     }
     if (opts.peripheral) {
-      conditions.push("r.peripheral = ?");
+      conditions.push("LOWER(r.peripheral) = LOWER(?)");
       params.push(opts.peripheral);
     }
 
@@ -876,7 +1078,7 @@ export class VaultDb {
       params.push(...filter.params);
     }
     if (opts.peripheral) {
-      conditions.push("e.peripheral = ?");
+      conditions.push("LOWER(e.peripheral) = LOWER(?)");
       params.push(opts.peripheral);
     }
 
