@@ -1,7 +1,9 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import zlib from "node:zlib";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import YAML from "yaml";
@@ -454,6 +456,103 @@ function sendJson(res: http.ServerResponse, statusCode: number, data: unknown): 
   res.end(body);
 }
 
+const MAX_RESPONSE_CACHE_ENTRIES = 32;
+const GZIP_MIN_BYTES = 2048;
+
+interface CachedPayload {
+  raw: Buffer;
+  gzip?: Buffer;
+  etag: string;
+}
+
+interface StaticAssetCacheEntry extends CachedPayload {
+  mtimeMs: number;
+  size: number;
+  gzip: Buffer;
+  contentType: string;
+}
+
+interface ApiResponseCacheEntry extends CachedPayload {
+  versionKey: string;
+}
+
+function createEtag(buf: Buffer): string {
+  return `"${crypto.createHash("sha256").update(buf).digest("base64url").slice(0, 22)}"`;
+}
+
+function etagMatches(header: string | string[] | undefined, etag: string): boolean {
+  if (!header) {
+    return false;
+  }
+  const raw = Array.isArray(header) ? header.join(",") : header;
+  for (const part of raw.split(",")) {
+    const tag = part.trim();
+    if (!tag) continue;
+    if (tag === "*") {
+      return true;
+    }
+    const normalized = tag.startsWith("W/") ? tag.slice(2).trim() : tag;
+    if (normalized === etag) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function acceptsGzip(req: http.IncomingMessage): boolean {
+  const header = req.headers["accept-encoding"];
+  if (!header) {
+    return false;
+  }
+  const raw = Array.isArray(header) ? header.join(",") : header;
+  return /\bgzip\b/i.test(raw) && !/\bgzip\s*;\s*q=0(?:\.0+)?(?:\s|,|$)/i.test(raw);
+}
+
+function sendCachedPayload(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  entry: CachedPayload,
+  contentType: string,
+): void {
+  if (etagMatches(req.headers["if-none-match"], entry.etag)) {
+    res.writeHead(304, {
+      ETag: entry.etag,
+      "Cache-Control": "no-cache",
+      Vary: "Accept-Encoding",
+      "X-Content-Type-Options": "nosniff",
+    });
+    res.end();
+    return;
+  }
+
+  const useGzip = Boolean(entry.gzip) && acceptsGzip(req);
+  const payload = useGzip ? entry.gzip! : entry.raw;
+  const headers: http.OutgoingHttpHeaders = {
+    "Content-Type": contentType,
+    "Content-Length": payload.length,
+    ETag: entry.etag,
+    "Cache-Control": "no-cache",
+    Vary: "Accept-Encoding",
+    "X-Content-Type-Options": "nosniff",
+  };
+  if (useGzip) {
+    headers["Content-Encoding"] = "gzip";
+  }
+  res.writeHead(200, headers);
+  res.end(payload);
+}
+
+function getManifestStatKey(vault: VaultManager): string {
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(vault.manifestPath);
+  } catch {
+    vault.ensureLayout();
+    stat = fs.statSync(vault.manifestPath);
+  }
+  return `${stat.mtimeMs}:${stat.size}:${stat.ino}`;
+}
+
 function sendError(res: http.ServerResponse, err: unknown): void {
   if (err instanceof HttpError) {
     sendJson(res, err.statusCode, {
@@ -551,15 +650,65 @@ export function createPanelServer(opts: PanelServerOptions): PanelServerHandle {
   const indexer = new VaultIndexer(vault, db);
   const ingestion = new IngestionManager(vault, db);
   const queryService = new QueryService(vault, db);
+  const staticCache = new Map<string, StaticAssetCacheEntry>();
+  const apiResponseCache = new Map<string, ApiResponseCacheEntry>();
+
+  const getCachedApiResponse = (
+    routeKey: string,
+    versionKey: string,
+  ): ApiResponseCacheEntry | undefined => {
+    const entry = apiResponseCache.get(routeKey);
+    if (!entry) {
+      return undefined;
+    }
+    if (entry.versionKey !== versionKey) {
+      apiResponseCache.delete(routeKey);
+      return undefined;
+    }
+    apiResponseCache.delete(routeKey);
+    apiResponseCache.set(routeKey, entry);
+    return entry;
+  };
+
+  const setCachedApiResponse = (
+    routeKey: string,
+    versionKey: string,
+    payload: unknown,
+  ): ApiResponseCacheEntry => {
+    const raw = Buffer.from(JSON.stringify(payload), "utf8");
+    const entry: ApiResponseCacheEntry = {
+      versionKey,
+      raw,
+      ...(raw.length >= GZIP_MIN_BYTES ? { gzip: zlib.gzipSync(raw) } : {}),
+      etag: createEtag(raw),
+    };
+    if (apiResponseCache.has(routeKey)) {
+      apiResponseCache.delete(routeKey);
+    } else if (apiResponseCache.size >= MAX_RESPONSE_CACHE_ENTRIES) {
+      const oldestKey = apiResponseCache.keys().next().value;
+      if (oldestKey !== undefined) {
+        apiResponseCache.delete(oldestKey);
+      }
+    }
+    apiResponseCache.set(routeKey, entry);
+    return entry;
+  };
 
   const routes: readonly RouteDef[] = [
-    compileRoute("GET", "/api/overview", async ({ res }) => {
+    compileRoute("GET", "/api/overview", async ({ req, res }) => {
+      const schemaTokenEstimate = await getSchemaTokenEstimate(vault, db);
+      const versionKey = `${getManifestStatKey(vault)}|${db.getChangeVersion()}`;
+      const cached = getCachedApiResponse("overview", versionKey);
+      if (cached) {
+        sendCachedPayload(req, res, cached, "application/json; charset=utf-8");
+        return;
+      }
+
       const manifest = vault.readManifest();
       const stats = db.getStats();
       const pdfCount = db.listAssets({ category: "pdf" }).length;
       const dbSizeBytes = fs.existsSync(vault.dbPath) ? fs.statSync(vault.dbPath).size : 0;
-      const schemaTokenEstimate = await getSchemaTokenEstimate(vault, db);
-      sendJson(res, 200, {
+      const entry = setCachedApiResponse("overview", versionKey, {
         vaultDir: vault.vaultDir,
         manifest,
         stats,
@@ -567,6 +716,7 @@ export function createPanelServer(opts: PanelServerOptions): PanelServerHandle {
         dbSizeBytes,
         schemaTokenEstimate,
       });
+      sendCachedPayload(req, res, entry, "application/json; charset=utf-8");
     }),
 
     compileRoute("GET", "/api/config", ({ res, url }) => {
@@ -773,12 +923,20 @@ export function createPanelServer(opts: PanelServerOptions): PanelServerHandle {
       sendJson(res, 200, { discarded: true, batchId });
     }),
 
-    compileRoute("GET", "/api/packs/:packId/assets", ({ res, params, url }) => {
+    compileRoute("GET", "/api/packs/:packId/assets", ({ req, res, params, url }) => {
       const { kind, slug } = parsePackId(params.packId ?? "");
       assertPackExistsInManifest(vault, kind, slug);
       const packId = makePackId(kind, slug);
       const categoryParam = url.searchParams.get("category")?.trim() || undefined;
       const category = categoryParam ? AssetCategorySchema.parse(categoryParam) : undefined;
+
+      const routeKey = `packAssets|${packId}|${category ?? ""}`;
+      const versionKey = `${getManifestStatKey(vault)}|${db.getChangeVersion()}`;
+      const cached = getCachedApiResponse(routeKey, versionKey);
+      if (cached) {
+        sendCachedPayload(req, res, cached, "application/json; charset=utf-8");
+        return;
+      }
 
       const rawAssets = db.listAssets({ packIds: [packId], category });
       const countsByAsset = db.listPackAssetCounts(packId);
@@ -796,7 +954,8 @@ export function createPanelServer(opts: PanelServerOptions): PanelServerHandle {
         };
       });
       const examples = db.listExamples({ packIds: [packId], limit: 200 });
-      sendJson(res, 200, { packId, assets, examples });
+      const entry = setCachedApiResponse(routeKey, versionKey, { packId, assets, examples });
+      sendCachedPayload(req, res, entry, "application/json; charset=utf-8");
     }),
 
     compileRoute("GET", "/api/assets/content", ({ res, url }) => {
@@ -901,18 +1060,33 @@ export function createPanelServer(opts: PanelServerOptions): PanelServerHandle {
           sendJson(res, 404, { error: "Not found" });
           return;
         }
-        const fileAbs = resolveSafePath(publicDir, staticMeta.file);
-        if (!fs.existsSync(fileAbs)) {
+        const fileAbs = path.join(publicDir, staticMeta.file);
+        let stat: fs.Stats;
+        try {
+          stat = fs.lstatSync(fileAbs);
+        } catch {
           sendJson(res, 404, { error: `Static asset missing: ${staticMeta.file}` });
           return;
         }
-        const content = fs.readFileSync(fileAbs);
-        res.writeHead(200, {
-          "Content-Type": staticMeta.mime,
-          "Cache-Control": "no-store",
-          "X-Content-Type-Options": "nosniff",
-        });
-        res.end(content);
+        if (!stat.isFile()) {
+          sendJson(res, 404, { error: `Static asset missing: ${staticMeta.file}` });
+          return;
+        }
+        let cached = staticCache.get(fileAbs);
+        if (!cached || cached.mtimeMs !== stat.mtimeMs || cached.size !== stat.size) {
+          const safeFileAbs = resolveSafePath(publicDir, staticMeta.file);
+          const raw = fs.readFileSync(safeFileAbs);
+          cached = {
+            mtimeMs: stat.mtimeMs,
+            size: stat.size,
+            raw,
+            gzip: zlib.gzipSync(raw),
+            etag: createEtag(raw),
+            contentType: staticMeta.mime,
+          };
+          staticCache.set(fileAbs, cached);
+        }
+        sendCachedPayload(req, res, cached, cached.contentType);
         return;
       }
 

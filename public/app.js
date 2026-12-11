@@ -1,5 +1,7 @@
 const SVG_NS = "http://www.w3.org/2000/svg";
 const THEME_KEY = "emb-vault-theme";
+const FILE_LIST_PAGE_SIZE = 80;
+const STAGED_PAGE_SIZE = 100;
 
 const CATEGORY_LABELS = { sdk: "SDK 源码", svd: "SVD 寄存器", example: "例程", note: "笔记", pdf: "PDF 手册", ignore: "忽略" };
 const PDF_SUBTYPE_LABELS = { datasheet: "Datasheet", reference_manual: "参考手册", schematic: "原理图 / 引脚", errata: "勘误表", app_note: "应用笔记", general: "通用 PDF" };
@@ -28,6 +30,11 @@ const state = {
   activeView: "ingest",
   activePackId: null,
   packAssets: [],
+  filteredAssets: [],
+  packCache: new Map(),
+  packFetchSeq: 0,
+  fileListObserver: null,
+  searchRafId: null,
   assetCategoryFilter: "all",
   assetSearch: "",
   stagedBatch: null,
@@ -230,7 +237,34 @@ function renderSidebar() {
   statusEl.title = vaultDir;
 }
 
+function disconnectFileListObserver() {
+  if (state.fileListObserver) {
+    state.fileListObserver.disconnect();
+    state.fileListObserver = null;
+  }
+}
+
+function cancelScheduledSearchRender() {
+  if (state.searchRafId !== null) {
+    cancelAnimationFrame(state.searchRafId);
+    state.searchRafId = null;
+  }
+}
+
+function invalidatePackCache(packId) {
+  if (packId) state.packCache.delete(packId);
+}
+
+function preparePackAssets(assets) {
+  for (const asset of assets) {
+    asset._searchKey = asset.relPath.toLowerCase();
+  }
+  return assets;
+}
+
 function renderAll() {
+  disconnectFileListObserver();
+  cancelScheduledSearchRender();
   renderTitlebar();
   renderSidebar();
   const canvas = document.getElementById("main-canvas");
@@ -245,6 +279,7 @@ async function refreshOverview() {
 }
 
 async function reloadPack(packId) {
+  invalidatePackCache(packId);
   await refreshOverview();
   await openPackView(packId);
 }
@@ -255,12 +290,49 @@ async function openPackView(packId) {
     state.activePackId = null;
     return renderAll();
   }
+  const reqSeq = ++state.packFetchSeq;
   state.activeView = "pack";
   state.activePackId = packId;
   state.assetCategoryFilter = "all";
   state.assetSearch = "";
-  const data = await apiJson(`/api/packs/${encodeURIComponent(packId)}/assets`);
-  state.packAssets = data.assets || [];
+
+  const cached = state.packCache.get(packId);
+  if (cached) {
+    state.packAssets = cached.assets;
+    renderAll();
+  }
+
+  const headers = {};
+  if (cached?.etag) headers["If-None-Match"] = cached.etag;
+
+  const res = await fetch(`/api/packs/${encodeURIComponent(packId)}/assets`, { headers });
+  if (res.status === 304 && cached) return;
+
+  const text = await res.text();
+  let data = null;
+  if (text) {
+    try { data = JSON.parse(text); } catch { data = { error: text }; }
+  }
+  if (!res.ok) {
+    invalidatePackCache(packId);
+    throw new Error(data?.error || `HTTP ${res.status}`);
+  }
+
+  const etag = res.headers.get("etag") || "";
+  if (cached && etag && etag === cached.etag) return;
+
+  const assets = preparePackAssets(data.assets || []);
+  state.packCache.set(packId, { etag, assets });
+
+  if (state.activeView !== "pack" || state.activePackId !== packId || state.packFetchSeq !== reqSeq) return;
+  state.packAssets = assets;
+  if (cached) {
+    const fileList = document.querySelector("#main-canvas .file-list");
+    if (fileList) {
+      renderFileList(fileList, packId);
+      return;
+    }
+  }
   renderAll();
 }
 
@@ -315,24 +387,77 @@ function setStagedBatch(batch) {
 
 const getEffectiveOverride = (item) => state.stagedOverrides[item.id] || { category: item.category, pdfSubtype: item.pdfSubtype || "general" };
 
-function updateItemOverride(item, patch) {
-  state.stagedOverrides[item.id] = { ...getEffectiveOverride(item), ...patch };
-  renderAll();
-}
-
 function renderStagedTableRow(item) {
   const effective = getEffectiveOverride(item);
+  const tr = el("tr");
   const catSelect = makeSelect(
     Object.entries(CATEGORY_LABELS),
     effective.category,
-    (val) => updateItemOverride(item, { category: val, pdfSubtype: val === "pdf" ? effective.pdfSubtype || "general" : undefined }),
+    (val) => {
+      state.stagedOverrides[item.id] = {
+        ...getEffectiveOverride(item),
+        category: val,
+        pdfSubtype: val === "pdf" ? effective.pdfSubtype || "general" : undefined,
+      };
+      tr.replaceWith(renderStagedTableRow(item));
+    },
     "select select-compact",
   );
   const subtypeSelect = effective.category === "pdf"
-    ? makeSelect(Object.entries(PDF_SUBTYPE_LABELS), effective.pdfSubtype || "general", (val) => updateItemOverride(item, { pdfSubtype: val }), "select select-compact")
+    ? makeSelect(
+        Object.entries(PDF_SUBTYPE_LABELS),
+        effective.pdfSubtype || "general",
+        (val) => {
+          state.stagedOverrides[item.id] = { ...getEffectiveOverride(item), pdfSubtype: val };
+        },
+        "select select-compact",
+      )
     : null;
   const meta = [item.peripheral, item.reason, formatBytes(item.sizeBytes)].filter(Boolean).join(" · ");
-  return el("tr", {}, el("td", {}, el("div", { className: "review-path", text: item.relPath })), el("td", {}, el("div", { className: "form-row" }, catSelect, subtypeSelect)), el("td", { className: "review-meta", text: meta }));
+  tr.append(
+    el("td", {}, el("div", { className: "review-path", text: item.relPath })),
+    el("td", {}, el("div", { className: "form-row" }, catSelect, subtypeSelect)),
+    el("td", { className: "review-meta", text: meta }),
+  );
+  return tr;
+}
+
+function appendPagedStagedTable(container, items, includeHead) {
+  const tbody = el("tbody");
+  const table = el("table", { className: "review-table" });
+  if (includeHead) {
+    table.appendChild(
+      el("thead", {}, el("tr", {}, el("th", { text: "文件" }), el("th", { text: "分类" }), el("th", { text: "依据" }))),
+    );
+  }
+  table.appendChild(tbody);
+  container.appendChild(table);
+
+  let renderedCount = 0;
+  let showMoreBtn = null;
+  const appendNextSlice = () => {
+    const nextEnd = Math.min(renderedCount + STAGED_PAGE_SIZE, items.length);
+    const frag = document.createDocumentFragment();
+    for (let i = renderedCount; i < nextEnd; i += 1) {
+      frag.appendChild(renderStagedTableRow(items[i]));
+    }
+    renderedCount = nextEnd;
+    tbody.appendChild(frag);
+    if (showMoreBtn) {
+      showMoreBtn.remove();
+      showMoreBtn = null;
+    }
+    if (renderedCount < items.length) {
+      showMoreBtn = el("button", {
+        className: "load-more-row",
+        type: "button",
+        text: `显示更多（已显示 ${renderedCount} / ${items.length}）`,
+        on: { click: () => appendNextSlice() },
+      });
+      container.appendChild(showMoreBtn);
+    }
+  };
+  appendNextSlice();
 }
 
 function renderStagedReview(batch) {
@@ -343,17 +468,25 @@ function renderStagedReview(batch) {
   if (batch.warnings.length > 0) section.appendChild(el("ul", { className: "warn-list" }, batch.warnings.map((w) => el("li", { text: w }))));
 
   if (batch.items.length > 0) {
-    section.appendChild(
-      el("table", { className: "review-table" }, el("thead", {}, el("tr", {}, el("th", { text: "文件" }), el("th", { text: "分类" }), el("th", { text: "依据" }))), el("tbody", {}, batch.items.map(renderStagedTableRow))),
-    );
+    appendPagedStagedTable(section, batch.items, true);
   } else {
     section.appendChild(el("p", { className: "muted", text: "未识别到待导入文件，可在下方忽略列表中手动改回。" }));
   }
 
   if (batch.ignoredItems.length > 0) {
-    section.appendChild(
-      el("details", { className: "ignored-details" }, el("summary", { text: `查看已自动忽略的 ${batch.ignoredItems.length} 个构建/系统杂项` }), el("table", { className: "review-table" }, el("tbody", {}, batch.ignoredItems.map(renderStagedTableRow)))),
+    const details = el(
+      "details",
+      { className: "ignored-details" },
+      el("summary", { text: `查看已自动忽略的 ${batch.ignoredItems.length} 个构建/系统杂项` }),
     );
+    let populated = false;
+    details.addEventListener("toggle", () => {
+      if (details.open && !populated) {
+        populated = true;
+        appendPagedStagedTable(details, batch.ignoredItems, false);
+      }
+    });
+    section.appendChild(details);
   }
 
   const targetSelect = el("select", { className: "select", on: { change: () => (state.stagedTargetPackId = targetSelect.value) } });
@@ -381,6 +514,7 @@ function renderStagedReview(batch) {
           const res = await apiMutate("POST", `/api/ingest/batches/${encodeURIComponent(batch.batchId)}/commit`, { packKind: kind, packSlug: slug, ...(Object.keys(overrides).length > 0 ? { overrides } : {}) });
           state.stagedBatch = null;
           state.stagedOverrides = {};
+          invalidatePackCache(res.packId);
           await refreshOverview();
           showToast(`已导入 ${res.importedCount} 个文件到 ${res.packId}`, "success");
           await openPackView(res.packId);
@@ -536,56 +670,90 @@ function renderMountRow(slug, project) {
   return row;
 }
 
-function renderFileList(listEl, packId) {
-  clearNode(listEl);
-  const query = state.assetSearch.trim().toLowerCase();
-  const filtered = state.packAssets.filter(
-    (asset) => (state.assetCategoryFilter === "all" || asset.category === state.assetCategoryFilter) && (!query || asset.relPath.toLowerCase().includes(query)),
+function buildFileRowNode(asset, idx) {
+  const infoParts = [];
+  if (asset.symbolCount > 0) infoParts.push(`${asset.symbolCount} 符号`);
+  else if (asset.registerCount > 0) infoParts.push(`${asset.registerCount} 寄存器`);
+  else if (asset.noteSectionCount > 0) infoParts.push(`${asset.noteSectionCount} 章节`);
+  else if (asset.pdfSubtype) infoParts.push(PDF_SUBTYPE_LABELS[asset.pdfSubtype] || asset.pdfSubtype);
+  infoParts.push(formatBytes(asset.sizeBytes));
+
+  const actions = el("div", { className: "file-actions" });
+  if (asset.origin === "vault") {
+    actions.append(
+      el("button", { className: "btn ghost sm", type: "button", text: "移动", attrs: { "data-action": "move" } }),
+      el("button", { className: "btn ghost sm", type: "button", text: "删除", attrs: { "data-action": "delete" } }),
+    );
+  }
+
+  return el(
+    "div",
+    { className: "file-row", attrs: { tabindex: "0", "data-asset-idx": idx } },
+    el("span", { className: "file-icon" }, svgIcon(categoryIconName(asset.category), 15)),
+    el("span", { className: "file-path", text: asset.relPath, title: asset.relPath }),
+    el("span", { className: "file-meta", text: infoParts.join(" · ") }),
+    actions,
   );
+}
+
+function renderFileList(listEl, packId) {
+  disconnectFileListObserver();
+  clearNode(listEl);
+
+  const query = state.assetSearch.trim().toLowerCase();
+  const filtered = [];
+  for (const asset of state.packAssets) {
+    if (state.assetCategoryFilter !== "all" && asset.category !== state.assetCategoryFilter) continue;
+    const key = asset._searchKey ?? asset.relPath.toLowerCase();
+    if (query && !key.includes(query)) continue;
+    filtered.push(asset);
+  }
+  state.filteredAssets = filtered;
 
   if (filtered.length === 0) {
     listEl.appendChild(el("div", { className: "empty-state", text: state.packAssets.length === 0 ? "当前包暂无资料，点击右上角「导入」或「新建笔记」。" : "没有匹配的文件。" }));
     return;
   }
 
-  for (const asset of filtered) {
-    const infoParts = [];
-    if (asset.symbolCount > 0) infoParts.push(`${asset.symbolCount} 符号`);
-    else if (asset.registerCount > 0) infoParts.push(`${asset.registerCount} 寄存器`);
-    else if (asset.noteSectionCount > 0) infoParts.push(`${asset.noteSectionCount} 章节`);
-    else if (asset.pdfSubtype) infoParts.push(PDF_SUBTYPE_LABELS[asset.pdfSubtype] || asset.pdfSubtype);
-    infoParts.push(formatBytes(asset.sizeBytes));
+  let renderedCount = 0;
+  let loadMoreBtn = null;
 
-    const actions = el("div", { className: "file-actions" });
-    if (asset.origin === "vault") {
-      actions.append(
-        btn("移动", (e) => { e.stopPropagation(); openReclassifyModal(asset); }, "btn ghost sm"),
-        btn("删除", (e) => {
-          e.stopPropagation();
-          openConfirmModal("删除文件", `确定从磁盘和索引中删除 ${asset.relPath} 吗？`, "删除", async () => {
-            await apiMutate("DELETE", "/api/assets", { packId: asset.packId, relPath: asset.relPath });
-            await reloadPack(packId);
-            showToast(`已删除 ${asset.relPath}`, "success");
-          });
-        }, "btn ghost sm"),
-      );
+  const appendNextSlice = () => {
+    const nextEnd = Math.min(renderedCount + FILE_LIST_PAGE_SIZE, filtered.length);
+    const frag = document.createDocumentFragment();
+    for (let i = renderedCount; i < nextEnd; i += 1) {
+      frag.appendChild(buildFileRowNode(filtered[i], i));
     }
+    renderedCount = nextEnd;
+    if (loadMoreBtn) {
+      loadMoreBtn.remove();
+      loadMoreBtn = null;
+    }
+    disconnectFileListObserver();
+    listEl.appendChild(frag);
 
-    listEl.appendChild(
-      el(
-        "div",
-        {
-          className: "file-row",
-          attrs: { tabindex: "0" },
-          on: { click: () => void openInspectAssetModal(asset), keydown: (e) => { if (e.key === "Enter") void openInspectAssetModal(asset); } },
-        },
-        el("span", { className: "file-icon" }, svgIcon(categoryIconName(asset.category), 15)),
-        el("span", { className: "file-path", text: asset.relPath, title: asset.relPath }),
-        el("span", { className: "file-meta", text: infoParts.join(" · ") }),
-        actions,
-      ),
-    );
-  }
+    if (renderedCount < filtered.length) {
+      loadMoreBtn = el("button", {
+        className: "load-more-row",
+        type: "button",
+        text: `加载更多（已显示 ${renderedCount} / ${filtered.length}）`,
+        on: { click: () => appendNextSlice() },
+      });
+      listEl.appendChild(loadMoreBtn);
+      if (typeof IntersectionObserver === "function") {
+        const scrollRoot = document.getElementById("main-pane");
+        state.fileListObserver = new IntersectionObserver(
+          (entries) => {
+            if (entries.some((entry) => entry.isIntersecting)) appendNextSlice();
+          },
+          { root: scrollRoot || null, rootMargin: "240px 0px" },
+        );
+        state.fileListObserver.observe(loadMoreBtn);
+      }
+    }
+  };
+
+  appendNextSlice();
 }
 
 function renderPackView() {
@@ -611,16 +779,75 @@ function renderPackView() {
 
   if (kind === "project") view.appendChild(renderMountRow(slug, cfg));
 
-  const segmented = el(
-    "div",
-    { className: "segmented" },
-    [["all", "全部"], ["sdk", "SDK"], ["svd", "SVD"], ["example", "例程"], ["note", "笔记"], ["pdf", "PDF"]].map(([key, label]) =>
-      btn(label, () => { state.assetCategoryFilter = key; renderAll(); }, `seg-btn ${state.assetCategoryFilter === key ? "active" : ""}`),
-    ),
-  );
   const fileList = el("div", { className: "file-list" });
+  fileList.addEventListener("click", (e) => {
+    const actionBtn = e.target.closest("button[data-action]");
+    const row = e.target.closest(".file-row[data-asset-idx]");
+    if (!row) return;
+    const asset = state.filteredAssets[Number(row.dataset.assetIdx)];
+    if (!asset) return;
+    if (actionBtn) {
+      e.stopPropagation();
+      const action = actionBtn.dataset.action;
+      if (action === "move") {
+        openReclassifyModal(asset);
+      } else if (action === "delete") {
+        openConfirmModal("删除文件", `确定从磁盘和索引中删除 ${asset.relPath} 吗？`, "删除", async () => {
+          await apiMutate("DELETE", "/api/assets", { packId: asset.packId, relPath: asset.relPath });
+          invalidatePackCache(asset.packId);
+          await reloadPack(state.activePackId || packId);
+          showToast(`已删除 ${asset.relPath}`, "success");
+        });
+      }
+      return;
+    }
+    void openInspectAssetModal(asset);
+  });
+  fileList.addEventListener("keydown", (e) => {
+    if (e.key !== "Enter" || e.target.closest("button")) return;
+    const row = e.target.closest(".file-row[data-asset-idx]");
+    if (!row) return;
+    const asset = state.filteredAssets[Number(row.dataset.assetIdx)];
+    if (asset) void openInspectAssetModal(asset);
+  });
+
+  const segmented = el("div", { className: "segmented" });
+  const segButtons = [];
+  for (const [key, label] of [["all", "全部"], ["sdk", "SDK"], ["svd", "SVD"], ["example", "例程"], ["note", "笔记"], ["pdf", "PDF"]]) {
+    const b = btn(
+      label,
+      () => {
+        if (state.assetCategoryFilter === key) return;
+        state.assetCategoryFilter = key;
+        for (const sb of segButtons) sb.classList.toggle("active", sb.dataset.cat === key);
+        renderFileList(fileList, packId);
+      },
+      `seg-btn ${state.assetCategoryFilter === key ? "active" : ""}`,
+    );
+    b.dataset.cat = key;
+    segButtons.push(b);
+    segmented.appendChild(b);
+  }
+
   renderFileList(fileList, packId);
-  const searchInput = el("input", { className: "search-input", type: "search", placeholder: "搜索文件...", value: state.assetSearch, on: { input: () => { state.assetSearch = searchInput.value; renderFileList(fileList, packId); } } });
+  const searchInput = el("input", {
+    className: "search-input",
+    type: "search",
+    placeholder: "搜索文件...",
+    value: state.assetSearch,
+    on: {
+      input: () => {
+        state.assetSearch = searchInput.value;
+        if (state.searchRafId !== null) return;
+        state.searchRafId = requestAnimationFrame(() => {
+          state.searchRafId = null;
+          if (state.activeView === "pack" && state.activePackId === packId && fileList.isConnected) {
+            renderFileList(fileList, packId);
+          }
+        });
+      },
+    },
+  });
 
   view.append(el("div", { className: "pack-toolbar" }, segmented, el("div", { className: "search-wrap" }, el("span", { className: "search-icon" }, svgIcon("search", 13)), searchInput)), fileList);
   return view;
@@ -742,6 +969,7 @@ function openPackSettingsModal(entry) {
         }, "btn sm"),
         btn(kind === "project" ? "删除项目" : "删除公共包", () => openConfirmModal("删除知识包", `确定永久删除 ${cfg.name} (${packId}) 及其全部文件与索引吗？`, "确认删除", async () => {
           await apiMutate("DELETE", packEndpoint(kind, slug));
+          invalidatePackCache(packId);
           state.activePackId = null;
           state.activeView = "ingest";
           await refreshOverview();
@@ -868,6 +1096,8 @@ function openReclassifyModal(asset) {
           ...(targetCategory === "pdf" ? { pdfSubtype } : {}),
         });
         closeModal();
+        invalidatePackCache(asset.packId);
+        invalidatePackCache(targetPackId);
         await reloadPack(state.activePackId || targetPackId);
         showToast("文件已移动", "success");
       } catch (err) {
@@ -953,6 +1183,7 @@ function wireStaticListeners() {
     reindexBtn.classList.add("spin");
     try {
       const res = await apiMutate("POST", "/api/index", {});
+      state.packCache.clear();
       await refreshOverview();
       if (state.activeView === "pack" && state.activePackId) await openPackView(state.activePackId);
       else renderAll();

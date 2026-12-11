@@ -1,6 +1,8 @@
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import zlib from "node:zlib";
 import { strToU8, zipSync } from "fflate";
 import { afterEach, describe, expect, it } from "vitest";
 import YAML from "yaml";
@@ -73,6 +75,27 @@ async function fetchJson<T>(url: string, init?: RequestInit): Promise<{ status: 
   const text = await res.text();
   const data = (text ? JSON.parse(text) : null) as T;
   return { status: res.status, data };
+}
+
+async function httpGetRaw(
+  targetUrl: string,
+  headers: Record<string, string> = {},
+): Promise<{ status: number; headers: http.IncomingHttpHeaders; body: Buffer }> {
+  return new Promise((resolve, reject) => {
+    const req = http.get(targetUrl, { headers }, (res) => {
+      const chunks: Buffer[] = [];
+      res.on("data", (chunk: Buffer) => chunks.push(chunk));
+      res.on("end", () => {
+        resolve({
+          status: res.statusCode ?? 0,
+          headers: res.headers,
+          body: Buffer.concat(chunks),
+        });
+      });
+      res.on("error", reject);
+    });
+    req.on("error", reject);
+  });
 }
 
 const HAL_SPI_HEADER = `/*
@@ -609,5 +632,183 @@ describe("Panel HTTP server and REST API integration", () => {
     expect(res.status).toBe(200);
     const body = (await res.json()) as { vaultDir: string };
     expect(body.vaultDir).toBe(vaultDir);
+  });
+
+  it("serves ETag/304 + gzip static/API caching and invalidates immediately on Panel API and cross-process writes", async () => {
+    const publicDir = makeTempDir("panel-public-copy-");
+    const repoPublicDir = path.resolve(import.meta.dirname, "../public");
+    for (const file of ["index.html", "styles.css", "app.js"]) {
+      fs.copyFileSync(path.join(repoPublicDir, file), path.join(publicDir, file));
+    }
+
+    const vaultDir = makeTempDir("panel-cache-vault-");
+    const vault = new VaultManager(vaultDir);
+    vault.ensureLayout();
+    const db = new VaultDb(vault.dbPath);
+    const { server, close } = createPanelServer({ vault, db, publicDir });
+
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(0, "127.0.0.1", resolve);
+    });
+    const addr = server.address();
+    if (!addr || typeof addr === "string") {
+      throw new Error("Expected numeric server port");
+    }
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+    cleanups.push(async () => {
+      await close();
+      db.close();
+    });
+
+    const jsGzip = await httpGetRaw(`${baseUrl}/app.js`, { "accept-encoding": "gzip" });
+    expect(jsGzip.status).toBe(200);
+    expect(jsGzip.headers["content-encoding"]).toBe("gzip");
+    expect(jsGzip.headers["vary"]).toBe("Accept-Encoding");
+    expect(jsGzip.headers["cache-control"]).toBe("no-cache");
+    const jsEtag = jsGzip.headers["etag"];
+    expect(typeof jsEtag).toBe("string");
+    const decodedJs = zlib.gunzipSync(jsGzip.body).toString("utf8");
+    expect(decodedJs).toBe(fs.readFileSync(path.join(publicDir, "app.js"), "utf8"));
+
+    const jsRaw = await httpGetRaw(`${baseUrl}/app.js`, { "accept-encoding": "identity" });
+    expect(jsRaw.status).toBe(200);
+    expect(jsRaw.headers["content-encoding"]).toBeUndefined();
+    expect(jsRaw.body.toString("utf8")).toBe(decodedJs);
+
+    const jsNotModified = await httpGetRaw(`${baseUrl}/app.js`, {
+      "accept-encoding": "gzip",
+      "if-none-match": jsEtag as string,
+    });
+    expect(jsNotModified.status).toBe(304);
+    expect(jsNotModified.body.length).toBe(0);
+
+    fs.appendFileSync(path.join(publicDir, "app.js"), "\nvoid 0;\n", "utf8");
+    const jsAfterEdit = await httpGetRaw(`${baseUrl}/app.js`, {
+      "accept-encoding": "gzip",
+      "if-none-match": jsEtag as string,
+    });
+    expect(jsAfterEdit.status).toBe(200);
+    expect(jsAfterEdit.headers["etag"]).not.toBe(jsEtag);
+    expect(zlib.gunzipSync(jsAfterEdit.body).toString("utf8")).toContain("void 0;");
+
+    const createProj = await fetchJson(`${baseUrl}/api/projects`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ slug: "cache-board", name: "Cache Board" }),
+    });
+    expect(createProj.status).toBe(201);
+
+    for (let i = 0; i < 15; i += 1) {
+      const noteRes = await fetchJson(`${baseUrl}/api/packs/project:cache-board/notes`, {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          relPath: `note_${i}.md`,
+          content: `# Note ${i}\n\nDetails for cache test section ${i}.\n`,
+        }),
+      });
+      expect(noteRes.status).toBe(200);
+    }
+
+    const overview1 = await httpGetRaw(`${baseUrl}/api/overview`, { "accept-encoding": "gzip" });
+    expect(overview1.status).toBe(200);
+    expect(overview1.headers["cache-control"]).toBe("no-cache");
+    const overviewEtag1 = overview1.headers["etag"] as string;
+    expect(overviewEtag1).toBeTruthy();
+
+    const overview304 = await httpGetRaw(`${baseUrl}/api/overview`, {
+      "accept-encoding": "gzip",
+      "if-none-match": overviewEtag1,
+    });
+    expect(overview304.status).toBe(304);
+    expect(overview304.body.length).toBe(0);
+
+    const assets1 = await httpGetRaw(`${baseUrl}/api/packs/project:cache-board/assets`, {
+      "accept-encoding": "gzip",
+    });
+    expect(assets1.status).toBe(200);
+    expect(assets1.headers["content-encoding"]).toBe("gzip");
+    expect(assets1.headers["vary"]).toBe("Accept-Encoding");
+    const assetsEtag1 = assets1.headers["etag"] as string;
+    const assetsPayload1 = JSON.parse(zlib.gunzipSync(assets1.body).toString("utf8")) as {
+      assets: Array<{ relPath: string }>;
+    };
+    expect(assetsPayload1.assets).toHaveLength(15);
+
+    const assets304 = await httpGetRaw(`${baseUrl}/api/packs/project:cache-board/assets`, {
+      "accept-encoding": "gzip",
+      "if-none-match": assetsEtag1,
+    });
+    expect(assets304.status).toBe(304);
+    expect(assets304.body.length).toBe(0);
+
+    const putNewNote = await fetchJson(`${baseUrl}/api/packs/project:cache-board/notes`, {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        relPath: "instant_invalidate.md",
+        content: "# Instant\n\nCache must invalidate immediately.\n",
+      }),
+    });
+    expect(putNewNote.status).toBe(200);
+
+    const assetsAfterMut = await httpGetRaw(`${baseUrl}/api/packs/project:cache-board/assets`, {
+      "accept-encoding": "gzip",
+      "if-none-match": assetsEtag1,
+    });
+    expect(assetsAfterMut.status).toBe(200);
+    const assetsEtag2 = assetsAfterMut.headers["etag"] as string;
+    expect(assetsEtag2).not.toBe(assetsEtag1);
+    const assetsPayload2 = JSON.parse(zlib.gunzipSync(assetsAfterMut.body).toString("utf8")) as {
+      assets: Array<{ relPath: string }>;
+    };
+    expect(assetsPayload2.assets).toHaveLength(16);
+    expect(assetsPayload2.assets.some((a) => a.relPath === "notes/instant_invalidate.md")).toBe(true);
+
+    const overviewAfterMut = await httpGetRaw(`${baseUrl}/api/overview`, {
+      "if-none-match": overviewEtag1,
+    });
+    expect(overviewAfterMut.status).toBe(200);
+    expect(overviewAfterMut.headers["etag"]).not.toBe(overviewEtag1);
+
+    const externalDb = new VaultDb(vault.dbPath);
+    try {
+      externalDb.upsertAsset({
+        packId: "project:cache-board",
+        category: "sdk",
+        relPath: "sdk/external_cli.h",
+        absPath: path.join(vault.categoryDir("project", "cache-board", "sdk"), "external_cli.h"),
+        sizeBytes: 64,
+        mtimeMs: Date.now(),
+        contentHash: "ext-hash",
+        origin: "vault",
+      });
+    } finally {
+      externalDb.close();
+    }
+
+    const assetsAfterExternalWrite = await httpGetRaw(
+      `${baseUrl}/api/packs/project:cache-board/assets`,
+      { "accept-encoding": "gzip", "if-none-match": assetsEtag2 },
+    );
+    expect(assetsAfterExternalWrite.status).toBe(200);
+    expect(assetsAfterExternalWrite.headers["etag"]).not.toBe(assetsEtag2);
+    const assetsPayload3 = JSON.parse(
+      zlib.gunzipSync(assetsAfterExternalWrite.body).toString("utf8"),
+    ) as { assets: Array<{ relPath: string }> };
+    expect(assetsPayload3.assets).toHaveLength(17);
+    expect(assetsPayload3.assets.some((a) => a.relPath === "sdk/external_cli.h")).toBe(true);
+
+    const externalVault = new VaultManager(vaultDir);
+    externalVault.createSharedPack({ kind: "chip", slug: "ext-chip", name: "External Chip" });
+    const overviewAfterManifest = await httpGetRaw(`${baseUrl}/api/overview`, {
+      "if-none-match": overviewAfterMut.headers["etag"] as string,
+    });
+    expect(overviewAfterManifest.status).toBe(200);
+    const overviewJson = JSON.parse(overviewAfterManifest.body.toString("utf8")) as {
+      manifest: { chips: Record<string, unknown> };
+    };
+    expect(overviewJson.manifest.chips["ext-chip"]).toBeDefined();
   });
 });
