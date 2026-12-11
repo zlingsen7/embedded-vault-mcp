@@ -10,9 +10,11 @@ import { VaultIndexer } from "../src/indexers/indexer.js";
 import { parseNoteSections } from "../src/indexers/notes.js";
 import { parseSvdRegisters } from "../src/indexers/svd_parser.js";
 import {
+  DEFAULT_ARCHIVE_LIMITS,
   extractArchiveSafe,
   isSupportedArchive,
   isUnsupportedArchive,
+  stripArchiveExtension,
 } from "../src/ingest/archive.js";
 import {
   classifyFile,
@@ -322,6 +324,18 @@ describe("archive unpacker safety and formats", () => {
     expect(res.warnings).toHaveLength(1);
     expect(res.warnings[0]).toMatch(/unsupported archive/i);
     expect(res.warnings[0]).toContain("vendor_sdk.rar");
+  });
+
+  it("strips supported archive suffixes case-insensitively with clean empty-basename fallback", () => {
+    expect(DEFAULT_ARCHIVE_LIMITS.maxDepth).toBe(4);
+    expect(stripArchiveExtension("Firmware/HAL_Drivers.zip")).toBe("Firmware/HAL_Drivers");
+    expect(stripArchiveExtension("SVD/chip.TAR.GZ")).toBe("SVD/chip");
+    expect(stripArchiveExtension("pack.TgZ")).toBe("pack");
+    expect(stripArchiveExtension("bundle.Tar")).toBe("bundle");
+    expect(stripArchiveExtension(".zip")).toBe(".zip");
+    expect(stripArchiveExtension("Docs/.tar.gz")).toBe("Docs/.tar.gz");
+    expect(stripArchiveExtension("Docs/...zip")).toBe("Docs/...zip");
+    expect(stripArchiveExtension("plain/file.txt")).toBe("plain/file.txt");
   });
 });
 
@@ -728,6 +742,225 @@ describe("end-to-end IngestionManager, VaultIndexer, incremental reindex, and as
       expect(expiredCount).toBeGreaterThanOrEqual(1);
 
       db.checkFtsIntegrity();
+    } finally {
+      db.close();
+    }
+  });
+
+  it("recursively unpacks nested .zip and .tar.gz archives without filename collisions and indexes all assets", async () => {
+    const vaultDir = makeTempDir("vault-nested-");
+    const vault = new VaultManager(vaultDir);
+    vault.createSharedPack({
+      kind: "chip",
+      slug: "stm32h743",
+      name: "STM32H743",
+    });
+
+    const svdSrcDir = makeTempDir("nested-svd-src-");
+    const svdXml = `<?xml version="1.0" encoding="utf-8"?>
+<device>
+  <name>STM32H743</name>
+  <size>32</size>
+  <peripherals>
+    <peripheral>
+      <name>USART1</name>
+      <baseAddress>0x40011000</baseAddress>
+      <registers>
+        <register>
+          <name>ISR</name>
+          <description>Interrupt and status register</description>
+          <addressOffset>0x1C</addressOffset>
+          <access>read-only</access>
+        </register>
+      </registers>
+    </peripheral>
+  </peripherals>
+</device>`;
+    fs.writeFileSync(path.join(svdSrcDir, "STM32H743.svd"), svdXml, "utf8");
+    const chipTgzPath = path.join(makeTempDir("nested-svd-tgz-"), "chip.tar.gz");
+    await tar.c({ gzip: true, file: chipTgzPath, cwd: svdSrcDir }, ["STM32H743.svd"]);
+
+    const halDriversZip = zipSync({
+      "stm32h7xx_hal_spi.h": strToU8(
+        "typedef enum { HAL_OK = 0 } HAL_StatusTypeDef;\nHAL_StatusTypeDef HAL_H7_SPI_Init(void *hspi);\n",
+      ),
+    });
+    const spiDemoZip = zipSync({
+      "main.c": strToU8(
+        "/** @brief H7 SPI demo */\nint main(void) { HAL_H7_SPI_Init(0); return 0; }\n",
+      ),
+    });
+    const uartDemoZip = zipSync({
+      "main.c": strToU8(
+        "/** @brief H7 UART demo */\nint main(void) { HAL_H7_UART_Init(0); return 0; }\n",
+      ),
+    });
+
+    const outerVendorZip = Buffer.from(
+      zipSync({
+        "Firmware/HAL_Drivers.zip": halDriversZip,
+        "Examples/SPI_Demo.zip": spiDemoZip,
+        "Examples/UART_Demo.zip": uartDemoZip,
+        "SVD/chip.tar.gz": new Uint8Array(fs.readFileSync(chipTgzPath)),
+        "Docs/legacy.rar": strToU8("Rar!stub"),
+      }),
+    );
+
+    const db = new VaultDb(vault.dbPath);
+    try {
+      const ingestion = new IngestionManager(vault, db);
+      const batch = await ingestion.stageFiles([
+        { name: "stm32h743_vendor.zip", content: outerVendorZip },
+      ]);
+
+      expect(batch.archiveCount).toBe(5);
+      expect(batch.warnings.some((w) => /legacy\.rar/i.test(w))).toBe(true);
+      expect(batch.ignoredItems).toEqual([]);
+
+      const byRel = new Map(batch.items.map((item) => [item.relPath, item]));
+      expect(byRel.size).toBe(4);
+      expect(byRel.get("Firmware/HAL_Drivers/stm32h7xx_hal_spi.h")?.category).toBe("sdk");
+      expect(byRel.get("Examples/SPI_Demo/main.c")?.category).toBe("example");
+      expect(byRel.get("Examples/UART_Demo/main.c")?.category).toBe("example");
+      expect(byRel.get("SVD/chip/STM32H743.svd")?.category).toBe("svd");
+
+      for (const item of [...batch.items, ...batch.ignoredItems]) {
+        expect(item.relPath).not.toMatch(/\.(zip|tar\.gz|tgz|tar|rar)$/i);
+      }
+
+      const committed = ingestion.commitBatch(batch.batchId, {
+        packKind: "chip",
+        packSlug: "stm32h743",
+      });
+      expect(committed.importedCount).toBe(4);
+      expect(committed.skippedCount).toBe(0);
+
+      expect(
+        db.searchSymbols({ query: "HAL_H7_SPI_Init", packIds: ["chip:stm32h743"] }),
+      ).toHaveLength(1);
+      expect(
+        db.searchRegisters({ query: "USART1 ISR", packIds: ["chip:stm32h743"] }),
+      ).toHaveLength(1);
+      expect(
+        db.searchExamples({ query: "SPI_Demo", packIds: ["chip:stm32h743"] }),
+      ).toHaveLength(1);
+      expect(
+        db.searchExamples({ query: "UART_Demo", packIds: ["chip:stm32h743"] }),
+      ).toHaveLength(1);
+
+      db.checkFtsIntegrity();
+    } finally {
+      db.close();
+    }
+  });
+
+  it("unpacks and classifies nested archives encountered inside a local directory", async () => {
+    const vaultDir = makeTempDir("vault-local-nested-");
+    const localDir = makeTempDir("local-nested-dir-");
+    const vault = new VaultManager(vaultDir);
+    vault.createSharedPack({ kind: "chip", slug: "l476", name: "STM32L476" });
+
+    fs.mkdirSync(path.join(localDir, "Drivers"), { recursive: true });
+    fs.mkdirSync(path.join(localDir, "Docs"), { recursive: true });
+    const innerZipPath = path.join(localDir, "Drivers", "L4_HAL.zip");
+    fs.writeFileSync(
+      innerZipPath,
+      zipSync({
+        "hal_i2c.h": strToU8("void HAL_L4_I2C_Init(void);\n"),
+        "Examples/I2C_Scan/main.c": strToU8("int main(void) { HAL_L4_I2C_Init(); return 0; }\n"),
+      }),
+    );
+    fs.writeFileSync(path.join(localDir, "Docs", "notes.md"), "# L4 Notes\nI2C pullups.\n", "utf8");
+    fs.writeFileSync(path.join(localDir, "Docs", "old.rar"), "Rar!stub", "utf8");
+
+    const db = new VaultDb(vault.dbPath);
+    try {
+      const ingestion = new IngestionManager(vault, db);
+      const batch = await ingestion.stageLocalPath(localDir);
+
+      expect(batch.archiveCount).toBe(1);
+      expect(batch.warnings.some((w) => /old\.rar/i.test(w))).toBe(true);
+      expect(batch.ignoredItems).toEqual([]);
+
+      const byRel = new Map(batch.items.map((item) => [item.relPath, item]));
+      expect(byRel.get("Drivers/L4_HAL/hal_i2c.h")?.category).toBe("sdk");
+      expect(byRel.get("Drivers/L4_HAL/Examples/I2C_Scan/main.c")?.category).toBe("example");
+      expect(byRel.get("Docs/notes.md")?.category).toBe("note");
+      expect(fs.existsSync(innerZipPath)).toBe(true);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("enforces max nesting depth with a clear warning and without staging deeper archives", async () => {
+    const vaultDir = makeTempDir("vault-maxdepth-");
+    const vault = new VaultManager(vaultDir);
+
+    const level2Zip = zipSync({ "deep.md": strToU8("# Too Deep") });
+    const level1Zip = zipSync({
+      "mid.md": strToU8("# Mid Level"),
+      "level2.zip": level2Zip,
+    });
+    const level0Zip = Buffer.from(
+      zipSync({
+        "top.md": strToU8("# Top Level"),
+        "level1.zip": level1Zip,
+      }),
+    );
+
+    const db = new VaultDb(vault.dbPath);
+    try {
+      const ingestion = new IngestionManager(vault, db, {
+        archiveLimits: { maxDepth: 2 },
+      });
+      const batch = await ingestion.stageFiles([{ name: "level0.zip", content: level0Zip }]);
+
+      expect(batch.archiveCount).toBe(2);
+      expect(batch.items.map((i) => i.relPath).sort()).toEqual(["level1/mid.md", "top.md"]);
+      expect(batch.ignoredItems).toEqual([]);
+      expect(
+        batch.warnings.some((w) => w.includes("level1/level2.zip") && /\b2\b/.test(w)),
+      ).toBe(true);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("enforces shared recursive maxFiles and maxTotalBytes budgets across sibling nested archives and cleans up staging", async () => {
+    const vaultDir = makeTempDir("vault-budget-");
+    const vault = new VaultManager(vaultDir);
+
+    const fileBombOuter = Buffer.from(
+      zipSync({
+        "first.zip": zipSync({ "a.txt": strToU8("a"), "b.txt": strToU8("b") }),
+        "second.zip": zipSync({ "c.txt": strToU8("c"), "d.txt": strToU8("d") }),
+      }),
+    );
+
+    const byteBombOuter = Buffer.from(
+      zipSync({
+        "first.zip": zipSync({ "a.txt": strToU8("a".repeat(1500)) }),
+        "second.zip": zipSync({ "b.txt": strToU8("b".repeat(1500)) }),
+      }),
+    );
+
+    const db = new VaultDb(vault.dbPath);
+    try {
+      const fileLimited = new IngestionManager(vault, db, {
+        archiveLimits: { maxFiles: 3 },
+      });
+      await expect(
+        fileLimited.stageFiles([{ name: "file_bomb.zip", content: fileBombOuter }]),
+      ).rejects.toThrow(/maxFiles/i);
+      expect(fs.readdirSync(fileLimited.stagingRoot)).toEqual([]);
+
+      const byteLimited = new IngestionManager(vault, db, {
+        archiveLimits: { maxTotalBytes: 2500 },
+      });
+      await expect(
+        byteLimited.stageFiles([{ name: "byte_bomb.zip", content: byteBombOuter }]),
+      ).rejects.toThrow(/maxTotalBytes/i);
+      expect(fs.readdirSync(byteLimited.stagingRoot)).toEqual([]);
     } finally {
       db.close();
     }

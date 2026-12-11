@@ -19,11 +19,13 @@ import { PackIndexResult, VaultIndexer } from "../indexers/indexer.js";
 import { VaultDb } from "../storage/db.js";
 import { VaultManager, resolveSafePath } from "../vault/layout.js";
 import {
-  DEFAULT_ARCHIVE_LIMITS,
+  ArchiveLimits,
   extractArchiveSafe,
   isJunkArchivePath,
   isSupportedArchive,
   isUnsupportedArchive,
+  resolveArchiveLimits,
+  stripArchiveExtension,
   unsupportedArchiveWarning,
   validateArchiveEntryPath,
 } from "./archive.js";
@@ -127,8 +129,37 @@ export interface DeleteVaultAssetInput {
   relPath: string;
 }
 
+export interface IngestionManagerOptions {
+  batchTtlMs?: number;
+  archiveLimits?: Partial<ArchiveLimits>;
+}
+
+interface StagedEntry {
+  relPath: string;
+  stagedAbsPath: string;
+  sourceName: string;
+}
+
+interface StagingContext {
+  batchDir: string;
+  remainingFiles: number;
+  remainingBytes: number;
+  maxFiles: number;
+  maxTotalBytes: number;
+  maxFileBytes: number;
+  maxDepth: number;
+  archiveSeq: number;
+  archiveCount: number;
+  warnings: string[];
+  stagedEntries: Map<string, StagedEntry>;
+}
+
 function toPosix(p: string): string {
   return p.replace(/\\/g, "/");
+}
+
+function joinPosix(prefix: string, rel: string): string {
+  return prefix ? `${prefix}/${rel}` : rel;
 }
 
 function readTextSnippet(absPath: string): string | undefined {
@@ -379,15 +410,17 @@ export function deleteVaultAsset(
 export class IngestionManager {
   readonly stagingRoot: string;
   private readonly batchTtlMs: number;
+  private readonly archiveLimits: ArchiveLimits;
   private readonly indexer: VaultIndexer;
 
   constructor(
     private readonly vault: VaultManager,
     private readonly db: VaultDb,
-    opts?: { batchTtlMs?: number },
+    opts?: IngestionManagerOptions,
   ) {
     this.stagingRoot = path.join(this.vault.vaultDir, ".staging");
     this.batchTtlMs = opts?.batchTtlMs ?? DEFAULT_BATCH_TTL_MS;
+    this.archiveLimits = resolveArchiveLimits(opts?.archiveLimits);
     this.indexer = new VaultIndexer(this.vault, this.db);
   }
 
@@ -463,76 +496,210 @@ export class IngestionManager {
     return removed;
   }
 
-  async stageFiles(inputs: Array<{ name: string; content: Buffer }>): Promise<StagedBatch> {
+  private createStagingContext(batchDir: string): StagingContext {
+    return {
+      batchDir,
+      remainingFiles: this.archiveLimits.maxFiles,
+      remainingBytes: this.archiveLimits.maxTotalBytes,
+      maxFiles: this.archiveLimits.maxFiles,
+      maxTotalBytes: this.archiveLimits.maxTotalBytes,
+      maxFileBytes: this.archiveLimits.maxFileBytes,
+      maxDepth: this.archiveLimits.maxDepth,
+      archiveSeq: 0,
+      archiveCount: 0,
+      warnings: [],
+      stagedEntries: new Map<string, StagedEntry>(),
+    };
+  }
+
+  private async runStagedBatch(
+    populate: (ctx: StagingContext) => Promise<void>,
+  ): Promise<StagedBatch> {
     this.vault.ensureLayout();
     this.cleanupExpiredBatches();
 
     const batchId = crypto.randomUUID();
     const batchDir = this.resolveBatchDir(batchId);
     fs.mkdirSync(batchDir, { recursive: true });
-
-    const stagedEntries: Array<{ relPath: string; stagedAbsPath: string; sourceName: string }> = [];
-    const warnings: string[] = [];
-    let archiveCount = 0;
+    const ctx = this.createStagingContext(batchDir);
 
     try {
-      for (const [idx, input] of inputs.entries()) {
-        const cleanInputName = validateArchiveEntryPath(input.name);
-        if (!cleanInputName) {
-          throw new Error("Staged file name cannot be empty");
-        }
-
-        if (isUnsupportedArchive(cleanInputName)) {
-          warnings.push(unsupportedArchiveWarning(cleanInputName));
-          continue;
-        }
-
-        if (isSupportedArchive(cleanInputName)) {
-          archiveCount += 1;
-          const archiveDest = path.join(batchDir, `archive_${idx}`);
-          const res = await extractArchiveSafe(input.content, cleanInputName, archiveDest);
-          warnings.push(...res.warnings);
-          if (res.skippedJunk > 0) {
-            warnings.push(
-              `Skipped ${res.skippedJunk} OS/VCS junk entries while unpacking "${cleanInputName}".`,
-            );
-          }
-          for (const rel of res.extractedFiles) {
-            stagedEntries.push({
-              relPath: rel,
-              stagedAbsPath: resolveSafePath(archiveDest, rel),
-              sourceName: cleanInputName,
-            });
-          }
-          continue;
-        }
-
-        if (isJunkArchivePath(cleanInputName)) {
-          continue;
-        }
-
-        const filesDir = path.join(batchDir, "files", String(idx));
-        const stagedAbs = resolveSafePath(filesDir, cleanInputName);
-        fs.mkdirSync(path.dirname(stagedAbs), { recursive: true });
-        fs.writeFileSync(stagedAbs, input.content);
-        stagedEntries.push({
-          relPath: cleanInputName,
-          stagedAbsPath: stagedAbs,
-          sourceName: cleanInputName,
-        });
-      }
-
-      return this.finalizeStagedBatch(batchId, batchDir, stagedEntries, warnings, archiveCount);
+      await populate(ctx);
+      return this.finalizeStagedBatch(
+        batchId,
+        batchDir,
+        Array.from(ctx.stagedEntries.values()),
+        ctx.warnings,
+        ctx.archiveCount,
+      );
     } catch (err) {
       fs.rmSync(batchDir, { recursive: true, force: true });
       throw err;
     }
   }
 
-  async stageLocalPath(localPath: string): Promise<StagedBatch> {
-    this.vault.ensureLayout();
-    this.cleanupExpiredBatches();
+  private recordRegularFile(
+    ctx: StagingContext,
+    relPath: string,
+    sizeBytes: number,
+    stagedAbsPath: string,
+    sourceName: string,
+  ): void {
+    const safeRel = validateArchiveEntryPath(relPath);
+    if (!safeRel) {
+      throw new Error("Staged file relative path cannot be empty");
+    }
+    if (sizeBytes > ctx.maxFileBytes) {
+      throw new Error(`File "${safeRel}" exceeds maxFileBytes limit (${ctx.maxFileBytes})`);
+    }
+    ctx.remainingFiles -= 1;
+    if (ctx.remainingFiles < 0) {
+      throw new Error(`Batch exceeds maxFiles limit (${ctx.maxFiles})`);
+    }
+    ctx.remainingBytes -= sizeBytes;
+    if (ctx.remainingBytes < 0) {
+      throw new Error(`Batch exceeds maxTotalBytes limit (${ctx.maxTotalBytes})`);
+    }
+    ctx.stagedEntries.set(safeRel, {
+      relPath: safeRel,
+      stagedAbsPath,
+      sourceName,
+    });
+  }
 
+  private async stageArchiveRecursive(
+    ctx: StagingContext,
+    opts: {
+      source: Buffer | string;
+      fileName: string;
+      logicalPath: string;
+      prefix: string;
+      sourceName: string;
+      depth: number;
+    },
+  ): Promise<void> {
+    if (ctx.remainingFiles < 1) {
+      throw new Error(`Batch exceeds maxFiles limit (${ctx.maxFiles})`);
+    }
+
+    const archiveDest = path.join(ctx.batchDir, `archive_${ctx.archiveSeq}`);
+    ctx.archiveSeq += 1;
+
+    const res = await extractArchiveSafe(opts.source, opts.fileName, archiveDest, {
+      maxFiles: ctx.remainingFiles,
+      maxTotalBytes: Math.max(1, ctx.remainingBytes),
+      maxFileBytes: ctx.maxFileBytes,
+    });
+    ctx.archiveCount += 1;
+
+    ctx.warnings.push(...res.warnings);
+    if (res.skippedJunk > 0) {
+      ctx.warnings.push(
+        `Skipped ${res.skippedJunk} OS/VCS junk entries while unpacking "${opts.logicalPath}".`,
+      );
+    }
+
+    for (const rel of res.extractedFiles) {
+      const extractedAbs = resolveSafePath(archiveDest, rel);
+      const logicalRel = validateArchiveEntryPath(joinPosix(opts.prefix, rel));
+
+      if (isUnsupportedArchive(rel)) {
+        ctx.warnings.push(unsupportedArchiveWarning(logicalRel));
+        fs.rmSync(extractedAbs, { force: true });
+        continue;
+      }
+
+      if (isSupportedArchive(rel)) {
+        if (opts.depth + 1 >= ctx.maxDepth) {
+          ctx.warnings.push(
+            `Nested archive "${logicalRel}" reached max depth (${ctx.maxDepth}) and was not unpacked.`,
+          );
+          fs.rmSync(extractedAbs, { force: true });
+          continue;
+        }
+
+        const nestedPrefix = validateArchiveEntryPath(
+          joinPosix(opts.prefix, stripArchiveExtension(rel)),
+        );
+        await this.stageArchiveRecursive(ctx, {
+          source: extractedAbs,
+          fileName: rel,
+          logicalPath: logicalRel,
+          prefix: nestedPrefix,
+          sourceName: opts.sourceName,
+          depth: opts.depth + 1,
+        });
+        fs.rmSync(extractedAbs, { force: true });
+        continue;
+      }
+
+      const fileStat = fs.statSync(extractedAbs);
+      this.recordRegularFile(ctx, logicalRel, fileStat.size, extractedAbs, opts.sourceName);
+    }
+  }
+
+  private async stageSourceEntry(
+    ctx: StagingContext,
+    entry: {
+      source: Buffer | string;
+      relPath: string;
+      archivePrefix: string;
+      sourceName: string;
+      copyTargetSubdir: string;
+    },
+  ): Promise<void> {
+    if (isUnsupportedArchive(entry.relPath)) {
+      ctx.warnings.push(unsupportedArchiveWarning(entry.relPath));
+      return;
+    }
+
+    if (isSupportedArchive(entry.relPath)) {
+      await this.stageArchiveRecursive(ctx, {
+        source: entry.source,
+        fileName: entry.relPath,
+        logicalPath: entry.relPath,
+        prefix: entry.archivePrefix,
+        sourceName: entry.sourceName,
+        depth: 0,
+      });
+      return;
+    }
+
+    const sizeBytes = Buffer.isBuffer(entry.source)
+      ? entry.source.length
+      : fs.statSync(entry.source).size;
+    const stagedAbs = resolveSafePath(path.join(ctx.batchDir, entry.copyTargetSubdir), entry.relPath);
+    this.recordRegularFile(ctx, entry.relPath, sizeBytes, stagedAbs, entry.sourceName);
+    fs.mkdirSync(path.dirname(stagedAbs), { recursive: true });
+    if (Buffer.isBuffer(entry.source)) {
+      fs.writeFileSync(stagedAbs, entry.source);
+    } else {
+      fs.copyFileSync(entry.source, stagedAbs);
+    }
+  }
+
+  async stageFiles(inputs: Array<{ name: string; content: Buffer }>): Promise<StagedBatch> {
+    return this.runStagedBatch(async (ctx) => {
+      for (const [idx, input] of inputs.entries()) {
+        const cleanInputName = validateArchiveEntryPath(input.name);
+        if (!cleanInputName) {
+          throw new Error("Staged file name cannot be empty");
+        }
+        if (isJunkArchivePath(cleanInputName)) {
+          continue;
+        }
+        await this.stageSourceEntry(ctx, {
+          source: input.content,
+          relPath: cleanInputName,
+          archivePrefix: "",
+          sourceName: cleanInputName,
+          copyTargetSubdir: path.join("files", String(idx)),
+        });
+      }
+    });
+  }
+
+  async stageLocalPath(localPath: string): Promise<StagedBatch> {
     const resolvedSource = path.resolve(localPath);
     if (!fs.existsSync(resolvedSource)) {
       throw new Error(`Local path not found: "${resolvedSource}"`);
@@ -541,125 +708,73 @@ export class IngestionManager {
     if (stat.isSymbolicLink()) {
       throw new Error(`Refusing to stage top-level symlink: "${resolvedSource}"`);
     }
+    if (!stat.isFile() && !stat.isDirectory()) {
+      throw new Error(`Unsupported local path type: "${resolvedSource}"`);
+    }
 
-    const batchId = crypto.randomUUID();
-    const batchDir = this.resolveBatchDir(batchId);
-    fs.mkdirSync(batchDir, { recursive: true });
-
-    const stagedEntries: Array<{ relPath: string; stagedAbsPath: string; sourceName: string }> = [];
-    const warnings: string[] = [];
-    let archiveCount = 0;
-
-    try {
+    return this.runStagedBatch(async (ctx) => {
       if (stat.isFile()) {
         const fileName = path.basename(resolvedSource);
-        if (isUnsupportedArchive(fileName)) {
-          warnings.push(unsupportedArchiveWarning(fileName));
-        } else if (isSupportedArchive(fileName)) {
-          archiveCount += 1;
-          const archiveDest = path.join(batchDir, "archive_0");
-          const res = await extractArchiveSafe(resolvedSource, fileName, archiveDest);
-          warnings.push(...res.warnings);
-          if (res.skippedJunk > 0) {
-            warnings.push(
-              `Skipped ${res.skippedJunk} OS/VCS junk entries while unpacking "${fileName}".`,
-            );
-          }
-          for (const rel of res.extractedFiles) {
-            stagedEntries.push({
-              relPath: rel,
-              stagedAbsPath: resolveSafePath(archiveDest, rel),
-              sourceName: fileName,
-            });
-          }
-        } else if (!isJunkArchivePath(fileName)) {
-          const stagedAbs = resolveSafePath(path.join(batchDir, "files"), fileName);
-          fs.mkdirSync(path.dirname(stagedAbs), { recursive: true });
-          fs.copyFileSync(resolvedSource, stagedAbs);
-          stagedEntries.push({
-            relPath: fileName,
-            stagedAbsPath: stagedAbs,
-            sourceName: fileName,
-          });
+        if (isJunkArchivePath(fileName)) {
+          return;
         }
-      } else if (stat.isDirectory()) {
-        const realRoot = fs.realpathSync(resolvedSource);
-        const filesDest = path.join(batchDir, "tree");
-        let fileCount = 0;
-        let totalBytes = 0;
-
-        const stack: string[] = [resolvedSource];
-        while (stack.length > 0) {
-          const current = stack.pop();
-          if (!current) {
-            continue;
-          }
-          const entries = fs.readdirSync(current, { withFileTypes: true });
-          for (const entry of entries) {
-            const full = path.join(current, entry.name);
-            if (entry.isSymbolicLink()) {
-              warnings.push(`Skipped symlink in local tree: "${full}"`);
-              continue;
-            }
-            const rel = toPosix(path.relative(resolvedSource, full));
-            if (isJunkArchivePath(rel)) {
-              continue;
-            }
-            if (entry.isDirectory()) {
-              if (entry.name.toLowerCase() === "node_modules") {
-                continue;
-              }
-              const realChild = fs.realpathSync(full);
-              const relReal = path.relative(realRoot, realChild);
-              if (
-                relReal === ".." ||
-                relReal.startsWith(`..${path.sep}`) ||
-                path.isAbsolute(relReal)
-              ) {
-                warnings.push(`Skipped directory escaping source root: "${full}"`);
-                continue;
-              }
-              stack.push(full);
-            } else if (entry.isFile()) {
-              const fileStat = fs.statSync(full);
-              fileCount += 1;
-              if (fileCount > DEFAULT_ARCHIVE_LIMITS.maxFiles) {
-                throw new Error(
-                  `Local directory exceeds maxFiles limit (${DEFAULT_ARCHIVE_LIMITS.maxFiles})`,
-                );
-              }
-              if (fileStat.size > DEFAULT_ARCHIVE_LIMITS.maxFileBytes) {
-                throw new Error(
-                  `Local file "${rel}" exceeds maxFileBytes limit (${DEFAULT_ARCHIVE_LIMITS.maxFileBytes})`,
-                );
-              }
-              totalBytes += fileStat.size;
-              if (totalBytes > DEFAULT_ARCHIVE_LIMITS.maxTotalBytes) {
-                throw new Error(
-                  `Local directory exceeds maxTotalBytes limit (${DEFAULT_ARCHIVE_LIMITS.maxTotalBytes})`,
-                );
-              }
-
-              const stagedAbs = resolveSafePath(filesDest, rel);
-              fs.mkdirSync(path.dirname(stagedAbs), { recursive: true });
-              fs.copyFileSync(full, stagedAbs);
-              stagedEntries.push({
-                relPath: rel,
-                stagedAbsPath: stagedAbs,
-                sourceName: resolvedSource,
-              });
-            }
-          }
-        }
-      } else {
-        throw new Error(`Unsupported local path type: "${resolvedSource}"`);
+        await this.stageSourceEntry(ctx, {
+          source: resolvedSource,
+          relPath: fileName,
+          archivePrefix: "",
+          sourceName: fileName,
+          copyTargetSubdir: "files",
+        });
+        return;
       }
 
-      return this.finalizeStagedBatch(batchId, batchDir, stagedEntries, warnings, archiveCount);
-    } catch (err) {
-      fs.rmSync(batchDir, { recursive: true, force: true });
-      throw err;
-    }
+      const realRoot = fs.realpathSync(resolvedSource);
+      const stack: string[] = [resolvedSource];
+      while (stack.length > 0) {
+        const current = stack.pop();
+        if (!current) {
+          continue;
+        }
+        const entries = fs
+          .readdirSync(current, { withFileTypes: true })
+          .sort((a, b) => a.name.localeCompare(b.name));
+        for (const entry of entries) {
+          const full = path.join(current, entry.name);
+          if (entry.isSymbolicLink()) {
+            ctx.warnings.push(`Skipped symlink in local tree: "${full}"`);
+            continue;
+          }
+          const rel = toPosix(path.relative(resolvedSource, full));
+          if (isJunkArchivePath(rel)) {
+            continue;
+          }
+          if (entry.isDirectory()) {
+            if (entry.name.toLowerCase() === "node_modules") {
+              continue;
+            }
+            const realChild = fs.realpathSync(full);
+            const relReal = path.relative(realRoot, realChild);
+            if (
+              relReal === ".." ||
+              relReal.startsWith(`..${path.sep}`) ||
+              path.isAbsolute(relReal)
+            ) {
+              ctx.warnings.push(`Skipped directory escaping source root: "${full}"`);
+              continue;
+            }
+            stack.push(full);
+          } else if (entry.isFile()) {
+            await this.stageSourceEntry(ctx, {
+              source: full,
+              relPath: rel,
+              archivePrefix: stripArchiveExtension(rel),
+              sourceName: resolvedSource,
+              copyTargetSubdir: "tree",
+            });
+          }
+        }
+      }
+    });
   }
 
   private finalizeStagedBatch(

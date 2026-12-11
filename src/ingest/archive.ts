@@ -8,12 +8,14 @@ export interface ArchiveLimits {
   maxFiles: number;
   maxTotalBytes: number;
   maxFileBytes: number;
+  maxDepth: number;
 }
 
 export const DEFAULT_ARCHIVE_LIMITS: ArchiveLimits = {
   maxFiles: 5000,
   maxTotalBytes: 250 * 1024 * 1024,
   maxFileBytes: 64 * 1024 * 1024,
+  maxDepth: 4,
 };
 
 export interface ExtractArchiveResult {
@@ -53,6 +55,25 @@ export function isUnsupportedArchive(filename: string): boolean {
 export function unsupportedArchiveWarning(filename: string): string {
   const name = path.basename(filename.trim() || filename);
   return `Unsupported archive "${name}": .rar, .7z, .bz2, and .xz require external tools and are skipped. Repackage as .zip, .tar.gz, .tgz, or .tar.`;
+}
+
+export function stripArchiveExtension(relPath: string): string {
+  const normalized = relPath.trim().replace(/\\/g, "/");
+  const lastSlash = normalized.lastIndexOf("/");
+  const dir = lastSlash >= 0 ? normalized.slice(0, lastSlash + 1) : "";
+  const base = lastSlash >= 0 ? normalized.slice(lastSlash + 1) : normalized;
+  const lowerBase = base.toLowerCase();
+
+  for (const suffix of SUPPORTED_ARCHIVE_SUFFIXES) {
+    if (lowerBase.endsWith(suffix)) {
+      const stripped = base.slice(0, base.length - suffix.length);
+      if (!stripped.trim() || stripped === "." || stripped === "..") {
+        return normalized;
+      }
+      return `${dir}${stripped}`;
+    }
+  }
+  return normalized;
 }
 
 export function validateArchiveEntryPath(rawPath: string): string {
@@ -121,13 +142,23 @@ function assertTargetDirInsideDest(realDest: string, targetAbs: string, relPath:
   }
 }
 
-function resolveLimits(limits?: Partial<ArchiveLimits>): ArchiveLimits {
+export function resolveArchiveLimits(limits?: Partial<ArchiveLimits>): ArchiveLimits {
   const merged: ArchiveLimits = {
     maxFiles: limits?.maxFiles ?? DEFAULT_ARCHIVE_LIMITS.maxFiles,
     maxTotalBytes: limits?.maxTotalBytes ?? DEFAULT_ARCHIVE_LIMITS.maxTotalBytes,
     maxFileBytes: limits?.maxFileBytes ?? DEFAULT_ARCHIVE_LIMITS.maxFileBytes,
+    maxDepth: limits?.maxDepth ?? DEFAULT_ARCHIVE_LIMITS.maxDepth,
   };
-  if (merged.maxFiles < 1 || merged.maxTotalBytes < 1 || merged.maxFileBytes < 1) {
+  if (
+    !Number.isInteger(merged.maxFiles) ||
+    !Number.isInteger(merged.maxTotalBytes) ||
+    !Number.isInteger(merged.maxFileBytes) ||
+    !Number.isInteger(merged.maxDepth) ||
+    merged.maxFiles < 1 ||
+    merged.maxTotalBytes < 1 ||
+    merged.maxFileBytes < 1 ||
+    merged.maxDepth < 1
+  ) {
     throw new Error("Archive limits must be positive integers");
   }
   return merged;
@@ -536,7 +567,7 @@ export async function extractArchiveSafe(
     throw new Error(`Unsupported file type for archive extraction: "${filename}"`);
   }
 
-  const effectiveLimits = resolveLimits(limits);
+  const effectiveLimits = resolveArchiveLimits(limits);
   const lower = filename.trim().toLowerCase();
   if (lower.endsWith(".zip")) {
     return extractZipSafe(source, destDir, effectiveLimits);
