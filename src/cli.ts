@@ -1,9 +1,17 @@
 #!/usr/bin/env node
+import fs from "node:fs";
+import path from "node:path";
 import { parsePackId } from "./domain/types.js";
 import { VaultIndexer } from "./indexers/indexer.js";
 import { runStdioMcpFromArgs } from "./mcp/server.js";
 import { startPanelServer } from "./panel/server.js";
 import { VaultDb } from "./storage/db.js";
+import {
+  ConflictStrategy,
+  ConflictStrategySchema,
+  exportVaultBundle,
+  importVaultBundle,
+} from "./vault/bundle.js";
 import { VaultManager } from "./vault/layout.js";
 
 function printUsage(stream: NodeJS.WriteStream = process.stdout): void {
@@ -16,6 +24,8 @@ function printUsage(stream: NodeJS.WriteStream = process.stdout): void {
       "  index   [--vault <dir>] [--pack <packId>] [--force]",
       "  status  [--vault <dir>]",
       "  panel   [--vault <dir>] [--port 4173] [--host 127.0.0.1]",
+      "  export  [--vault <dir>] [--pack <packId>] [--no-shared] [-o|--out <file.zip>]",
+      "  import  <file.zip> [--vault <dir>] [--conflict merge|skip|overwrite]",
       "",
     ].join("\n"),
   );
@@ -210,6 +220,131 @@ async function runPanelCommand(argv: readonly string[]): Promise<void> {
   });
 }
 
+function runExportCommand(argv: readonly string[]): void {
+  let vaultDir: string | undefined;
+  let packArg: string | undefined;
+  let includeMountedShared = true;
+  let outArg: string | undefined;
+
+  for (let idx = 0; idx < argv.length; idx += 1) {
+    const arg = argv[idx];
+    if (!arg) continue;
+    if (arg === "--help" || arg === "-h") {
+      console.log(
+        "Usage: emb-vault export [--vault <dir>] [--pack <packId>] [--no-shared] [-o|--out <file.zip>]",
+      );
+      return;
+    }
+    if (arg === "--no-shared") {
+      includeMountedShared = false;
+      continue;
+    }
+    const eqIdx = arg.indexOf("=");
+    const flag = eqIdx === -1 ? arg : arg.slice(0, eqIdx);
+    if (flag === "--vault") {
+      const res = readFlagValue(argv, idx, eqIdx, flag);
+      vaultDir = res.value;
+      idx = res.nextIdx;
+    } else if (flag === "--pack") {
+      const res = readFlagValue(argv, idx, eqIdx, flag);
+      packArg = res.value;
+      idx = res.nextIdx;
+    } else if (flag === "-o" || flag === "--out") {
+      const res = readFlagValue(argv, idx, eqIdx, flag);
+      outArg = res.value;
+      idx = res.nextIdx;
+    } else {
+      throw new Error(`Unknown export option: ${arg}`);
+    }
+  }
+
+  const vault = new VaultManager(vaultDir ?? (process.env.EMB_VAULT_DIR || undefined));
+  const result = exportVaultBundle(vault, {
+    ...(packArg ? { packId: packArg } : {}),
+    includeMountedShared,
+  });
+
+  const outPath = path.resolve(outArg ?? path.join(process.cwd(), result.filename));
+  fs.mkdirSync(path.dirname(outPath), { recursive: true });
+  fs.writeFileSync(outPath, result.buffer);
+
+  console.log(
+    `Exported ${result.summary.packCount} pack(s), ${result.summary.fileCount} file(s) (${result.summary.totalBytes} bytes) to ${outPath}`,
+  );
+  for (const warning of result.warnings) {
+    console.warn(`Warning: ${warning}`);
+  }
+}
+
+async function runImportCommand(argv: readonly string[]): Promise<void> {
+  let vaultDir: string | undefined;
+  let conflictStrategy: ConflictStrategy = "merge";
+  let fileArg: string | undefined;
+
+  for (let idx = 0; idx < argv.length; idx += 1) {
+    const arg = argv[idx];
+    if (!arg) continue;
+    if (arg === "--help" || arg === "-h") {
+      console.log(
+        "Usage: emb-vault import <file.zip> [--vault <dir>] [--conflict merge|skip|overwrite]",
+      );
+      return;
+    }
+    if (!arg.startsWith("-")) {
+      if (fileArg !== undefined) {
+        throw new Error(`Unexpected argument: ${arg}`);
+      }
+      fileArg = arg;
+      continue;
+    }
+    const eqIdx = arg.indexOf("=");
+    const flag = eqIdx === -1 ? arg : arg.slice(0, eqIdx);
+    if (flag === "--vault") {
+      const res = readFlagValue(argv, idx, eqIdx, flag);
+      vaultDir = res.value;
+      idx = res.nextIdx;
+    } else if (flag === "--conflict") {
+      const res = readFlagValue(argv, idx, eqIdx, flag);
+      conflictStrategy = ConflictStrategySchema.parse(res.value);
+      idx = res.nextIdx;
+    } else {
+      throw new Error(`Unknown import option: ${arg}`);
+    }
+  }
+
+  if (!fileArg) {
+    throw new Error("Missing bundle .zip file path");
+  }
+
+  const bundlePath = path.resolve(fileArg);
+  if (!fs.existsSync(bundlePath) || !fs.statSync(bundlePath).isFile()) {
+    throw new Error(`Bundle file not found: "${bundlePath}"`);
+  }
+
+  const zipBuffer = fs.readFileSync(bundlePath);
+  const vault = new VaultManager(vaultDir ?? (process.env.EMB_VAULT_DIR || undefined));
+  vault.ensureLayout();
+  const db = new VaultDb(vault.dbPath);
+
+  try {
+    const res = await importVaultBundle(zipBuffer, vault, db, { conflictStrategy });
+    console.log(
+      `Imported ${res.importedPacks.length} pack(s) (${res.filesImported} file(s)), skipped ${res.skippedPacks.length} pack(s).`,
+    );
+    for (const packId of res.importedPacks) {
+      console.log(`+ ${packId}`);
+    }
+    for (const packId of res.skippedPacks) {
+      console.log(`~ ${packId} (skipped)`);
+    }
+    for (const warning of res.warnings) {
+      console.warn(`Warning: ${warning}`);
+    }
+  } finally {
+    db.close();
+  }
+}
+
 async function main(argv: readonly string[]): Promise<void> {
   const [command, ...rest] = argv;
   if (!command || command === "--help" || command === "-h") {
@@ -229,6 +364,12 @@ async function main(argv: readonly string[]): Promise<void> {
       break;
     case "panel":
       await runPanelCommand(rest);
+      break;
+    case "export":
+      runExportCommand(rest);
+      break;
+    case "import":
+      await runImportCommand(rest);
       break;
     default:
       process.stderr.write(`Unknown command: ${command}\n`);

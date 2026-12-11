@@ -481,6 +481,14 @@ export class IngestionManager {
     const now = Date.now();
     let removed = 0;
     for (const entry of fs.readdirSync(this.stagingRoot, { withFileTypes: true })) {
+      if (entry.isFile() && /^bundle-[0-9a-f-]+\.zip$/i.test(entry.name)) {
+        const filePath = path.join(this.stagingRoot, entry.name);
+        if (now - fs.statSync(filePath).mtimeMs > this.batchTtlMs) {
+          fs.rmSync(filePath, { force: true });
+          removed += 1;
+        }
+        continue;
+      }
       if (!entry.isDirectory()) {
         continue;
       }

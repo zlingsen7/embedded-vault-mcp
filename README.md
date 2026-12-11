@@ -65,7 +65,8 @@ Open `http://127.0.0.1:4173` in a browser. The UI uses zero external CDNs and ru
 1. **Create projects and shared packs.** Add private `project` entries and shared `chip` or `component` packs in the sidebar (`私有项目` / `公共库`).
 2. **Import and classify.** Drag and drop files, folders, or archives (`.zip`, `.tar.gz`, `.tgz`, `.tar`), or scan a local disk path. The staging table extracts supported archives safely, skips OS and build junk (`__MACOSX/`, `.git/`, `.o`, `.elf`), classifies files (`sdk`, `svd`, `example`, `note`, `pdf`, `ignore`), and lets you adjust any row before committing to SQLite. Archives using `.rar`, `.7z`, `.bz2`, and `.xz` emit a warning to repackage.
 3. **Maintain assets and notes.** Filter pack files by category, inspect indexed C/C++ symbols and SVD register bit fields, edit Markdown, CSV, or TXT notes inline in `notes/`, move files between shared and private packs, mount shared packs onto a private project, or manage metadata and `.embedded-mcp.yaml` sync in pack settings.
-4. **Generate client config.** Click **接入 MCP** in the titlebar to copy scoped `mcpServers` JSON or `.embedded-mcp.yaml` configs.
+4. **Export and import portable `.zip` bundles.** Click the package icon in the sidebar footer (`导出 / 导入资料库`) or `导出 .zip` in pack settings to back up the full vault, share a single chip/component pack, or export a private project with its mounted shared packs. Dropping an exported `.zip` bundle into the **导入资料** dropzone opens the bundle preview directly with `合并`, `跳过已有`, or `覆盖` conflict handling.
+5. **Generate client config.** Click **接入 MCP** in the titlebar to copy scoped `mcpServers` JSON or `.embedded-mcp.yaml` configs.
 
 ## CLI commands
 
@@ -73,12 +74,16 @@ Open `http://127.0.0.1:4173` in a browser. The UI uses zero external CDNs and ru
 emb-vault panel   [--vault <dir>] [--port 4173] [--host 127.0.0.1]
 emb-vault index   [--vault <dir>] [--pack <packId>] [--force]
 emb-vault status  [--vault <dir>]
+emb-vault export  [--vault <dir>] [--pack <packId>] [--no-shared] [-o|--out <file.zip>]
+emb-vault import  <file.zip> [--vault <dir>] [--conflict merge|skip|overwrite]
 emb-vault mcp     [--vault <dir>] [--project <slug>] [--workspace <dir>] [--pack <packId>]
 emb-vault-mcp     [--vault <dir>] [--project <slug>] [--workspace <dir>] [--pack <packId>]
 ```
 
 - `emb-vault index` hashes file contents with SHA-256 and re-indexes only changed, new, or deleted assets unless `--force` is passed.
 - `emb-vault status` prints pack counts and indexed totals from `vault.db`.
+- `emb-vault export` writes a portable `.zip` bundle (full vault, `--pack chip:<slug>`/`component:<slug>`, or `--pack project:<slug>` including mounted shared packs unless `--no-shared` is passed).
+- `emb-vault import` validates and imports a `.zip` bundle with `--conflict merge|skip|overwrite` (default `merge`) and re-indexes every imported pack.
 - `emb-vault mcp` and `emb-vault-mcp` run the stdio JSON-RPC MCP server.
 
 ## MCP tools and token budgets

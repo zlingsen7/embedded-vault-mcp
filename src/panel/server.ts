@@ -33,6 +33,13 @@ import { estimateTokens } from "../mcp/anti_bloat.js";
 import { QueryResult, QueryService } from "../mcp/query_service.js";
 import { MCP_SERVER_INSTRUCTIONS, createEmbeddedMcpServer } from "../mcp/server.js";
 import { VaultDb } from "../storage/db.js";
+import {
+  ConflictStrategySchema,
+  exportVaultBundle,
+  importVaultBundle,
+  inspectVaultBundle,
+  isVaultBundleZip,
+} from "../vault/bundle.js";
 import { VaultManager, buildWorkspaceLinkConfig, resolveSafePath } from "../vault/layout.js";
 import { writeVaultNote } from "../vault/notes_writer.js";
 
@@ -171,6 +178,19 @@ const DeleteAssetSchema = z.object({
 const ReindexSchema = z.object({
   packId: PackIdSchema.optional(),
   force: z.boolean().optional(),
+});
+
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const BundleIdSchema = z.string().regex(UUID_PATTERN, "Invalid bundleId");
+
+const BundleInspectJsonSchema = z.object({
+  contentBase64: z.string().min(1),
+});
+
+const BundleImportSchema = z.object({
+  bundleId: BundleIdSchema,
+  conflictStrategy: ConflictStrategySchema.optional(),
+  selectedPackIds: z.array(PackIdSchema).optional(),
 });
 
 const ScopeOverrideFields = {
@@ -446,6 +466,59 @@ async function readJsonBody(
   }
 }
 
+async function readMultipartUploadedFiles(
+  req: http.IncomingMessage,
+  routeLabel: string,
+): Promise<Array<{ name: string; content: Buffer }>> {
+  const contentType = req.headers["content-type"] ?? "";
+  const rawBody = await readBodyWithLimit(req, MAX_UPLOAD_BODY_LIMIT);
+  const headers = new Headers();
+  headers.set("content-type", contentType);
+  const fetchReq = new Request(`http://127.0.0.1${routeLabel}`, {
+    method: "POST",
+    headers,
+    body: new Uint8Array(rawBody),
+  });
+  let formData: FormData;
+  try {
+    formData = await fetchReq.formData();
+  } catch {
+    throw new HttpError(400, "Invalid multipart/form-data upload");
+  }
+
+  const inputs: Array<{ name: string; content: Buffer }> = [];
+  for (const [, value] of formData.entries()) {
+    if (value instanceof File) {
+      if (!value.name) {
+        throw new HttpError(400, "Uploaded file must have a non-empty name");
+      }
+      inputs.push({ name: value.name, content: Buffer.from(await value.arrayBuffer()) });
+    }
+  }
+  if (inputs.length === 0) {
+    throw new HttpError(400, "No files found in multipart upload");
+  }
+  return inputs;
+}
+
+async function stageInspectedBundle(
+  vault: VaultManager,
+  ingestion: IngestionManager,
+  zipBuffer: Buffer,
+) {
+  const inspectResult = await inspectVaultBundle(zipBuffer, vault);
+  if (!inspectResult.isBundle) {
+    return null;
+  }
+  vault.ensureLayout();
+  ingestion.cleanupExpiredBatches();
+  fs.mkdirSync(ingestion.stagingRoot, { recursive: true });
+  const bundleId = crypto.randomUUID();
+  const stagedPath = resolveSafePath(ingestion.stagingRoot, `bundle-${bundleId}.zip`);
+  fs.writeFileSync(stagedPath, zipBuffer);
+  return { bundleId, ...inspectResult };
+}
+
 function sendJson(res: http.ServerResponse, statusCode: number, data: unknown): void {
   const body = JSON.stringify(data);
   res.writeHead(statusCode, {
@@ -580,7 +653,7 @@ function sendError(res: http.ServerResponse, err: unknown): void {
   } else if (/already exists/i.test(message)) {
     status = 409;
   } else if (
-    /invalid|traversal|symlink|null byte|absolute|cannot be empty|missing value|unsupported|ambiguous|pdf-mcp|exceeds/i.test(
+    /invalid|traversal|symlink|null byte|absolute|cannot be empty|missing value|unsupported|ambiguous|pdf-mcp|exceeds|undeclared|unexpected root|not a valid vault bundle|malformed|not declared in bundle|corrupt/i.test(
       message,
     )
   ) {
@@ -859,37 +932,87 @@ export function createPanelServer(opts: PanelServerOptions): PanelServerHandle {
       });
     }),
 
+    compileRoute("GET", "/api/export", ({ res, url }) => {
+      const packIdParam = url.searchParams.get("packId")?.trim() || undefined;
+      const includeSharedParam = url.searchParams.get("includeShared")?.trim().toLowerCase();
+      const includeMountedShared = includeSharedParam !== "false";
+
+      if (packIdParam) {
+        const { kind, slug } = parsePackId(packIdParam);
+        assertPackExistsInManifest(vault, kind, slug);
+      }
+
+      const exported = exportVaultBundle(vault, {
+        ...(packIdParam ? { packId: packIdParam } : {}),
+        includeMountedShared,
+      });
+      const safeName = exported.filename.replace(/[^a-zA-Z0-9._-]/g, "_");
+      res.writeHead(200, {
+        "Content-Type": "application/zip",
+        "Content-Length": exported.buffer.length,
+        "Content-Disposition": `attachment; filename="${safeName}"`,
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+      });
+      res.end(exported.buffer);
+    }),
+
+    compileRoute("POST", "/api/bundle/inspect", async ({ req, res }) => {
+      const contentType = req.headers["content-type"] ?? "";
+      let zipBuffer: Buffer;
+
+      if (contentType.toLowerCase().includes("multipart/form-data")) {
+        const files = await readMultipartUploadedFiles(req, "/api/bundle/inspect");
+        if (files.length !== 1) {
+          throw new HttpError(400, "Expected exactly one .zip file in multipart upload");
+        }
+        zipBuffer = files[0]!.content;
+      } else {
+        const parsed = BundleInspectJsonSchema.parse(
+          await readJsonBody(req, { maxBytes: MAX_UPLOAD_BODY_LIMIT }),
+        );
+        zipBuffer = Buffer.from(parsed.contentBase64, "base64");
+      }
+
+      const staged = await stageInspectedBundle(vault, ingestion, zipBuffer);
+      if (!staged) {
+        throw new HttpError(
+          400,
+          "Uploaded .zip is not a valid Embedded Vault bundle (missing bundle.json)",
+        );
+      }
+      sendJson(res, 200, staged);
+    }),
+
+    compileRoute("POST", "/api/bundle/import", async ({ req, res }) => {
+      const body = BundleImportSchema.parse(await readJsonBody(req));
+      const stagedPath = resolveSafePath(ingestion.stagingRoot, `bundle-${body.bundleId}.zip`);
+      if (!fs.existsSync(stagedPath)) {
+        throw new HttpError(404, `Staged bundle "${body.bundleId}" not found`);
+      }
+
+      const zipBuffer = fs.readFileSync(stagedPath);
+      const result = await importVaultBundle(zipBuffer, vault, db, {
+        conflictStrategy: body.conflictStrategy,
+        selectedPackIds: body.selectedPackIds,
+      });
+      fs.rmSync(stagedPath, { force: true });
+      sendJson(res, 200, result);
+    }),
+
+    compileRoute("DELETE", "/api/bundle/:bundleId", ({ res, params }) => {
+      const bundleId = BundleIdSchema.parse(params.bundleId ?? "");
+      const stagedPath = resolveSafePath(ingestion.stagingRoot, `bundle-${bundleId}.zip`);
+      fs.rmSync(stagedPath, { force: true });
+      sendJson(res, 200, { discarded: true, bundleId });
+    }),
+
     compileRoute("POST", "/api/ingest/stage-upload", async ({ req, res }) => {
       const contentType = req.headers["content-type"] ?? "";
       let inputs: Array<{ name: string; content: Buffer }> = [];
 
       if (contentType.toLowerCase().includes("multipart/form-data")) {
-        const rawBody = await readBodyWithLimit(req, MAX_UPLOAD_BODY_LIMIT);
-        const headers = new Headers();
-        headers.set("content-type", contentType);
-        const fetchReq = new Request("http://127.0.0.1/api/ingest/stage-upload", {
-          method: "POST",
-          headers,
-          body: new Uint8Array(rawBody),
-        });
-        let formData: FormData;
-        try {
-          formData = await fetchReq.formData();
-        } catch {
-          throw new HttpError(400, "Invalid multipart/form-data upload");
-        }
-        for (const [, value] of formData.entries()) {
-          if (value instanceof File) {
-            if (!value.name) {
-              throw new HttpError(400, "Uploaded file must have a non-empty name");
-            }
-            const buf = Buffer.from(await value.arrayBuffer());
-            inputs.push({ name: value.name, content: buf });
-          }
-        }
-        if (inputs.length === 0) {
-          throw new HttpError(400, "No files found in multipart upload");
-        }
+        inputs = await readMultipartUploadedFiles(req, "/api/ingest/stage-upload");
       } else {
         const parsed = JsonUploadSchema.parse(
           await readJsonBody(req, { maxBytes: MAX_UPLOAD_BODY_LIMIT }),
@@ -898,6 +1021,18 @@ export function createPanelServer(opts: PanelServerOptions): PanelServerHandle {
           name: f.name,
           content: Buffer.from(f.contentBase64, "base64"),
         }));
+      }
+
+      if (
+        inputs.length === 1 &&
+        inputs[0]!.name.trim().toLowerCase().endsWith(".zip") &&
+        isVaultBundleZip(inputs[0]!.content)
+      ) {
+        const detectedBundle = await stageInspectedBundle(vault, ingestion, inputs[0]!.content);
+        if (detectedBundle) {
+          sendJson(res, 200, { detectedBundle });
+          return;
+        }
       }
 
       const batch = await ingestion.stageFiles(inputs);

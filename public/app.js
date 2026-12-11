@@ -22,6 +22,7 @@ const ICON_PATHS = {
   fileCode: [["path", { d: "M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" }], ["polyline", { points: "14 2 14 8 20 8" }], ["polyline", { points: "10 13 8 15 10 17" }], ["polyline", { points: "14 13 16 15 14 17" }]],
   cpu: [["rect", { x: 4, y: 4, width: 16, height: 16, rx: 2 }], ["rect", { x: 9, y: 9, width: 6, height: 6 }], ["path", { d: "M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3" }]],
   bookOpen: [["path", { d: "M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z" }], ["path", { d: "M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z" }]],
+  package: [["path", { d: "M16.5 9.4 7.55 4.24" }], ["path", { d: "M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z" }], ["polyline", { points: "3.29 7 12 12 20.71 7" }], ["line", { x1: 12, y1: 22, x2: 12, y2: 12 }]],
   file: [["path", { d: "M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" }], ["polyline", { points: "14 2 14 8 20 8" }]],
 };
 
@@ -42,6 +43,7 @@ const state = {
   stagedTargetPackId: "",
   sidebarCollapsed: false,
   theme: "light",
+  modalOnClose: null,
 };
 
 function svgIcon(name, size = 16) {
@@ -174,7 +176,7 @@ function applyTheme(theme) {
 }
 
 function initStaticIcons() {
-  for (const [id, icon, size] of [["btn-toggle-sidebar", "panelLeft", 16], ["btn-new-project", "plus", 14], ["btn-new-shared", "plus", 14], ["btn-reindex-all", "refreshCw", 14], ["modal-close", "x", 15]]) {
+  for (const [id, icon, size] of [["btn-toggle-sidebar", "panelLeft", 16], ["btn-new-project", "plus", 14], ["btn-new-shared", "plus", 14], ["btn-transfer", "package", 14], ["btn-reindex-all", "refreshCw", 14], ["modal-close", "x", 15]]) {
     const node = document.getElementById(id);
     clearNode(node);
     node.appendChild(svgIcon(icon, size));
@@ -368,9 +370,14 @@ async function uploadStagedFiles(fileEntries) {
   const form = new FormData();
   for (const { file, relPath } of fileEntries) form.append("files", file, relPath || file.name);
   try {
-    const batch = await apiJson("/api/ingest/stage-upload", { method: "POST", body: form });
-    setStagedBatch(batch);
-    showToast(`已解析 ${batch.items.length} 个文件`, "success");
+    const res = await apiJson("/api/ingest/stage-upload", { method: "POST", body: form });
+    if (res.detectedBundle) {
+      openTransferModal("import", res.detectedBundle);
+      showToast(`识别到知识包（${res.detectedBundle.packs.length} 个库）`, "success");
+      return;
+    }
+    setStagedBatch(res);
+    showToast(`已解析 ${res.items.length} 个文件`, "success");
   } catch (err) {
     showToast(`解析失败：${err.message}`, "error");
   }
@@ -853,7 +860,15 @@ function renderPackView() {
   return view;
 }
 
+function runModalOnClose() {
+  const fn = state.modalOnClose;
+  state.modalOnClose = null;
+  if (fn) fn();
+}
+
 function showModal(title, bodyNode, footerNodes, opts = {}) {
+  runModalOnClose();
+  state.modalOnClose = opts.onClose || null;
   const root = document.getElementById("modal-root");
   document.getElementById("modal-card").classList.toggle("wide", Boolean(opts.wide));
   document.getElementById("modal-title").textContent = title;
@@ -866,7 +881,10 @@ function showModal(title, bodyNode, footerNodes, opts = {}) {
   root.classList.remove("hidden");
 }
 
-const closeModal = () => document.getElementById("modal-root").classList.add("hidden");
+function closeModal() {
+  runModalOnClose();
+  document.getElementById("modal-root").classList.add("hidden");
+}
 
 function openCreatePackModal(mode, onCreated) {
   let kind = mode === "project" ? "project" : "chip";
@@ -958,6 +976,7 @@ function openPackSettingsModal(entry) {
       el(
         "div",
         { className: "form-row" },
+        btn("导出 .zip", () => openTransferModal("export", null, packId), "btn sm"),
         btn("重建索引", async () => {
           try {
             const res = await apiMutate("POST", "/api/index", { packId, force: true });
@@ -1166,6 +1185,293 @@ function openMcpConfigModal() {
   void loadScope();
 }
 
+function discardStagedBundle(bundleId) {
+  if (!bundleId) return;
+  void fetch(`/api/bundle/${encodeURIComponent(bundleId)}`, { method: "DELETE" }).catch(() => {});
+}
+
+function parseContentDispositionFilename(header) {
+  if (!header) return null;
+  const match = header.match(/filename="([^"]+)"/i);
+  return match ? match[1] : null;
+}
+
+function openTransferModal(initialTab = "export", preloadedBundle = null, defaultScope = null) {
+  let activeTab = initialTab === "import" ? "import" : "export";
+  let exportScope = defaultScope || (state.activeView === "pack" && state.activePackId ? state.activePackId : "all");
+  let includeShared = true;
+  let inspectedBundle = preloadedBundle || null;
+  let conflictStrategy = "merge";
+  let busy = false;
+
+  const container = el("div");
+  const setFooter = (nodes) => {
+    const footer = document.getElementById("modal-footer");
+    clearNode(footer);
+    for (const node of nodes) if (node) footer.appendChild(node);
+  };
+
+  const inspectBundleFile = async (file) => {
+    if (!file || busy) return;
+    busy = true;
+    renderContent();
+    const form = new FormData();
+    form.append("file", file, file.name);
+    try {
+      const next = await apiJson("/api/bundle/inspect", { method: "POST", body: form });
+      if (inspectedBundle?.bundleId) discardStagedBundle(inspectedBundle.bundleId);
+      inspectedBundle = next;
+    } catch (err) {
+      showToast(`校验失败：${err.message}`, "error");
+    } finally {
+      busy = false;
+      renderContent();
+    }
+  };
+
+  const triggerExportDownload = async () => {
+    if (busy) return;
+    busy = true;
+    renderContent();
+    try {
+      let url = "/api/export";
+      if (exportScope !== "all") {
+        const params = new URLSearchParams({ packId: exportScope });
+        if (exportScope.startsWith("project:")) params.set("includeShared", includeShared ? "true" : "false");
+        url = `/api/export?${params.toString()}`;
+      }
+      const res = await fetch(url);
+      if (!res.ok) {
+        const text = await res.text();
+        let errMsg = `HTTP ${res.status}`;
+        if (text) {
+          try { errMsg = JSON.parse(text)?.error || errMsg; } catch { errMsg = text; }
+        }
+        throw new Error(errMsg);
+      }
+      const blob = await res.blob();
+      const filename = parseContentDispositionFilename(res.headers.get("content-disposition")) || "vault-bundle.zip";
+      const blobUrl = URL.createObjectURL(blob);
+      const link = el("a", { attrs: { href: blobUrl, download: filename }, className: "hidden" });
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 5000);
+      closeModal();
+      showToast(`已下载 ${filename}`, "success");
+    } catch (err) {
+      busy = false;
+      renderContent();
+      showToast(`导出失败：${err.message}`, "error");
+    }
+  };
+
+  const runBundleImport = async () => {
+    if (!inspectedBundle || busy) return;
+    busy = true;
+    renderContent();
+    try {
+      const res = await apiMutate("POST", "/api/bundle/import", {
+        bundleId: inspectedBundle.bundleId,
+        conflictStrategy,
+      });
+      inspectedBundle = null;
+      state.packCache.clear();
+      await refreshOverview();
+      closeModal();
+      const skipNote = res.skippedPacks.length > 0 ? `，跳过 ${res.skippedPacks.length} 个` : "";
+      showToast(`已导入 ${res.importedPacks.length} 个知识包（${res.filesImported} 个文件）${skipNote}`, "success");
+      if (res.importedPacks.length === 1) await openPackView(res.importedPacks[0]);
+      else if (state.activeView === "pack" && state.activePackId) await openPackView(state.activePackId);
+      else renderAll();
+    } catch (err) {
+      busy = false;
+      renderContent();
+      showToast(`导入失败：${err.message}`, "error");
+    }
+  };
+
+  const renderContent = () => {
+    clearNode(container);
+    const tabs = el("div", { className: "segmented modal-tabs" });
+    for (const [key, label] of [["export", "导出备份"], ["import", "导入知识包"]]) {
+      tabs.appendChild(btn(label, () => {
+        if (busy || activeTab === key) return;
+        activeTab = key;
+        renderContent();
+      }, `seg-btn ${activeTab === key ? "active" : ""}`));
+    }
+    container.appendChild(tabs);
+
+    if (activeTab === "export") {
+      const scopeEntries = [
+        ["all", "全部资料库"],
+        ...allPackEntries().map((item) => [item.packId, `${KIND_LABELS[item.kind]} · ${item.cfg.name} (${item.slug})`]),
+      ];
+      if (!scopeEntries.some(([v]) => v === exportScope)) exportScope = "all";
+
+      const scopeSelect = makeSelect(scopeEntries, exportScope, (val) => {
+        exportScope = val;
+        renderContent();
+      });
+      container.appendChild(field("导出范围", scopeSelect));
+
+      const isProject = exportScope.startsWith("project:");
+      if (isProject) {
+        const checkbox = el("input", {
+          type: "checkbox",
+          checked: includeShared,
+          on: { change: () => { includeShared = checkbox.checked; renderContent(); } },
+        });
+        container.appendChild(el("label", { className: "checkbox-row" }, checkbox, "同时包含挂载的公共库"));
+      }
+
+      const helperText =
+        exportScope === "all"
+          ? "打包所有公共库、私有项目与关联本地文件为便携 .zip 备份。"
+          : isProject && includeShared
+            ? "导出该项目及其挂载的公共芯片/器件包（自动剔除本机工作区路径）。"
+            : isProject
+              ? "仅导出该私有项目自身的资料、本地绑定文件与笔记。"
+              : "导出该公共知识包用于跨项目或跨设备分享。";
+      container.appendChild(el("p", { className: "helper-note", text: helperText }));
+
+      const downloadBtn = el("button", {
+        className: "btn primary",
+        type: "button",
+        text: busy ? "打包中..." : "下载 .zip",
+        disabled: busy,
+        on: { click: () => void triggerExportDownload() },
+      });
+      setFooter([btn("关闭", closeModal, "btn ghost"), downloadBtn]);
+      return;
+    }
+
+    if (!inspectedBundle) {
+      const fileInput = el("input", {
+        type: "file",
+        className: "hidden",
+        attrs: { accept: ".zip,application/zip" },
+        on: {
+          change: () => {
+            const file = fileInput.files?.[0];
+            fileInput.value = "";
+            if (file) void inspectBundleFile(file);
+          },
+        },
+      });
+      const dz = el(
+        "div",
+        {
+          className: "dropzone compact",
+          on: {
+            dragover: (e) => { e.preventDefault(); dz.classList.add("dragover"); },
+            dragleave: () => dz.classList.remove("dragover"),
+            drop: (e) => {
+              e.preventDefault();
+              dz.classList.remove("dragover");
+              const file = e.dataTransfer?.files?.[0];
+              if (file) void inspectBundleFile(file);
+            },
+          },
+        },
+        fileInput,
+        el("div", { className: "dropzone-icon" }, svgIcon("package", 22)),
+        el("div", { className: "dropzone-title", text: busy ? "正在校验知识包..." : "选择或拖入 .zip 知识包" }),
+        el("div", { className: "dropzone-hint", text: "支持整库备份、公共库分享包或含挂载公共库的项目包" }),
+        el("div", { className: "dropzone-actions" }, el("button", {
+          className: "btn",
+          type: "button",
+          text: "选择 .zip 文件",
+          disabled: busy,
+          on: { click: () => fileInput.click() },
+        })),
+      );
+      container.appendChild(dz);
+      setFooter([btn("关闭", closeModal, "btn ghost")]);
+      return;
+    }
+
+    const summaryBar = el(
+      "div",
+      { className: "bundle-summary" },
+      el("span", { text: `共 ${inspectedBundle.packs.length} 个知识包 · ${inspectedBundle.totalFiles} 个文件 · ${formatBytes(inspectedBundle.totalBytes)}` }),
+      btn("重新选择", () => {
+        if (busy) return;
+        discardStagedBundle(inspectedBundle.bundleId);
+        inspectedBundle = null;
+        renderContent();
+      }, "btn ghost sm"),
+    );
+    container.appendChild(summaryBar);
+
+    if (inspectedBundle.warnings?.length > 0) {
+      container.appendChild(el("ul", { className: "warn-list" }, inspectedBundle.warnings.map((w) => el("li", { text: w }))));
+    }
+
+    if (inspectedBundle.packs.length === 0) {
+      container.appendChild(el("div", { className: "empty-state", text: "该知识包中不包含任何知识库条目。" }));
+    } else {
+      const packList = el("div", { className: "bundle-pack-list" });
+      for (const pack of inspectedBundle.packs) {
+        packList.appendChild(
+          el(
+            "div",
+            { className: "bundle-pack-row" },
+            el(
+              "div",
+              { className: "bundle-pack-info" },
+              el(
+                "div",
+                { className: "bundle-pack-title" },
+                pack.name,
+                el("span", { className: "bundle-pack-kind", text: KIND_LABELS[pack.kind] || pack.kind }),
+              ),
+              el("div", { className: "bundle-pack-sub mono", text: `${pack.packId} · ${pack.fileCount} 文件 · ${formatBytes(pack.totalBytes)}` }),
+            ),
+            el("span", {
+              className: `badge ${pack.conflict ? "conflict" : "new"}`,
+              text: pack.conflict ? "已存在" : "新增",
+            }),
+          ),
+        );
+      }
+      container.appendChild(packList);
+
+      const strategySeg = el("div", { className: "segmented" });
+      for (const [val, label] of [["merge", "合并"], ["skip", "跳过已有"], ["overwrite", "覆盖"]]) {
+        strategySeg.appendChild(
+          btn(label, () => {
+            if (busy || conflictStrategy === val) return;
+            conflictStrategy = val;
+            renderContent();
+          }, `seg-btn ${conflictStrategy === val ? "active" : ""}`),
+        );
+      }
+      container.appendChild(field("冲突处理", strategySeg));
+    }
+
+    const importBtn = el("button", {
+      className: "btn primary",
+      type: "button",
+      text: busy ? "导入中..." : "开始导入",
+      disabled: busy || inspectedBundle.packs.length === 0,
+      on: { click: () => void runBundleImport() },
+    });
+    setFooter([btn("取消", closeModal, "btn ghost"), importBtn]);
+  };
+
+  showModal("导出 / 导入资料库", container, [], {
+    onClose: () => {
+      if (inspectedBundle?.bundleId) {
+        discardStagedBundle(inspectedBundle.bundleId);
+        inspectedBundle = null;
+      }
+    },
+  });
+  renderContent();
+}
+
 function wireStaticListeners() {
   document.getElementById("btn-toggle-sidebar").addEventListener("click", () => {
     state.sidebarCollapsed = !state.sidebarCollapsed;
@@ -1176,6 +1482,7 @@ function wireStaticListeners() {
   document.getElementById("nav-ingest").addEventListener("click", () => { state.activeView = "ingest"; state.activePackId = null; renderAll(); });
   document.getElementById("btn-new-project").addEventListener("click", () => openCreatePackModal("project"));
   document.getElementById("btn-new-shared").addEventListener("click", () => openCreatePackModal("shared"));
+  document.getElementById("btn-transfer").addEventListener("click", () => openTransferModal("export"));
 
   document.getElementById("btn-reindex-all").addEventListener("click", async () => {
     const reindexBtn = document.getElementById("btn-reindex-all");

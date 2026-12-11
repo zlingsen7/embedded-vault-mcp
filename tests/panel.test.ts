@@ -811,4 +811,187 @@ describe("Panel HTTP server and REST API integration", () => {
     };
     expect(overviewJson.manifest.chips["ext-chip"]).toBeDefined();
   });
+
+  it("exports, inspects, auto-detects on stage-upload, imports, and discards portable vault bundles over HTTP API", async () => {
+    const src = await startTestServer();
+    const dst = await startTestServer();
+
+    await fetchJson(`${src.baseUrl}/api/shared`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ kind: "chip", slug: "stm32f407", name: "STM32F407VG" }),
+    });
+    const sdkUpload = await fetchJson<{ batchId: string }>(`${src.baseUrl}/api/ingest/stage-upload`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        files: [
+          { name: "hal_spi.h", contentBase64: Buffer.from(HAL_SPI_HEADER).toString("base64") },
+          { name: "STM32F407.svd", contentBase64: Buffer.from(CHIP_SVD_XML).toString("base64") },
+        ],
+      }),
+    });
+    await fetchJson(`${src.baseUrl}/api/ingest/batches/${sdkUpload.data.batchId}/commit`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ packKind: "chip", packSlug: "stm32f407" }),
+    });
+
+    await fetchJson(`${src.baseUrl}/api/projects`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        slug: "drone-fc",
+        name: "Drone FC",
+        uses: { chips: ["stm32f407"], components: [] },
+      }),
+    });
+    await fetchJson(`${src.baseUrl}/api/packs/project:drone-fc/notes`, {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        relPath: "pinout.md",
+        content: "# Pinout\n\n## SPI1\n\nPA5 SCK.\n",
+      }),
+    });
+
+    const missingPackExport = await httpGetRaw(`${src.baseUrl}/api/export?packId=chip:missing`);
+    expect(missingPackExport.status).toBe(404);
+
+    const projExportRes = await httpGetRaw(
+      `${src.baseUrl}/api/export?packId=${encodeURIComponent("project:drone-fc")}&includeShared=true`,
+    );
+    expect(projExportRes.status).toBe(200);
+    expect(projExportRes.headers["content-type"]).toBe("application/zip");
+    expect(projExportRes.headers["cache-control"]).toBe("no-store");
+    expect(projExportRes.headers["content-disposition"]).toMatch(
+      /^attachment; filename="project-drone-fc-\d{4}-\d{2}-\d{2}\.zip"$/,
+    );
+
+    const projOnlyRes = await httpGetRaw(
+      `${src.baseUrl}/api/export?packId=${encodeURIComponent("project:drone-fc")}&includeShared=false`,
+    );
+    expect(projOnlyRes.status).toBe(200);
+
+    const nonBundleZip = Buffer.from(zipSync({ "sdk/raw.h": strToU8("int raw_fn(void);\n") }));
+    const badInspectForm = new FormData();
+    badInspectForm.append("file", new Blob([nonBundleZip], { type: "application/zip" }), "raw.zip");
+    const badInspect = await fetchJson<{ error: string }>(`${dst.baseUrl}/api/bundle/inspect`, {
+      method: "POST",
+      body: badInspectForm,
+    });
+    expect(badInspect.status).toBe(400);
+
+    const inspectForm = new FormData();
+    inspectForm.append(
+      "file",
+      new Blob([projExportRes.body], { type: "application/zip" }),
+      "bundle.zip",
+    );
+    const inspected = await fetchJson<{
+      bundleId: string;
+      isBundle: boolean;
+      packs: Array<{ packId: string; conflict: boolean; fileCount: number }>;
+      totalFiles: number;
+    }>(`${dst.baseUrl}/api/bundle/inspect`, {
+      method: "POST",
+      body: inspectForm,
+    });
+    expect(inspected.status).toBe(200);
+    expect(inspected.data.isBundle).toBe(true);
+    expect(inspected.data.packs.map((p) => p.packId)).toEqual([
+      "chip:stm32f407",
+      "project:drone-fc",
+    ]);
+    expect(inspected.data.packs.every((p) => p.conflict === false)).toBe(true);
+    const stagedFile1 = path.join(dst.vaultDir, ".staging", `bundle-${inspected.data.bundleId}.zip`);
+    expect(fs.existsSync(stagedFile1)).toBe(true);
+
+    const discarded = await fetchJson<{ discarded: boolean }>(
+      `${dst.baseUrl}/api/bundle/${inspected.data.bundleId}`,
+      { method: "DELETE" },
+    );
+    expect(discarded.status).toBe(200);
+    expect(discarded.data.discarded).toBe(true);
+    expect(fs.existsSync(stagedFile1)).toBe(false);
+
+    const stageForm = new FormData();
+    stageForm.append(
+      "files",
+      new Blob([projExportRes.body], { type: "application/zip" }),
+      "drone_export.zip",
+    );
+    const detectedRes = await fetchJson<{
+      detectedBundle?: {
+        bundleId: string;
+        isBundle: boolean;
+        packs: Array<{ packId: string }>;
+      };
+    }>(`${dst.baseUrl}/api/ingest/stage-upload`, {
+      method: "POST",
+      body: stageForm,
+    });
+    expect(detectedRes.status).toBe(200);
+    expect(detectedRes.data.detectedBundle).toBeDefined();
+    expect(detectedRes.data.detectedBundle!.packs.map((p) => p.packId)).toEqual([
+      "chip:stm32f407",
+      "project:drone-fc",
+    ]);
+
+    const stagedFile2 = path.join(
+      dst.vaultDir,
+      ".staging",
+      `bundle-${detectedRes.data.detectedBundle!.bundleId}.zip`,
+    );
+    expect(fs.existsSync(stagedFile2)).toBe(true);
+
+    const imported = await fetchJson<{
+      importedPacks: string[];
+      skippedPacks: string[];
+      filesImported: number;
+    }>(`${dst.baseUrl}/api/bundle/import`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        bundleId: detectedRes.data.detectedBundle!.bundleId,
+        conflictStrategy: "merge",
+      }),
+    });
+    expect(imported.status).toBe(200);
+    expect(imported.data.importedPacks).toEqual(["chip:stm32f407", "project:drone-fc"]);
+    expect(imported.data.filesImported).toBe(3);
+    expect(fs.existsSync(stagedFile2)).toBe(false);
+
+    const dstOverview = await fetchJson<{
+      manifest: {
+        chips: Record<string, unknown>;
+        projects: Record<string, { uses: { chips: string[] } }>;
+      };
+      stats: { assets: number; symbols: number; registers: number };
+    }>(`${dst.baseUrl}/api/overview`);
+    expect(dstOverview.status).toBe(200);
+    expect(dstOverview.data.manifest.chips["stm32f407"]).toBeDefined();
+    expect(dstOverview.data.manifest.projects["drone-fc"]?.uses.chips).toEqual(["stm32f407"]);
+    expect(dstOverview.data.stats.assets).toBe(3);
+    expect(dstOverview.data.stats.registers).toBe(1);
+
+    const jsonInspect = await fetchJson<{
+      bundleId: string;
+      packs: Array<{ packId: string; conflict: boolean }>;
+    }>(`${dst.baseUrl}/api/bundle/inspect`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ contentBase64: projOnlyRes.body.toString("base64") }),
+    });
+    expect(jsonInspect.status).toBe(200);
+    expect(jsonInspect.data.packs).toHaveLength(1);
+    expect(jsonInspect.data.packs[0]?.packId).toBe("project:drone-fc");
+    expect(jsonInspect.data.packs[0]?.conflict).toBe(true);
+
+    await fetchJson(`${dst.baseUrl}/api/bundle/${jsonInspect.data.bundleId}`, {
+      method: "DELETE",
+    });
+
+    dst.db.checkFtsIntegrity();
+  });
 });

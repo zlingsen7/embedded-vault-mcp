@@ -274,6 +274,13 @@ body {
   white-space: nowrap;
 }
 
+.sidebar-foot-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
 .main-pane {
   flex: 1;
   min-width: 0;
@@ -936,6 +943,119 @@ body {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
+}
+
+.modal-tabs {
+  margin-bottom: 16px;
+}
+
+.checkbox-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--text-strong);
+  cursor: pointer;
+  user-select: none;
+  margin-bottom: 10px;
+}
+
+.checkbox-row input[type='checkbox'] {
+  width: 14px;
+  height: 14px;
+  margin: 0;
+  accent-color: var(--primary);
+  cursor: pointer;
+}
+
+.helper-note {
+  margin: 4px 0 0;
+  font-size: 12px;
+  color: var(--text-muted);
+  line-height: 1.55;
+}
+
+.dropzone.compact {
+  padding: 26px 20px;
+}
+
+.bundle-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 10px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.bundle-pack-list {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  max-height: 240px;
+  overflow-y: auto;
+  margin-bottom: 14px;
+}
+
+.bundle-pack-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--border);
+}
+
+.bundle-pack-row:last-child {
+  border-bottom: none;
+}
+
+.bundle-pack-info {
+  min-width: 0;
+  flex: 1;
+}
+
+.bundle-pack-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text-strong);
+}
+
+.bundle-pack-kind {
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--text-muted);
+}
+
+.bundle-pack-sub {
+  margin-top: 2px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.badge {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+  flex-shrink: 0;
+  background: var(--surface-active);
+  border: 1px solid var(--border);
+}
+
+.badge.new {
+  color: var(--accent-ok);
+}
+
+.badge.conflict {
+  color: var(--accent-warn);
 }
 
 .modal-backdrop {
