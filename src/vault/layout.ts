@@ -492,17 +492,7 @@ export class VaultManager {
     fs.mkdirSync(targetWs, { recursive: true });
     const configPath = resolveSafePath(targetWs, WORKSPACE_LINK_FILENAME);
 
-    const workspaceLocalAssets = serializeWorkspaceLocalAssets(targetWs, project.localAssets);
-    const linkConfig: WorkspaceLinkConfig = {
-      project: project.slug,
-      name: project.name,
-      ...(project.description ? { description: project.description } : {}),
-      uses: {
-        chips: [...project.uses.chips],
-        components: [...project.uses.components],
-      },
-      ...(workspaceLocalAssets ? { local_assets: workspaceLocalAssets } : {}),
-    };
+    const linkConfig = buildWorkspaceLinkConfig(project, targetWs);
 
     writeFileAtomic(configPath, YAML.stringify(linkConfig));
 
@@ -693,6 +683,26 @@ function resolveWorkspaceLocalAssets(
     examples: resolveList(partial.examples),
     notes: resolveList(partial.notes),
     pdfs: resolveList(partial.pdfs),
+  };
+}
+
+export function buildWorkspaceLinkConfig(
+  project: ProjectConfig,
+  workspaceDir?: string,
+): WorkspaceLinkConfig {
+  const targetWs = workspaceDir ?? project.workspacePath;
+  const workspaceLocalAssets = targetWs
+    ? serializeWorkspaceLocalAssets(targetWs, project.localAssets)
+    : undefined;
+  return {
+    project: project.slug,
+    name: project.name,
+    ...(project.description ? { description: project.description } : {}),
+    uses: {
+      chips: [...project.uses.chips],
+      components: [...project.uses.components],
+    },
+    ...(workspaceLocalAssets ? { local_assets: workspaceLocalAssets } : {}),
   };
 }
 

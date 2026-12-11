@@ -377,6 +377,17 @@ const DistinctPeripheralRowSchema = z.object({
   peripheral: z.string(),
 });
 
+const AssetChildCountRowSchema = z.object({
+  asset_id: z.number().int(),
+  cnt: z.number().int(),
+});
+
+export interface AssetIndexCounts {
+  symbols: number;
+  registers: number;
+  noteSections: number;
+}
+
 function escapeSqlLikePrefix(raw: string): string {
   return `${raw.replace(/[\\%_]/g, (ch) => `\\${ch}`)}%`;
 }
@@ -659,6 +670,61 @@ export class VaultDb {
       .prepare(`SELECT * FROM assets ${whereSql} ORDER BY pack_id ASC, rel_path ASC`)
       .all(...params);
     return rows.map((row) => AssetRowSchema.parse(row));
+  }
+
+  listPackAssetCounts(packId: string): Record<number, AssetIndexCounts> {
+    const validPackId = PackIdSchema.parse(packId);
+    const out: Record<number, AssetIndexCounts> = {};
+    const ensure = (assetId: number): AssetIndexCounts => {
+      let entry = out[assetId];
+      if (!entry) {
+        entry = { symbols: 0, registers: 0, noteSections: 0 };
+        out[assetId] = entry;
+      }
+      return entry;
+    };
+
+    const countByAsset = (
+      table: "symbols" | "registers" | "note_sections",
+      field: keyof AssetIndexCounts,
+    ): void => {
+      const rows = this.db
+        .prepare(`SELECT asset_id, COUNT(*) AS cnt FROM ${table} WHERE pack_id = ? GROUP BY asset_id`)
+        .all(validPackId);
+      for (const rawRow of rows) {
+        const row = AssetChildCountRowSchema.parse(rawRow);
+        ensure(row.asset_id)[field] = row.cnt;
+      }
+    };
+
+    countByAsset("symbols", "symbols");
+    countByAsset("registers", "registers");
+    countByAsset("note_sections", "noteSections");
+    return out;
+  }
+
+  listSymbolsByAsset(assetId: number, limit = 500): SymbolRecord[] {
+    const safeLimit = Math.max(1, Math.min(2000, Math.floor(limit)));
+    const rows = this.db
+      .prepare("SELECT * FROM symbols WHERE asset_id = ? ORDER BY start_line ASC, id ASC LIMIT ?")
+      .all(assetId, safeLimit);
+    return rows.map((row) => SymbolRowSchema.parse(row));
+  }
+
+  listRegistersByAsset(assetId: number, limit = 500): RegisterRecord[] {
+    const safeLimit = Math.max(1, Math.min(2000, Math.floor(limit)));
+    const rows = this.db
+      .prepare("SELECT * FROM registers WHERE asset_id = ? ORDER BY peripheral ASC, id ASC LIMIT ?")
+      .all(assetId, safeLimit);
+    return rows.map((row) => RegisterRowSchema.parse(row));
+  }
+
+  listNoteSectionsByAsset(assetId: number, limit = 500): NoteSectionRecord[] {
+    const safeLimit = Math.max(1, Math.min(2000, Math.floor(limit)));
+    const rows = this.db
+      .prepare("SELECT * FROM note_sections WHERE asset_id = ? ORDER BY start_line ASC, id ASC LIMIT ?")
+      .all(assetId, safeLimit);
+    return rows.map((row) => NoteSectionRowSchema.parse(row));
   }
 
   replaceSymbolsForAsset(assetId: number, packId: string, symbols: SymbolInput[]): number {

@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -630,7 +630,7 @@ function ensureBuiltDist(): void {
 }
 
 describe("CLI entrypoints and live stdio MCP server integration", () => {
-  it("runs emb-vault status, index, and panel subcommands cleanly", () => {
+  it("runs emb-vault status, index, and panel subcommands cleanly", async () => {
     ensureBuiltDist();
     const fixture = buildRichFixtureVault({ pdfCount: 2 });
     fixture.db.close();
@@ -650,12 +650,50 @@ describe("CLI entrypoints and live stdio MCP server integration", () => {
     );
     expect(indexOut).toContain("Indexed chip:stm32f407:");
 
-    const panelOut = execFileSync(
+    const panelProc = spawn(
       "node",
-      [DIST_CLI_BIN, "panel", "--vault", fixture.vaultDir, "--port", "4173"],
-      { encoding: "utf8" },
+      [DIST_CLI_BIN, "panel", "--vault", fixture.vaultDir, "--port", "0"],
+      { stdio: ["ignore", "pipe", "pipe"] },
     );
-    expect(panelOut).toContain("Unit 4");
+    try {
+      const listeningUrl = await new Promise<string>((resolve, reject) => {
+        let stdout = "";
+        let stderr = "";
+        const timer = setTimeout(() => {
+          reject(new Error(`Timed out waiting for panel startup. stdout=${stdout} stderr=${stderr}`));
+        }, 5000);
+        panelProc.stdout.on("data", (chunk: Buffer) => {
+          stdout += chunk.toString("utf8");
+          const match = stdout.match(/http:\/\/127\.0\.0\.1:\d+/);
+          if (match && stdout.includes(fixture.vaultDir)) {
+            clearTimeout(timer);
+            resolve(match[0]);
+          }
+        });
+        panelProc.stderr.on("data", (chunk: Buffer) => {
+          stderr += chunk.toString("utf8");
+        });
+        panelProc.once("exit", (code) => {
+          clearTimeout(timer);
+          reject(new Error(`Panel exited unexpectedly with code ${code}: ${stderr}`));
+        });
+      });
+
+      const overviewRes = await fetch(`${listeningUrl}/api/overview`);
+      expect(overviewRes.status).toBe(200);
+      const overview = (await overviewRes.json()) as { vaultDir: string };
+      expect(overview.vaultDir).toBe(fixture.vaultDir);
+
+      const exitCode = await new Promise<number | null>((resolve) => {
+        panelProc.once("exit", (code) => resolve(code));
+        panelProc.kill("SIGINT");
+      });
+      expect(exitCode).toBe(0);
+    } finally {
+      if (panelProc.exitCode === null) {
+        panelProc.kill("SIGKILL");
+      }
+    }
   });
 
   it("serves all 7 tools over live stdio JSON-RPC with lean schema footprint and strict scope", async () => {

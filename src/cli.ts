@@ -2,6 +2,7 @@
 import { parsePackId } from "./domain/types.js";
 import { VaultIndexer } from "./indexers/indexer.js";
 import { runStdioMcpFromArgs } from "./mcp/server.js";
+import { startPanelServer } from "./panel/server.js";
 import { VaultDb } from "./storage/db.js";
 import { VaultManager } from "./vault/layout.js";
 
@@ -169,7 +170,7 @@ async function runPanelCommand(argv: readonly string[]): Promise<void> {
     } else if (flag === "--port") {
       const res = readFlagValue(argv, idx, eqIdx, flag);
       const parsedPort = Number.parseInt(res.value, 10);
-      if (!Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535) {
+      if (!Number.isInteger(parsedPort) || parsedPort < 0 || parsedPort > 65535) {
         throw new Error(`Invalid port "${res.value}"`);
       }
       port = parsedPort;
@@ -183,28 +184,30 @@ async function runPanelCommand(argv: readonly string[]): Promise<void> {
     }
   }
 
-  const vault = new VaultManager(vaultDir ?? (process.env.EMB_VAULT_DIR || undefined));
-  vault.ensureLayout();
+  const started = await startPanelServer({
+    vaultDir: vaultDir ?? (process.env.EMB_VAULT_DIR || undefined),
+    host,
+    port,
+  });
 
-  const panelModulePath = "./panel/server.js";
-  try {
-    const panelMod = (await import(panelModulePath)) as {
-      startPanelServer?: (opts: { vault: VaultManager; host: string; port: number }) => Promise<void>;
+  console.log(`Embedded Vault Panel listening at ${started.url}`);
+  console.log(`Vault: ${started.vaultDir}`);
+  console.log("Press Ctrl+C to stop.");
+
+  await new Promise<void>((resolve) => {
+    let shuttingDown = false;
+    const shutdown = (): void => {
+      if (shuttingDown) {
+        return;
+      }
+      shuttingDown = true;
+      process.off("SIGINT", shutdown);
+      process.off("SIGTERM", shutdown);
+      void started.close().finally(resolve);
     };
-    if (typeof panelMod.startPanelServer === "function") {
-      await panelMod.startPanelServer({ vault, host, port });
-      return;
-    }
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException).code;
-    if (code !== "ERR_MODULE_NOT_FOUND") {
-      throw err;
-    }
-  }
-
-  console.log(
-    `Panel server is not yet available (will be wired in Unit 4). Vault: ${vault.vaultDir} (target http://${host}:${port})`,
-  );
+    process.on("SIGINT", shutdown);
+    process.on("SIGTERM", shutdown);
+  });
 }
 
 async function main(argv: readonly string[]): Promise<void> {

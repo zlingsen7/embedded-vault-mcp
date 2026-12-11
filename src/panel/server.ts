@@ -1,0 +1,1051 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import http from "node:http";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import YAML from "yaml";
+import { ZodError, z } from "zod";
+import {
+  AssetCategorySchema,
+  LocalAssetBindingsSchema,
+  PackId,
+  PackIdSchema,
+  PackKind,
+  PackKindSchema,
+  PackSlugSchema,
+  PdfSubtypeSchema,
+  ProjectUsesSchema,
+  SharedPackKindSchema,
+  SymbolKindSchema,
+  makePackId,
+  parsePackId,
+} from "../domain/types.js";
+import { VaultIndexer } from "../indexers/indexer.js";
+import { validateArchiveEntryPath } from "../ingest/archive.js";
+import {
+  IngestionManager,
+  deleteVaultAsset,
+  reclassifyVaultAsset,
+} from "../ingest/pipeline.js";
+import { estimateTokens } from "../mcp/anti_bloat.js";
+import { QueryResult, QueryService } from "../mcp/query_service.js";
+import { MCP_SERVER_INSTRUCTIONS, createEmbeddedMcpServer } from "../mcp/server.js";
+import { VaultDb } from "../storage/db.js";
+import { VaultManager, buildWorkspaceLinkConfig, resolveSafePath } from "../vault/layout.js";
+
+const DEFAULT_JSON_BODY_LIMIT = 4 * 1024 * 1024;
+const MAX_UPLOAD_BODY_LIMIT = 128 * 1024 * 1024;
+const MAX_PREVIEW_BYTES = 200 * 1024;
+
+const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
+const DEFAULT_PUBLIC_DIR = path.resolve(MODULE_DIR, "../../public");
+const RESOLVED_MCP_BIN = path.resolve(MODULE_DIR, "../../dist/mcp-bin.js");
+
+const NOTE_EXTENSIONS = new Set([
+  ".md",
+  ".markdown",
+  ".txt",
+  ".csv",
+  ".tsv",
+  ".yaml",
+  ".yml",
+  ".json",
+]);
+
+const STATIC_ASSETS: Record<string, { file: string; mime: string }> = {
+  "/": { file: "index.html", mime: "text/html; charset=utf-8" },
+  "/index.html": { file: "index.html", mime: "text/html; charset=utf-8" },
+  "/styles.css": { file: "styles.css", mime: "text/css; charset=utf-8" },
+  "/app.js": { file: "app.js", mime: "application/javascript; charset=utf-8" },
+};
+
+class HttpError extends Error {
+  constructor(
+    readonly statusCode: number,
+    message: string,
+    readonly details?: unknown,
+  ) {
+    super(message);
+  }
+}
+
+export interface PanelServerOptions {
+  vault: VaultManager;
+  db: VaultDb;
+  publicDir?: string;
+}
+
+export interface PanelServerHandle {
+  server: http.Server;
+  close: () => Promise<void>;
+}
+
+export interface StartPanelServerOptions {
+  vaultDir?: string;
+  vault?: VaultManager;
+  host?: string;
+  port?: number;
+  publicDir?: string;
+}
+
+export interface StartedPanelServer {
+  server: http.Server;
+  url: string;
+  port: number;
+  vaultDir: string;
+  close: () => Promise<void>;
+}
+
+const CreateSharedSchema = z.object({
+  kind: SharedPackKindSchema,
+  slug: PackSlugSchema,
+  name: z.string().trim().min(1),
+  description: z.string().optional(),
+});
+
+const UpdateSharedSchema = z.object({
+  name: z.string().trim().min(1).optional(),
+  description: z.string().optional(),
+});
+
+const CreateProjectSchema = z.object({
+  slug: PackSlugSchema,
+  name: z.string().trim().min(1),
+  description: z.string().optional(),
+  uses: ProjectUsesSchema.partial().optional(),
+  workspacePath: z.string().trim().min(1).optional(),
+  localAssets: LocalAssetBindingsSchema.partial().optional(),
+});
+
+const UpdateProjectSchema = z.object({
+  name: z.string().trim().min(1).optional(),
+  description: z.string().optional(),
+  uses: ProjectUsesSchema.partial().optional(),
+  workspacePath: z.union([z.string().trim().min(1), z.null()]).optional(),
+  localAssets: LocalAssetBindingsSchema.partial().optional(),
+});
+
+const SyncWorkspaceBodySchema = z.object({
+  workspaceDir: z.string().trim().min(1).optional(),
+  direction: z.enum(["read", "write"]).optional(),
+});
+
+const JsonUploadSchema = z.object({
+  files: z
+    .array(
+      z.object({
+        name: z.string().min(1),
+        contentBase64: z.string(),
+      }),
+    )
+    .min(1),
+});
+
+const StagePathSchema = z.object({
+  localPath: z.string().trim().min(1),
+});
+
+const BatchOverrideSchema = z.object({
+  category: z.union([AssetCategorySchema, z.literal("ignore")]),
+  relPath: z.string().min(1).optional(),
+  pdfSubtype: PdfSubtypeSchema.optional(),
+});
+
+const CommitBatchSchema = z.object({
+  packKind: PackKindSchema,
+  packSlug: PackSlugSchema,
+  overrides: z.record(z.string(), BatchOverrideSchema).optional(),
+});
+
+const UpsertNoteSchema = z.object({
+  relPath: z.string().trim().min(1),
+  content: z.string(),
+});
+
+const ReclassifyAssetSchema = z.object({
+  packId: PackIdSchema,
+  relPath: z.string().min(1),
+  targetCategory: AssetCategorySchema,
+  targetPackId: PackIdSchema.optional(),
+  targetRelPath: z.string().min(1).optional(),
+  pdfSubtype: PdfSubtypeSchema.optional(),
+});
+
+const DeleteAssetSchema = z.object({
+  packId: PackIdSchema,
+  relPath: z.string().min(1),
+});
+
+const ReindexSchema = z.object({
+  packId: PackIdSchema.optional(),
+  force: z.boolean().optional(),
+});
+
+const ScopeOverrideFields = {
+  project: z.string().trim().min(1).optional(),
+  packId: z.string().trim().min(1).optional(),
+  workspaceDir: z.string().trim().min(1).optional(),
+};
+
+type ToolRunner = (queryService: QueryService, rawParams: unknown) => QueryResult;
+
+const TOOL_DISPATCH: Record<string, ToolRunner> = {
+  get_platform_overview: (qs, raw) => {
+    const params = z
+      .object({
+        ...ScopeOverrideFields,
+        pdfQuery: z.string().optional(),
+      })
+      .parse(raw);
+    return qs.getPlatformOverview(params);
+  },
+  lookup_symbol: (qs, raw) => {
+    const params = z
+      .object({
+        ...ScopeOverrideFields,
+        query: z.string().min(1),
+        kind: SymbolKindSchema.optional(),
+        peripheral: z.string().optional(),
+        limit: z.number().int().min(1).max(10).optional(),
+      })
+      .parse(raw);
+    return qs.lookupSymbol(params);
+  },
+  lookup_register: (qs, raw) => {
+    const params = z
+      .object({
+        ...ScopeOverrideFields,
+        peripheral: z.string().optional(),
+        register: z.string().optional(),
+        query: z.string().optional(),
+        limit: z.number().int().min(1).max(100).optional(),
+      })
+      .parse(raw);
+    return qs.lookupRegister(params);
+  },
+  search_examples: (qs, raw) => {
+    const params = z
+      .object({
+        ...ScopeOverrideFields,
+        query: z.string().optional(),
+        peripheral: z.string().optional(),
+        limit: z.number().int().min(1).max(10).optional(),
+      })
+      .parse(raw);
+    return qs.searchExamples(params);
+  },
+  read_source: (qs, raw) => {
+    const params = z
+      .object({
+        ...ScopeOverrideFields,
+        ref: z.string().min(1),
+        symbol: z.string().optional(),
+        startLine: z.number().int().min(1).optional(),
+        endLine: z.number().int().min(1).optional(),
+        maxLines: z.number().int().min(1).max(150).optional(),
+        stripLicense: z.boolean().optional(),
+      })
+      .parse(raw);
+    return qs.readSource(params);
+  },
+  search_code: (qs, raw) => {
+    const params = z
+      .object({
+        ...ScopeOverrideFields,
+        pattern: z.string().min(1),
+        scope: z.enum(["sdk", "example", "all"]).optional(),
+        peripheral: z.string().optional(),
+        limit: z.number().int().min(1).max(30).optional(),
+      })
+      .parse(raw);
+    return qs.searchCode(params);
+  },
+  get_board_notes: (qs, raw) => {
+    const params = z
+      .object({
+        ...ScopeOverrideFields,
+        topic: z.string().optional(),
+        limit: z.number().int().min(1).max(20).optional(),
+      })
+      .parse(raw);
+    return qs.getBoardNotes(params);
+  },
+};
+
+const QueryBodySchema = z.object({
+  tool: z.string().min(1),
+  params: z.record(z.string(), z.unknown()).optional(),
+});
+
+let cachedSchemaTokenEstimate: number | null = null;
+
+async function getSchemaTokenEstimate(vault: VaultManager, db: VaultDb): Promise<number> {
+  if (cachedSchemaTokenEstimate !== null) {
+    return cachedSchemaTokenEstimate;
+  }
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  const mcpServer = createEmbeddedMcpServer({ vault, db });
+  const client = new Client({ name: "panel-schema-probe", version: "0.1.0" });
+  try {
+    await mcpServer.connect(serverTransport);
+    await client.connect(clientTransport);
+    const listed = await client.listTools();
+    cachedSchemaTokenEstimate =
+      estimateTokens(JSON.stringify(listed.tools)) + estimateTokens(MCP_SERVER_INSTRUCTIONS);
+    return cachedSchemaTokenEstimate;
+  } finally {
+    await client.close().catch(() => {});
+    await mcpServer.close().catch(() => {});
+  }
+}
+
+function assertPackExistsInManifest(vault: VaultManager, kind: PackKind, slug: string): void {
+  const manifest = vault.readManifest();
+  const found =
+    kind === "chip"
+      ? manifest.chips[slug]
+      : kind === "component"
+        ? manifest.components[slug]
+        : manifest.projects[slug];
+  if (!found) {
+    throw new HttpError(404, `Pack "${makePackId(kind, slug)}" not found`);
+  }
+}
+
+function shellArg(arg: string): string {
+  return /[\s"'$`\\]/.test(arg) ? JSON.stringify(arg) : arg;
+}
+
+function buildMcpClientConfig(
+  vaultDir: string,
+  scopeArgs: readonly string[],
+): { mcpConfigJson: string; cliCommand: string } {
+  const args = [RESOLVED_MCP_BIN, "--vault", vaultDir, ...scopeArgs];
+  const mcpConfigJson = JSON.stringify(
+    {
+      mcpServers: {
+        "embedded-vault": {
+          command: "node",
+          args,
+        },
+      },
+    },
+    null,
+    2,
+  );
+  const cliCommand = ["node", ...args].map(shellArg).join(" ");
+  return { mcpConfigJson, cliCommand };
+}
+
+function normalizeNoteSubPath(rawRelPath: string): string {
+  const clean = validateArchiveEntryPath(rawRelPath);
+  const parts = clean.split("/").filter((p) => p.length > 0);
+  const first = parts[0]?.toLowerCase();
+  const stripped =
+    parts.length >= 2 && (first === "note" || first === "notes")
+      ? parts.slice(1).join("/")
+      : clean;
+  if (!stripped) {
+    throw new HttpError(400, "Note path cannot be empty");
+  }
+  const ext = path.posix.extname(stripped).toLowerCase();
+  if (!NOTE_EXTENSIONS.has(ext)) {
+    throw new HttpError(
+      400,
+      `Unsupported note extension "${ext || "(none)"}". Allowed: ${Array.from(NOTE_EXTENSIONS).join(", ")}`,
+    );
+  }
+  return stripped;
+}
+
+function writeFileAtomicSync(targetPath: string, content: string): void {
+  const dir = path.dirname(targetPath);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmpPath = path.join(dir, `.${path.basename(targetPath)}.tmp.${crypto.randomUUID()}`);
+  try {
+    fs.writeFileSync(tmpPath, content, "utf8");
+    fs.renameSync(tmpPath, targetPath);
+  } finally {
+    if (fs.existsSync(tmpPath)) {
+      fs.rmSync(tmpPath, { force: true });
+    }
+  }
+}
+
+function readAssetPreview(absPath: string, category: string): {
+  isBinary: boolean;
+  truncated: boolean;
+  content: string | null;
+} {
+  if (category === "pdf") {
+    return { isBinary: true, truncated: false, content: null };
+  }
+  const stat = fs.statSync(absPath);
+  const readLen = Math.min(stat.size, MAX_PREVIEW_BYTES);
+  const fd = fs.openSync(absPath, "r");
+  const buf = Buffer.allocUnsafe(readLen);
+  try {
+    let offset = 0;
+    while (offset < readLen) {
+      const n = fs.readSync(fd, buf, offset, readLen - offset, offset);
+      if (n === 0) break;
+      offset += n;
+    }
+    const slice = buf.subarray(0, offset);
+    if (slice.subarray(0, 4096).includes(0)) {
+      return { isBinary: true, truncated: false, content: null };
+    }
+    return {
+      isBinary: false,
+      truncated: stat.size > MAX_PREVIEW_BYTES,
+      content: slice.toString("utf8"),
+    };
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function readBodyWithLimit(req: http.IncomingMessage, maxBytes: number): Promise<Buffer> {
+  const contentLengthHeader = req.headers["content-length"];
+  if (typeof contentLengthHeader === "string") {
+    const declared = Number.parseInt(contentLengthHeader, 10);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      req.resume();
+      return Promise.reject(
+        new HttpError(413, `Request body exceeds limit of ${maxBytes} bytes`),
+      );
+    }
+  }
+
+  return new Promise<Buffer>((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    let settled = false;
+
+    const fail = (err: Error): void => {
+      if (settled) return;
+      settled = true;
+      req.removeAllListeners("data");
+      req.removeAllListeners("end");
+      req.removeAllListeners("error");
+      req.removeAllListeners("aborted");
+      reject(err);
+    };
+
+    req.on("data", (chunk: Buffer) => {
+      total += chunk.length;
+      if (total > maxBytes) {
+        req.destroy();
+        fail(new HttpError(413, `Request body exceeds limit of ${maxBytes} bytes`));
+        return;
+      }
+      chunks.push(chunk);
+    });
+
+    req.on("end", () => {
+      if (settled) return;
+      settled = true;
+      resolve(Buffer.concat(chunks));
+    });
+
+    req.on("aborted", () => {
+      fail(new HttpError(400, "Request aborted"));
+    });
+
+    req.on("error", (err) => {
+      fail(err instanceof Error ? err : new Error(String(err)));
+    });
+  });
+}
+
+async function readJsonBody(
+  req: http.IncomingMessage,
+  opts?: { maxBytes?: number; allowEmpty?: boolean },
+): Promise<unknown> {
+  const buf = await readBodyWithLimit(req, opts?.maxBytes ?? DEFAULT_JSON_BODY_LIMIT);
+  const raw = buf.toString("utf8").trim();
+  if (!raw) {
+    if (opts?.allowEmpty) {
+      return {};
+    }
+    throw new HttpError(400, "Expected non-empty JSON request body");
+  }
+  try {
+    return JSON.parse(raw) as unknown;
+  } catch {
+    throw new HttpError(400, "Invalid JSON request body");
+  }
+}
+
+function sendJson(res: http.ServerResponse, statusCode: number, data: unknown): void {
+  const body = JSON.stringify(data);
+  res.writeHead(statusCode, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
+  });
+  res.end(body);
+}
+
+function sendError(res: http.ServerResponse, err: unknown): void {
+  if (err instanceof HttpError) {
+    sendJson(res, err.statusCode, {
+      error: err.message,
+      ...(err.details !== undefined ? { details: err.details } : {}),
+    });
+    return;
+  }
+  if (err instanceof ZodError) {
+    const issueText = err.issues
+      .map((i) => `${i.path.length > 0 ? `${i.path.join(".")}: ` : ""}${i.message}`)
+      .join("; ");
+    sendJson(res, 400, {
+      error: `Validation error: ${issueText}`,
+      issues: err.issues,
+    });
+    return;
+  }
+  const message = err instanceof Error ? err.message : String(err);
+  let status = 500;
+  if (/access denied|outside active scope/i.test(message)) {
+    status = 403;
+  } else if (/not found|missing on disk/i.test(message)) {
+    status = 404;
+  } else if (/already exists/i.test(message)) {
+    status = 409;
+  } else if (
+    /invalid|traversal|symlink|null byte|absolute|cannot be empty|missing value|unsupported|ambiguous|pdf-mcp/i.test(
+      message,
+    )
+  ) {
+    status = 400;
+  }
+  sendJson(res, status, { error: message });
+}
+
+interface RouteContext {
+  req: http.IncomingMessage;
+  res: http.ServerResponse;
+  url: URL;
+  params: Record<string, string>;
+}
+
+interface RouteDef {
+  method: "GET" | "POST" | "PATCH" | "PUT" | "DELETE";
+  segments: string[];
+  handler: (ctx: RouteContext) => Promise<void> | void;
+}
+
+function compileRoute(
+  method: RouteDef["method"],
+  pattern: string,
+  handler: RouteDef["handler"],
+): RouteDef {
+  const segments = pattern.split("/").filter((s) => s.length > 0);
+  return { method, segments, handler };
+}
+
+function matchRoute(
+  routes: readonly RouteDef[],
+  method: string,
+  pathname: string,
+): { route: RouteDef; params: Record<string, string> } | null {
+  const pathSegments = pathname.split("/").filter((s) => s.length > 0);
+  for (const route of routes) {
+    if (route.method !== method || route.segments.length !== pathSegments.length) {
+      continue;
+    }
+    const params: Record<string, string> = {};
+    let matched = true;
+    for (let idx = 0; idx < route.segments.length; idx += 1) {
+      const patternSeg = route.segments[idx]!;
+      const actualSeg = pathSegments[idx]!;
+      if (patternSeg.startsWith(":")) {
+        try {
+          params[patternSeg.slice(1)] = decodeURIComponent(actualSeg);
+        } catch {
+          throw new HttpError(400, `Malformed URL path segment "${actualSeg}"`);
+        }
+      } else if (patternSeg !== actualSeg) {
+        matched = false;
+        break;
+      }
+    }
+    if (matched) {
+      return { route, params };
+    }
+  }
+  return null;
+}
+
+export function createPanelServer(opts: PanelServerOptions): PanelServerHandle {
+  const { vault, db } = opts;
+  const publicDir = path.resolve(opts.publicDir ?? DEFAULT_PUBLIC_DIR);
+  const indexer = new VaultIndexer(vault, db);
+  const ingestion = new IngestionManager(vault, db);
+  const queryService = new QueryService(vault, db);
+
+  const routes: readonly RouteDef[] = [
+    compileRoute("GET", "/api/overview", async ({ res }) => {
+      const manifest = vault.readManifest();
+      const stats = db.getStats();
+      const pdfCount = db.listAssets({ category: "pdf" }).length;
+      const dbSizeBytes = fs.existsSync(vault.dbPath) ? fs.statSync(vault.dbPath).size : 0;
+      const schemaTokenEstimate = await getSchemaTokenEstimate(vault, db);
+      sendJson(res, 200, {
+        vaultDir: vault.vaultDir,
+        manifest,
+        stats,
+        pdfCount,
+        dbSizeBytes,
+        schemaTokenEstimate,
+      });
+    }),
+
+    compileRoute("GET", "/api/config", ({ res, url }) => {
+      const projectParam = url.searchParams.get("project")?.trim() || undefined;
+      const packIdParam = url.searchParams.get("packId")?.trim() || undefined;
+      const manifest = vault.readManifest();
+
+      if (projectParam) {
+        const slug = PackSlugSchema.parse(projectParam);
+        const project = manifest.projects[slug];
+        if (!project) {
+          throw new HttpError(404, `Project "${slug}" not found`);
+        }
+        const cfg = buildMcpClientConfig(vault.vaultDir, ["--project", slug]);
+        const workspaceYaml = YAML.stringify(buildWorkspaceLinkConfig(project));
+        sendJson(res, 200, {
+          ...cfg,
+          workspaceYaml,
+          scope: "project",
+          project: slug,
+          vaultDir: vault.vaultDir,
+          binPath: RESOLVED_MCP_BIN,
+        });
+        return;
+      }
+
+      if (packIdParam) {
+        const { kind, slug } = parsePackId(packIdParam);
+        assertPackExistsInManifest(vault, kind, slug);
+        const packId: PackId = makePackId(kind, slug);
+        const cfg = buildMcpClientConfig(vault.vaultDir, ["--pack", packId]);
+        sendJson(res, 200, {
+          ...cfg,
+          scope: "pack",
+          packId,
+          vaultDir: vault.vaultDir,
+          binPath: RESOLVED_MCP_BIN,
+        });
+        return;
+      }
+
+      const cfg = buildMcpClientConfig(vault.vaultDir, []);
+      sendJson(res, 200, {
+        ...cfg,
+        scope: "all",
+        vaultDir: vault.vaultDir,
+        binPath: RESOLVED_MCP_BIN,
+      });
+    }),
+
+    compileRoute("POST", "/api/shared", async ({ req, res }) => {
+      const body = CreateSharedSchema.parse(await readJsonBody(req));
+      const pack = vault.createSharedPack(body);
+      sendJson(res, 201, { pack });
+    }),
+
+    compileRoute("PATCH", "/api/shared/:kind/:slug", async ({ req, res, params }) => {
+      const kind = SharedPackKindSchema.parse(params.kind);
+      const slug = PackSlugSchema.parse(params.slug);
+      const body = UpdateSharedSchema.parse(await readJsonBody(req));
+      const pack = vault.updateSharedPack({ kind, slug, ...body });
+      sendJson(res, 200, { pack });
+    }),
+
+    compileRoute("DELETE", "/api/shared/:kind/:slug", ({ res, params }) => {
+      const kind = SharedPackKindSchema.parse(params.kind);
+      const slug = PackSlugSchema.parse(params.slug);
+      const deleted = vault.deleteSharedPack(kind, slug);
+      if (!deleted) {
+        throw new HttpError(404, `Shared ${kind} "${slug}" not found`);
+      }
+      const dbCleaned = db.deletePackData(makePackId(kind, slug));
+      sendJson(res, 200, { deleted: true, ...dbCleaned });
+    }),
+
+    compileRoute("POST", "/api/projects", async ({ req, res }) => {
+      const body = CreateProjectSchema.parse(await readJsonBody(req));
+      const project = vault.createProject(body);
+      const indexResult = indexer.indexPack("project", project.slug);
+      sendJson(res, 201, { project, indexResult });
+    }),
+
+    compileRoute("PATCH", "/api/projects/:slug", async ({ req, res, params }) => {
+      const slug = PackSlugSchema.parse(params.slug);
+      const body = UpdateProjectSchema.parse(await readJsonBody(req));
+      const project = vault.updateProject({ slug, ...body });
+      const needsReindex =
+        body.localAssets !== undefined || body.workspacePath !== undefined;
+      const indexResult = needsReindex ? indexer.indexPack("project", slug) : undefined;
+      sendJson(res, 200, {
+        project,
+        ...(indexResult ? { indexResult } : {}),
+      });
+    }),
+
+    compileRoute("DELETE", "/api/projects/:slug", ({ res, params }) => {
+      const slug = PackSlugSchema.parse(params.slug);
+      const deleted = vault.deleteProject(slug);
+      if (!deleted) {
+        throw new HttpError(404, `Project "${slug}" not found`);
+      }
+      const dbCleaned = db.deletePackData(makePackId("project", slug));
+      sendJson(res, 200, { deleted: true, ...dbCleaned });
+    }),
+
+    compileRoute("POST", "/api/projects/:slug/sync-workspace", async ({ req, res, params }) => {
+      const slug = PackSlugSchema.parse(params.slug);
+      const body = SyncWorkspaceBodySchema.parse(
+        await readJsonBody(req, { allowEmpty: true }),
+      );
+      const manifest = vault.readManifest();
+      const existing = manifest.projects[slug];
+      const workspaceDir = body.workspaceDir ?? existing?.workspacePath;
+      const project = vault.syncWorkspaceConfig({
+        project: slug,
+        ...(workspaceDir ? { workspaceDir } : {}),
+        ...(body.direction ? { direction: body.direction } : {}),
+      });
+      const indexResult = indexer.indexPack("project", slug);
+      const configPath = project.workspacePath
+        ? path.join(project.workspacePath, ".embedded-mcp.yaml")
+        : null;
+      sendJson(res, 200, { project, indexResult, configPath });
+    }),
+
+    compileRoute("GET", "/api/projects/:slug/config", ({ res, params }) => {
+      const slug = PackSlugSchema.parse(params.slug);
+      const manifest = vault.readManifest();
+      const project = manifest.projects[slug];
+      if (!project) {
+        throw new HttpError(404, `Project "${slug}" not found`);
+      }
+      const cfg = buildMcpClientConfig(vault.vaultDir, ["--project", slug]);
+      const workspaceYaml = YAML.stringify(buildWorkspaceLinkConfig(project));
+      sendJson(res, 200, {
+        ...cfg,
+        workspaceYaml,
+        vaultDir: vault.vaultDir,
+        binPath: RESOLVED_MCP_BIN,
+      });
+    }),
+
+    compileRoute("POST", "/api/ingest/stage-upload", async ({ req, res }) => {
+      const contentType = req.headers["content-type"] ?? "";
+      let inputs: Array<{ name: string; content: Buffer }> = [];
+
+      if (contentType.toLowerCase().includes("multipart/form-data")) {
+        const rawBody = await readBodyWithLimit(req, MAX_UPLOAD_BODY_LIMIT);
+        const headers = new Headers();
+        headers.set("content-type", contentType);
+        const fetchReq = new Request("http://127.0.0.1/api/ingest/stage-upload", {
+          method: "POST",
+          headers,
+          body: new Uint8Array(rawBody),
+        });
+        let formData: FormData;
+        try {
+          formData = await fetchReq.formData();
+        } catch {
+          throw new HttpError(400, "Invalid multipart/form-data upload");
+        }
+        for (const [, value] of formData.entries()) {
+          if (value instanceof File) {
+            if (!value.name) {
+              throw new HttpError(400, "Uploaded file must have a non-empty name");
+            }
+            const buf = Buffer.from(await value.arrayBuffer());
+            inputs.push({ name: value.name, content: buf });
+          }
+        }
+        if (inputs.length === 0) {
+          throw new HttpError(400, "No files found in multipart upload");
+        }
+      } else {
+        const parsed = JsonUploadSchema.parse(
+          await readJsonBody(req, { maxBytes: MAX_UPLOAD_BODY_LIMIT }),
+        );
+        inputs = parsed.files.map((f) => ({
+          name: f.name,
+          content: Buffer.from(f.contentBase64, "base64"),
+        }));
+      }
+
+      const batch = await ingestion.stageFiles(inputs);
+      sendJson(res, 200, batch);
+    }),
+
+    compileRoute("POST", "/api/ingest/stage-path", async ({ req, res }) => {
+      const body = StagePathSchema.parse(await readJsonBody(req));
+      const batch = await ingestion.stageLocalPath(body.localPath);
+      sendJson(res, 200, batch);
+    }),
+
+    compileRoute("POST", "/api/ingest/batches/:batchId/commit", async ({ req, res, params }) => {
+      const batchId = params.batchId ?? "";
+      const body = CommitBatchSchema.parse(await readJsonBody(req));
+      const result = ingestion.commitBatch(batchId, body);
+      sendJson(res, 200, result);
+    }),
+
+    compileRoute("DELETE", "/api/ingest/batches/:batchId", ({ res, params }) => {
+      const batchId = params.batchId ?? "";
+      ingestion.discardBatch(batchId);
+      sendJson(res, 200, { discarded: true, batchId });
+    }),
+
+    compileRoute("GET", "/api/packs/:packId/assets", ({ res, params, url }) => {
+      const { kind, slug } = parsePackId(params.packId ?? "");
+      assertPackExistsInManifest(vault, kind, slug);
+      const packId = makePackId(kind, slug);
+      const categoryParam = url.searchParams.get("category")?.trim() || undefined;
+      const category = categoryParam ? AssetCategorySchema.parse(categoryParam) : undefined;
+
+      const rawAssets = db.listAssets({ packIds: [packId], category });
+      const countsByAsset = db.listPackAssetCounts(packId);
+      const assets = rawAssets.map((asset) => {
+        const counts = countsByAsset[asset.id] ?? {
+          symbols: 0,
+          registers: 0,
+          noteSections: 0,
+        };
+        return {
+          ...asset,
+          symbolCount: counts.symbols,
+          registerCount: counts.registers,
+          noteSectionCount: counts.noteSections,
+        };
+      });
+      const examples = db.listExamples({ packIds: [packId], limit: 200 });
+      sendJson(res, 200, { packId, assets, examples });
+    }),
+
+    compileRoute("GET", "/api/assets/content", ({ res, url }) => {
+      const rawPackId = url.searchParams.get("packId")?.trim() ?? "";
+      const relPath = url.searchParams.get("relPath")?.trim() ?? "";
+      if (!rawPackId || !relPath) {
+        throw new HttpError(400, "Query parameters packId and relPath are required");
+      }
+      const packId = PackIdSchema.parse(rawPackId);
+      const asset = db.getAssetByPath(packId, relPath);
+      if (!asset) {
+        throw new HttpError(404, `Asset "${relPath}" not found in "${packId}"`);
+      }
+      if (!fs.existsSync(asset.absPath)) {
+        throw new HttpError(404, `Asset file missing on disk: "${asset.absPath}"`);
+      }
+
+      const preview = readAssetPreview(asset.absPath, asset.category);
+      const symbols = db.listSymbolsByAsset(asset.id);
+      const registers = db.listRegistersByAsset(asset.id);
+      const noteSections = db.listNoteSectionsByAsset(asset.id);
+      sendJson(res, 200, {
+        asset,
+        ...preview,
+        symbols,
+        registers,
+        noteSections,
+      });
+    }),
+
+    compileRoute("PUT", "/api/packs/:packId/notes", async ({ req, res, params }) => {
+      const { kind, slug } = parsePackId(params.packId ?? "");
+      assertPackExistsInManifest(vault, kind, slug);
+      const packId = makePackId(kind, slug);
+      const body = UpsertNoteSchema.parse(await readJsonBody(req));
+
+      const subRel = normalizeNoteSubPath(body.relPath);
+      const notesDir = vault.categoryDir(kind, slug, "note");
+      fs.mkdirSync(notesDir, { recursive: true });
+      const targetAbs = resolveSafePath(notesDir, subRel);
+      writeFileAtomicSync(targetAbs, body.content);
+
+      const indexResult = indexer.indexPack(kind, slug);
+      const packRelPath = `notes/${subRel}`;
+      const asset = db.getAssetByPath(packId, packRelPath);
+      const noteSections = asset ? db.listNoteSectionsByAsset(asset.id) : [];
+      sendJson(res, 200, { asset, indexResult, noteSections });
+    }),
+
+    compileRoute("POST", "/api/assets/reclassify", async ({ req, res }) => {
+      const body = ReclassifyAssetSchema.parse(await readJsonBody(req));
+      const result = reclassifyVaultAsset(vault, db, body);
+      sendJson(res, 200, result);
+    }),
+
+    compileRoute("DELETE", "/api/assets", async ({ req, res }) => {
+      const body = DeleteAssetSchema.parse(await readJsonBody(req));
+      const result = deleteVaultAsset(vault, db, body);
+      if (!result.deleted) {
+        throw new HttpError(404, `Asset "${body.relPath}" not found in "${body.packId}"`);
+      }
+      sendJson(res, 200, result);
+    }),
+
+    compileRoute("POST", "/api/index", async ({ req, res }) => {
+      const body = ReindexSchema.parse(await readJsonBody(req, { allowEmpty: true }));
+      if (body.packId) {
+        const { kind, slug } = parsePackId(body.packId);
+        assertPackExistsInManifest(vault, kind, slug);
+        const result = indexer.indexPack(kind, slug, { force: body.force });
+        sendJson(res, 200, result);
+        return;
+      }
+      const result = indexer.indexAll({ force: body.force });
+      sendJson(res, 200, result);
+    }),
+
+    compileRoute("POST", "/api/query", async ({ req, res }) => {
+      const body = QueryBodySchema.parse(await readJsonBody(req));
+      const runner = TOOL_DISPATCH[body.tool];
+      if (!runner) {
+        throw new HttpError(
+          400,
+          `Unknown tool "${body.tool}". Available: ${Object.keys(TOOL_DISPATCH).join(", ")}`,
+        );
+      }
+      const result = runner(queryService, body.params ?? {});
+      sendJson(res, 200, result);
+    }),
+  ];
+
+  const server = http.createServer(async (req, res) => {
+    try {
+      const method = (req.method ?? "GET").toUpperCase();
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+
+      if (method === "GET" && !url.pathname.startsWith("/api/")) {
+        const staticMeta = STATIC_ASSETS[url.pathname];
+        if (!staticMeta) {
+          sendJson(res, 404, { error: "Not found" });
+          return;
+        }
+        const fileAbs = resolveSafePath(publicDir, staticMeta.file);
+        if (!fs.existsSync(fileAbs)) {
+          sendJson(res, 404, { error: `Static asset missing: ${staticMeta.file}` });
+          return;
+        }
+        const content = fs.readFileSync(fileAbs);
+        res.writeHead(200, {
+          "Content-Type": staticMeta.mime,
+          "Cache-Control": "no-store",
+          "X-Content-Type-Options": "nosniff",
+        });
+        res.end(content);
+        return;
+      }
+
+      const match = matchRoute(routes, method, url.pathname);
+      if (!match) {
+        sendJson(res, 404, { error: `Route not found: ${method} ${url.pathname}` });
+        return;
+      }
+
+      await match.route.handler({ req, res, url, params: match.params });
+    } catch (err) {
+      if (!res.headersSent) {
+        sendError(res, err);
+      } else {
+        res.end();
+      }
+    }
+  });
+
+  const close = (): Promise<void> =>
+    new Promise<void>((resolve, reject) => {
+      if (!server.listening) {
+        resolve();
+        return;
+      }
+      server.close((err) => {
+        if (err) {
+          reject(err);
+          return;
+        }
+        resolve();
+      });
+      server.closeAllConnections?.();
+    });
+
+  return { server, close };
+}
+
+export async function startPanelServer(
+  opts: StartPanelServerOptions = {},
+): Promise<StartedPanelServer> {
+  const host = opts.host ?? "127.0.0.1";
+  const port = opts.port ?? 4173;
+  const vault =
+    opts.vault ??
+    new VaultManager(opts.vaultDir ?? (process.env.EMB_VAULT_DIR || undefined));
+  vault.ensureLayout();
+  const db = new VaultDb(vault.dbPath);
+
+  let closedDb = false;
+  const closeDbOnce = (): void => {
+    if (!closedDb) {
+      closedDb = true;
+      db.close();
+    }
+  };
+
+  try {
+    const handle = createPanelServer({
+      vault,
+      db,
+      publicDir: opts.publicDir,
+    });
+
+    await new Promise<void>((resolve, reject) => {
+      const onError = (err: Error): void => {
+        handle.server.off("listening", onListening);
+        reject(err);
+      };
+      const onListening = (): void => {
+        handle.server.off("error", onError);
+        resolve();
+      };
+      handle.server.once("error", onError);
+      handle.server.once("listening", onListening);
+      handle.server.listen(port, host);
+    });
+
+    const addr = handle.server.address();
+    const actualPort = typeof addr === "object" && addr ? addr.port : port;
+    const urlHost = host.includes(":") ? `[${host}]` : host;
+    const url = `http://${urlHost}:${actualPort}`;
+
+    const close = async (): Promise<void> => {
+      try {
+        await handle.close();
+      } finally {
+        closeDbOnce();
+      }
+    };
+
+    return {
+      server: handle.server,
+      url,
+      port: actualPort,
+      vaultDir: vault.vaultDir,
+      close,
+    };
+  } catch (err) {
+    closeDbOnce();
+    throw err;
+  }
+}

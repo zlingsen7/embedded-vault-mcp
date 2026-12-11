@@ -1,0 +1,624 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { strToU8, zipSync } from "fflate";
+import { afterEach, describe, expect, it } from "vitest";
+import YAML from "yaml";
+import { WorkspaceLinkConfigSchema } from "../src/domain/types.js";
+import { createPanelServer, startPanelServer } from "../src/panel/server.js";
+import { VaultDb } from "../src/storage/db.js";
+import { VaultManager } from "../src/vault/layout.js";
+
+const tempDirs: string[] = [];
+const cleanups: Array<() => Promise<void> | void> = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(async () => {
+  while (cleanups.length > 0) {
+    const fn = cleanups.pop();
+    if (fn) {
+      await fn();
+    }
+  }
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+async function startTestServer(): Promise<{
+  baseUrl: string;
+  vaultDir: string;
+  vault: VaultManager;
+  db: VaultDb;
+}> {
+  const vaultDir = makeTempDir("panel-api-vault-");
+  const vault = new VaultManager(vaultDir);
+  vault.ensureLayout();
+  const db = new VaultDb(vault.dbPath);
+  const { server, close } = createPanelServer({ vault, db });
+
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", resolve);
+  });
+
+  const addr = server.address();
+  if (!addr || typeof addr === "string") {
+    throw new Error("Expected numeric server port");
+  }
+
+  cleanups.push(async () => {
+    await close();
+    db.close();
+  });
+
+  return {
+    baseUrl: `http://127.0.0.1:${addr.port}`,
+    vaultDir,
+    vault,
+    db,
+  };
+}
+
+async function fetchJson<T>(url: string, init?: RequestInit): Promise<{ status: number; data: T }> {
+  const res = await fetch(url, init);
+  const text = await res.text();
+  const data = (text ? JSON.parse(text) : null) as T;
+  return { status: res.status, data };
+}
+
+const HAL_SPI_HEADER = `/*
+ * Copyright (c) 2024 STMicroelectronics.
+ * All rights reserved.
+ * BSD-3-Clause License
+ */
+#ifndef __HAL_SPI_H
+#define __HAL_SPI_H
+
+#define SPI_BAUDRATEPRESCALER_8 (0x00000010U)
+
+/**
+ * @brief Initialize SPI peripheral.
+ */
+int HAL_SPI_Init(void *hspi);
+
+/// Transmit and receive using DMA.
+int HAL_SPI_TransmitReceive_DMA(void *hspi, const uint8_t *tx, uint8_t *rx, uint16_t size) {
+  return (int)size;
+}
+#endif
+`;
+
+const CHIP_SVD_XML = `<?xml version="1.0" encoding="utf-8"?>
+<device>
+  <name>STM32F407</name>
+  <size>32</size>
+  <peripherals>
+    <peripheral>
+      <name>SPI1</name>
+      <registers>
+        <register>
+          <name>CR1</name>
+          <description>SPI control register 1</description>
+          <addressOffset>0x00</addressOffset>
+          <resetValue>0x0000</resetValue>
+          <access>read-write</access>
+          <fields>
+            <field>
+              <name>BR</name>
+              <description>Baud rate divider</description>
+              <lsb>3</lsb>
+              <msb>5</msb>
+            </field>
+            <field>
+              <name>SPE</name>
+              <description>SPI enable</description>
+              <bitOffset>6</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+          </fields>
+        </register>
+      </registers>
+    </peripheral>
+  </peripherals>
+</device>
+`;
+
+const EXAMPLE_MAIN_C = `#include "stm32f4xx_hal_spi.h"
+int main(void) {
+  HAL_SPI_Init(0);
+  return 0;
+}
+`;
+
+describe("Panel HTTP server and REST API integration", () => {
+  it("serves offline static assets and overview metrics cleanly", async () => {
+    const { baseUrl, vaultDir } = await startTestServer();
+
+    const htmlRes = await fetch(`${baseUrl}/`);
+    expect(htmlRes.status).toBe(200);
+    expect(htmlRes.headers.get("content-type")).toContain("text/html");
+    const html = await htmlRes.text();
+    expect(html).toContain("Embedded Vault MCP");
+    expect(html).not.toMatch(/https?:\/\//i);
+
+    const cssRes = await fetch(`${baseUrl}/styles.css`);
+    expect(cssRes.status).toBe(200);
+    expect(cssRes.headers.get("content-type")).toContain("text/css");
+
+    const jsRes = await fetch(`${baseUrl}/app.js`);
+    expect(jsRes.status).toBe(200);
+    expect(jsRes.headers.get("content-type")).toContain("application/javascript");
+    const jsText = await jsRes.text();
+    expect(jsText).not.toMatch(/innerHTML/i);
+
+    const missingStatic = await fetch(`${baseUrl}/../../package.json`);
+    expect(missingStatic.status).toBe(404);
+
+    const overview = await fetchJson<{
+      vaultDir: string;
+      manifest: { version: number; chips: Record<string, unknown> };
+      stats: { assets: number; symbols: number };
+      dbSizeBytes: number;
+      schemaTokenEstimate: number;
+    }>(`${baseUrl}/api/overview`);
+    expect(overview.status).toBe(200);
+    expect(overview.data.vaultDir).toBe(vaultDir);
+    expect(overview.data.manifest.version).toBe(1);
+    expect(overview.data.stats.assets).toBe(0);
+    expect(overview.data.dbSizeBytes).toBeGreaterThan(0);
+    expect(overview.data.schemaTokenEstimate).toBeGreaterThan(200);
+    expect(overview.data.schemaTokenEstimate).toBeLessThan(1500);
+  });
+
+  it("executes the full CRUD, multipart zip ingestion, note editing, reclassification, MCP query isolation, config sync, and cleanup lifecycle", async () => {
+    const { baseUrl, vaultDir, vault, db } = await startTestServer();
+    const workspaceDir = makeTempDir("panel-drone-ws-");
+
+    // 1. Create shared chips, component, and isolated projects
+    const chip1 = await fetchJson<{ pack: { slug: string; kind: string } }>(`${baseUrl}/api/shared`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        kind: "chip",
+        slug: "stm32f407",
+        name: "STM32F407VG",
+        description: "ARM Cortex-M4 MCU",
+      }),
+    });
+    expect(chip1.status).toBe(201);
+    expect(chip1.data.pack.slug).toBe("stm32f407");
+
+    const chip2 = await fetchJson(`${baseUrl}/api/shared`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ kind: "chip", slug: "nrf52840", name: "nRF52840" }),
+    });
+    expect(chip2.status).toBe(201);
+
+    const comp1 = await fetchJson(`${baseUrl}/api/shared`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ kind: "component", slug: "mpu6050", name: "MPU6050 IMU" }),
+    });
+    expect(comp1.status).toBe(201);
+
+    const patchComp = await fetchJson<{ pack: { description: string } }>(
+      `${baseUrl}/api/shared/component/mpu6050`,
+      {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ description: "6-axis IMU via I2C" }),
+      },
+    );
+    expect(patchComp.status).toBe(200);
+    expect(patchComp.data.pack.description).toBe("6-axis IMU via I2C");
+
+    const projA = await fetchJson<{ project: { slug: string; uses: { chips: string[]; components: string[] } } }>(
+      `${baseUrl}/api/projects`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          slug: "drone-fc",
+          name: "Drone Flight Controller",
+          uses: { chips: ["stm32f407"], components: ["mpu6050"] },
+          workspacePath: workspaceDir,
+        }),
+      },
+    );
+    expect(projA.status).toBe(201);
+    expect(projA.data.project.uses).toEqual({ chips: ["stm32f407"], components: ["mpu6050"] });
+
+    const projB = await fetchJson(`${baseUrl}/api/projects`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        slug: "ble-tag",
+        name: "BLE Tag",
+        uses: { chips: ["nrf52840"], components: [] },
+      }),
+    });
+    expect(projB.status).toBe(201);
+
+    // 2. Upload real .zip via multipart/form-data to /api/ingest/stage-upload
+    const zipBytes = zipSync({
+      "Drivers/STM32F4xx_HAL_Driver/Inc/stm32f4xx_hal_spi.h": strToU8(HAL_SPI_HEADER),
+      "svd/STM32F407.svd": strToU8(CHIP_SVD_XML),
+      "examples/SPI_DMA/main.c": strToU8(EXAMPLE_MAIN_C),
+      "examples/SPI_DMA/README.md": strToU8("# SPI_DMA\nDMA loopback demo."),
+      "notes/chip_errata.md": strToU8("# Chip Errata\n\n## SPI Clock\n\nShared SPI note."),
+      "pdfs/STM32F407VG_Datasheet.pdf": strToU8("%PDF-1.4 stub"),
+      "__MACOSX/._hal_spi.h": strToU8("junk"),
+      "Debug/build.o": strToU8("object"),
+    });
+
+    const form = new FormData();
+    form.append("files", new Blob([Buffer.from(zipBytes)], { type: "application/zip" }), "stm32_bundle.zip");
+
+    const stagedZipRes = await fetchJson<{
+      batchId: string;
+      archiveCount: number;
+      warnings: string[];
+      items: Array<{ id: string; relPath: string; category: string; pdfSubtype?: string; peripheral: string | null }>;
+      ignoredItems: Array<{ id: string; relPath: string; category: string }>;
+    }>(`${baseUrl}/api/ingest/stage-upload`, {
+      method: "POST",
+      body: form,
+    });
+    expect(stagedZipRes.status).toBe(200);
+    expect(stagedZipRes.data.archiveCount).toBe(1);
+    expect(stagedZipRes.data.ignoredItems.some((i) => i.relPath === "Debug/build.o")).toBe(true);
+
+    const byRel = new Map(stagedZipRes.data.items.map((i) => [i.relPath, i]));
+    expect(byRel.get("Drivers/STM32F4xx_HAL_Driver/Inc/stm32f4xx_hal_spi.h")?.category).toBe("sdk");
+    expect(byRel.get("Drivers/STM32F4xx_HAL_Driver/Inc/stm32f4xx_hal_spi.h")?.peripheral).toBe("SPI");
+    expect(byRel.get("svd/STM32F407.svd")?.category).toBe("svd");
+    expect(byRel.get("examples/SPI_DMA/main.c")?.category).toBe("example");
+    expect(byRel.get("pdfs/STM32F407VG_Datasheet.pdf")?.pdfSubtype).toBe("datasheet");
+
+    const commitRes = await fetchJson<{ packId: string; importedCount: number; indexResult: { symbolsIndexed: number; registersIndexed: number } }>(
+      `${baseUrl}/api/ingest/batches/${stagedZipRes.data.batchId}/commit`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          packKind: "chip",
+          packSlug: "stm32f407",
+        }),
+      },
+    );
+    expect(commitRes.status).toBe(200);
+    expect(commitRes.data.packId).toBe("chip:stm32f407");
+    expect(commitRes.data.importedCount).toBe(6);
+    expect(commitRes.data.indexResult.symbolsIndexed).toBeGreaterThanOrEqual(3);
+    expect(commitRes.data.indexResult.registersIndexed).toBe(1);
+
+    // Also test JSON base64 upload fallback + discard + local path staging
+    const jsonUpload = await fetchJson<{ batchId: string; items: Array<{ relPath: string }> }>(
+      `${baseUrl}/api/ingest/stage-upload`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          files: [{ name: "mpu6050.h", contentBase64: Buffer.from("int mpu_read(void);\n").toString("base64") }],
+        }),
+      },
+    );
+    expect(jsonUpload.status).toBe(200);
+    const commitComp = await fetchJson<{ importedCount: number }>(
+      `${baseUrl}/api/ingest/batches/${jsonUpload.data.batchId}/commit`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ packKind: "component", packSlug: "mpu6050" }),
+      },
+    );
+    expect(commitComp.status).toBe(200);
+    expect(commitComp.data.importedCount).toBe(1);
+
+    const localStageDir = makeTempDir("panel-local-stage-");
+    fs.writeFileSync(path.join(localStageDir, "temp.md"), "# Temp\nhello\n", "utf8");
+    const stagedLocal = await fetchJson<{ batchId: string; items: Array<{ relPath: string }> }>(
+      `${baseUrl}/api/ingest/stage-path`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ localPath: localStageDir }),
+      },
+    );
+    expect(stagedLocal.status).toBe(200);
+    expect(stagedLocal.data.items.some((i) => i.relPath === "temp.md")).toBe(true);
+    const discardRes = await fetchJson<{ discarded: boolean }>(
+      `${baseUrl}/api/ingest/batches/${stagedLocal.data.batchId}`,
+      { method: "DELETE" },
+    );
+    expect(discardRes.status).toBe(200);
+    expect(discardRes.data.discarded).toBe(true);
+
+    // 3. Create/edit private board notes and inspect pack assets + content
+    const badNote = await fetchJson<{ error: string }>(`${baseUrl}/api/packs/project:drone-fc/notes`, {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ relPath: "../escape.md", content: "bad" }),
+    });
+    expect(badNote.status).toBe(400);
+
+    const putNote = await fetchJson<{
+      asset: { relPath: string; category: string };
+      noteSections: Array<{ heading: string }>;
+    }>(`${baseUrl}/api/packs/project:drone-fc/notes`, {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        relPath: "board_pinout.md",
+        content: "# Drone Board Pinout\n\n## SPI1 Routing\n\nPA5 SCK, PA6 MISO, PA7 MOSI.\n",
+      }),
+    });
+    expect(putNote.status).toBe(200);
+    expect(putNote.data.asset.relPath).toBe("notes/board_pinout.md");
+    expect(putNote.data.noteSections.map((s) => s.heading)).toContain("SPI1 Routing");
+
+    const editNote = await fetchJson<{ noteSections: Array<{ heading: string }> }>(
+      `${baseUrl}/api/packs/project:drone-fc/notes`,
+      {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          relPath: "notes/board_pinout.md",
+          content: "# Drone Board Pinout\n\n## SPI1 Routing\n\nPA5 SCK.\n\n## IMU Bus\n\nI2C1 PB6/PB7.\n",
+        }),
+      },
+    );
+    expect(editNote.status).toBe(200);
+    expect(editNote.data.noteSections.map((s) => s.heading)).toContain("IMU Bus");
+
+    // Also add private note to isolated project ble-tag
+    await fetchJson(`${baseUrl}/api/packs/project:ble-tag/notes`, {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        relPath: "ble_secret.md",
+        content: "# BLE Secret\n\nPrivate key rotation every 10 minutes.\n",
+      }),
+    });
+
+    const chipAssets = await fetchJson<{
+      assets: Array<{ relPath: string; category: string; symbolCount: number; registerCount: number }>;
+    }>(`${baseUrl}/api/packs/chip:stm32f407/assets`);
+    expect(chipAssets.status).toBe(200);
+    const halAsset = chipAssets.data.assets.find((a) =>
+      a.relPath.endsWith("stm32f4xx_hal_spi.h"),
+    );
+    expect(halAsset?.symbolCount).toBeGreaterThanOrEqual(3);
+    const svdAsset = chipAssets.data.assets.find((a) => a.relPath.endsWith("STM32F407.svd"));
+    expect(svdAsset?.registerCount).toBe(1);
+
+    const halContent = await fetchJson<{
+      isBinary: boolean;
+      content: string;
+      symbols: Array<{ name: string }>;
+    }>(
+      `${baseUrl}/api/assets/content?packId=${encodeURIComponent("chip:stm32f407")}&relPath=${encodeURIComponent(halAsset!.relPath)}`,
+    );
+    expect(halContent.status).toBe(200);
+    expect(halContent.data.isBinary).toBe(false);
+    expect(halContent.data.content).toContain("HAL_SPI_TransmitReceive_DMA");
+    expect(halContent.data.symbols.some((s) => s.name === "HAL_SPI_Init")).toBe(true);
+
+    const pdfContent = await fetchJson<{ isBinary: boolean; content: string | null }>(
+      `${baseUrl}/api/assets/content?packId=${encodeURIComponent("chip:stm32f407")}&relPath=${encodeURIComponent("pdfs/STM32F407VG_Datasheet.pdf")}`,
+    );
+    expect(pdfContent.status).toBe(200);
+    expect(pdfContent.data.isBinary).toBe(true);
+    expect(pdfContent.data.content).toBeNull();
+
+    // 4. Reclassify / move asset between Shared & Private packs
+    const moveNote = await fetchJson<{ asset: { packId: string; relPath: string; category: string } }>(
+      `${baseUrl}/api/assets/reclassify`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          packId: "chip:stm32f407",
+          relPath: "notes/chip_errata.md",
+          targetCategory: "note",
+          targetPackId: "project:drone-fc",
+          targetRelPath: "moved_errata.md",
+        }),
+      },
+    );
+    expect(moveNote.status).toBe(200);
+    expect(moveNote.data.asset.packId).toBe("project:drone-fc");
+    expect(moveNote.data.asset.relPath).toBe("notes/moved_errata.md");
+    expect(db.getAssetByPath("chip:stm32f407", "notes/chip_errata.md")).toBeNull();
+    expect(db.getAssetByPath("project:drone-fc", "notes/moved_errata.md")).not.toBeNull();
+    expect(
+      fs.existsSync(path.join(vault.categoryDir("project", "drone-fc", "note"), "moved_errata.md")),
+    ).toBe(true);
+
+    // 5. Run Live MCP Query Simulator endpoints and verify strict scope isolation
+    const qOverview = await fetchJson<{
+      text: string;
+      meta: { scopeMode: string; allowedPackIds: string[]; estimatedTokens: number };
+    }>(`${baseUrl}/api/query`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ tool: "get_platform_overview", params: { project: "drone-fc" } }),
+    });
+    expect(qOverview.status).toBe(200);
+    expect(qOverview.data.meta.scopeMode).toBe("project");
+    expect(qOverview.data.meta.allowedPackIds).toEqual([
+      "project:drone-fc",
+      "chip:stm32f407",
+      "component:mpu6050",
+    ]);
+    expect(qOverview.data.meta.estimatedTokens).toBeLessThanOrEqual(1100);
+    expect(qOverview.data.text).toContain("STM32F407VG_Datasheet.pdf");
+    expect(qOverview.data.text).not.toContain("ble-tag");
+    expect(qOverview.data.text).not.toContain("nrf52840");
+
+    const qSym = await fetchJson<{ text: string; meta: { resultCount: number } }>(`${baseUrl}/api/query`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        tool: "lookup_symbol",
+        params: { project: "drone-fc", query: "HAL_SPI_Init" },
+      }),
+    });
+    expect(qSym.status).toBe(200);
+    expect(qSym.data.meta.resultCount).toBe(1);
+    expect(qSym.data.text).toContain("chip:stm32f407:");
+
+    const qReg = await fetchJson<{ text: string; meta: { resultCount: number } }>(`${baseUrl}/api/query`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        tool: "lookup_register",
+        params: { project: "drone-fc", peripheral: "SPI1", register: "CR1" },
+      }),
+    });
+    expect(qReg.status).toBe(200);
+    expect(qReg.data.text).toContain("SPI1.CR1");
+    expect(qReg.data.text).toContain("[5:3]");
+
+    const qRead = await fetchJson<{
+      text: string;
+      meta: { strippedHeaderLines?: number; estimatedTokens: number };
+    }>(`${baseUrl}/api/query`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        tool: "read_source",
+        params: {
+          project: "drone-fc",
+          ref: `chip:stm32f407:${halAsset!.relPath}`,
+          symbol: "HAL_SPI_TransmitReceive_DMA",
+        },
+      }),
+    });
+    expect(qRead.status).toBe(200);
+    expect(qRead.data.text).toContain("return (int)size;");
+
+    // Verify cross-project access is denied (403)
+    const deniedRead = await fetchJson<{ error: string }>(`${baseUrl}/api/query`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        tool: "read_source",
+        params: { project: "drone-fc", ref: "project:ble-tag:notes/ble_secret.md" },
+      }),
+    });
+    expect(deniedRead.status).toBe(403);
+
+    // 6. Client config generation and .embedded-mcp.yaml workspace sync
+    const cfgRes = await fetchJson<{
+      mcpConfigJson: string;
+      workspaceYaml: string;
+      cliCommand: string;
+    }>(`${baseUrl}/api/projects/drone-fc/config`);
+    expect(cfgRes.status).toBe(200);
+    const parsedMcp = JSON.parse(cfgRes.data.mcpConfigJson) as {
+      mcpServers: { "embedded-vault": { command: string; args: string[] } };
+    };
+    expect(parsedMcp.mcpServers["embedded-vault"].args).toContain("--vault");
+    expect(parsedMcp.mcpServers["embedded-vault"].args).toContain(vaultDir);
+    expect(parsedMcp.mcpServers["embedded-vault"].args).toContain("--project");
+    expect(parsedMcp.mcpServers["embedded-vault"].args).toContain("drone-fc");
+    const parsedWsYaml = WorkspaceLinkConfigSchema.parse(YAML.parse(cfgRes.data.workspaceYaml));
+    expect(parsedWsYaml.project).toBe("drone-fc");
+    expect(cfgRes.data.cliCommand).toContain("--project drone-fc");
+
+    const globalCfg = await fetchJson<{ scope: string; mcpConfigJson: string }>(
+      `${baseUrl}/api/config`,
+    );
+    expect(globalCfg.status).toBe(200);
+    expect(globalCfg.data.scope).toBe("all");
+
+    const syncWrite = await fetchJson<{ configPath: string }>(
+      `${baseUrl}/api/projects/drone-fc/sync-workspace`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ direction: "write" }),
+      },
+    );
+    expect(syncWrite.status).toBe(200);
+    expect(fs.existsSync(path.join(workspaceDir, ".embedded-mcp.yaml"))).toBe(true);
+
+    // Update project uses & re-index all
+    const patchProj = await fetchJson<{ project: { uses: { components: string[] } } }>(
+      `${baseUrl}/api/projects/drone-fc`,
+      {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ uses: { chips: ["stm32f407"], components: [] } }),
+      },
+    );
+    expect(patchProj.status).toBe(200);
+    expect(patchProj.data.project.uses.components).toEqual([]);
+
+    const reindexAll = await fetchJson<{ packs: unknown[] }>(`${baseUrl}/api/index`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    expect(reindexAll.status).toBe(200);
+    expect(reindexAll.data.packs).toHaveLength(5);
+
+    // 7. Delete asset & delete packs, verifying disk + SQLite cleanup
+    const delAsset = await fetchJson<{ deleted: boolean }>(`${baseUrl}/api/assets`, {
+      method: "DELETE",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ packId: "project:drone-fc", relPath: "notes/moved_errata.md" }),
+    });
+    expect(delAsset.status).toBe(200);
+    expect(delAsset.data.deleted).toBe(true);
+    expect(db.getAssetByPath("project:drone-fc", "notes/moved_errata.md")).toBeNull();
+    expect(
+      fs.existsSync(path.join(vault.categoryDir("project", "drone-fc", "note"), "moved_errata.md")),
+    ).toBe(false);
+
+    const delChip = await fetchJson<{ deleted: boolean; assetsDeleted: number }>(
+      `${baseUrl}/api/shared/chip/stm32f407`,
+      { method: "DELETE" },
+    );
+    expect(delChip.status).toBe(200);
+    expect(delChip.data.deleted).toBe(true);
+    expect(delChip.data.assetsDeleted).toBeGreaterThan(0);
+    expect(db.listAssets({ packIds: ["chip:stm32f407"] })).toEqual([]);
+    expect(fs.existsSync(vault.packRootDir("chip", "stm32f407"))).toBe(false);
+    expect(vault.readManifest().projects["drone-fc"]?.uses.chips).toEqual([]);
+
+    const delProj = await fetchJson<{ deleted: boolean }>(`${baseUrl}/api/projects/ble-tag`, {
+      method: "DELETE",
+    });
+    expect(delProj.status).toBe(200);
+    expect(delProj.data.deleted).toBe(true);
+    expect(db.listAssets({ packIds: ["project:ble-tag"] })).toEqual([]);
+    expect(fs.existsSync(vault.packRootDir("project", "ble-tag"))).toBe(false);
+
+    db.checkFtsIntegrity();
+  });
+
+  it("starts and closes cleanly via startPanelServer on localhost ephemeral port", async () => {
+    const vaultDir = makeTempDir("panel-start-helper-");
+    const started = await startPanelServer({ vaultDir, host: "127.0.0.1", port: 0 });
+    cleanups.push(() => started.close());
+
+    expect(started.url).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
+    expect(started.port).toBeGreaterThan(0);
+    const res = await fetch(`${started.url}/api/overview`);
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { vaultDir: string };
+    expect(body.vaultDir).toBe(vaultDir);
+  });
+});
