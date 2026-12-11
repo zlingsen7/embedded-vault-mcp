@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import path from "node:path";
 import {
   AssetRecord,
   ExampleRecord,
@@ -10,10 +11,13 @@ import {
   ScopeMode,
   SymbolKind,
   SymbolRecord,
+  makePackId,
+  parsePackId,
 } from "../domain/types.js";
 import { detectPeripheral } from "../ingest/classifier.js";
 import { VaultDb } from "../storage/db.js";
 import { VaultManager } from "../vault/layout.js";
+import { NoteWriteMode, writeVaultNote } from "../vault/notes_writer.js";
 import {
   OVERVIEW_PDF_COLLAPSE_THRESHOLD,
   capTextBudget,
@@ -95,6 +99,26 @@ export interface GetBoardNotesOptions extends QueryScopeOverride {
   limit?: number;
 }
 
+export interface SaveProjectNoteOptions {
+  relPath: string;
+  content: string;
+  mode?: NoteWriteMode;
+  heading?: string;
+  project?: string;
+}
+
+function isSameDir(a: string, b: string): boolean {
+  const resolvedA = path.resolve(a);
+  const resolvedB = path.resolve(b);
+  if (resolvedA === resolvedB) {
+    return true;
+  }
+  if (fs.existsSync(resolvedA) && fs.existsSync(resolvedB)) {
+    return fs.realpathSync(resolvedA) === fs.realpathSync(resolvedB);
+  }
+  return false;
+}
+
 function clampBounded(val: number | undefined, fallback: number, min: number, max: number): number {
   if (val === undefined || !Number.isFinite(val)) {
     return fallback;
@@ -169,10 +193,53 @@ export class QueryService {
     const project = opts?.project?.trim() || undefined;
     const workspaceDir = opts?.workspaceDir?.trim() || undefined;
 
-    if (packId || project || workspaceDir) {
+    const baseScope = this.vault.resolveScope(this.defaultScope);
+
+    if (!packId && !project && !workspaceDir) {
+      return baseScope;
+    }
+
+    if (baseScope.mode === "all") {
       return this.vault.resolveScope({ packId, project, workspaceDir });
     }
-    return this.vault.resolveScope(this.defaultScope);
+
+    if (project && project !== baseScope.projectSlug) {
+      throw new Error(
+        `Scope violation: server is pinned to ${baseScope.mode} scope; cannot switch to project "${project}".`,
+      );
+    }
+
+    if (
+      workspaceDir &&
+      (!baseScope.workspaceDir || !isSameDir(workspaceDir, baseScope.workspaceDir))
+    ) {
+      throw new Error("Scope violation: server is pinned; cannot switch workspace.");
+    }
+
+    if (packId) {
+      const parsed = parsePackId(packId);
+      const normalizedPackId = makePackId(parsed.kind, parsed.slug);
+      if (!baseScope.allowedPackIds.includes(normalizedPackId)) {
+        throw new Error(
+          `Scope violation: pack "${packId}" is outside the active pinned scope.`,
+        );
+      }
+      return this.vault.resolveScope({ packId: normalizedPackId });
+    }
+
+    if (baseScope.mode === "pack") {
+      return baseScope;
+    }
+
+    if (workspaceDir) {
+      const wsScope = this.vault.resolveScope({ workspaceDir });
+      if (wsScope.mode !== "workspace" || wsScope.projectSlug !== baseScope.projectSlug) {
+        throw new Error("Scope violation: server is pinned; cannot switch workspace.");
+      }
+      return wsScope;
+    }
+
+    return baseScope;
   }
 
   private buildResult(
@@ -876,6 +943,62 @@ export class QueryService {
     }
 
     return this.buildResult(lines.join("\n"), NOTES_CHAR_BUDGET, scope, sections.length);
+  }
+
+  saveProjectNote(opts: SaveProjectNoteOptions): QueryResult {
+    const requestedProject = opts.project?.trim() || undefined;
+    const scope = this.resolveCallScope(requestedProject ? { project: requestedProject } : undefined);
+
+    if (scope.mode === "pack") {
+      const packId = scope.allowedPackIds[0];
+      if (!packId || !isPrivatePack(packId)) {
+        throw new Error(
+          "Write denied: shared chip/component packs are read-only; notes may only be written to a private project.",
+        );
+      }
+    }
+
+    if (scope.mode === "all") {
+      throw new Error(
+        "Write denied: specify an existing private project slug (or pin the server with --project) before writing notes.",
+      );
+    }
+
+    const targetSlug =
+      scope.projectSlug ??
+      (scope.allowedPackIds[0]?.startsWith("project:")
+        ? scope.allowedPackIds[0].slice("project:".length)
+        : undefined);
+
+    if (!targetSlug) {
+      throw new Error(
+        "Write denied: specify an existing private project slug (or pin the server with --project) before writing notes.",
+      );
+    }
+
+    const manifest = this.vault.readManifest();
+    if (!manifest.projects[targetSlug]) {
+      throw new Error(`Write denied: private project "${targetSlug}" does not exist in vault.`);
+    }
+
+    const written = writeVaultNote({
+      vault: this.vault,
+      db: this.db,
+      kind: "project",
+      slug: targetSlug,
+      relPath: opts.relPath,
+      content: opts.content,
+      mode: opts.mode ?? "overwrite",
+      heading: opts.heading,
+      allowEmpty: false,
+    });
+
+    const summary = [
+      `Saved private note: ${written.packId}:${written.relPath}`,
+      `Mode: ${written.mode} | Size: ${written.sizeBytes} bytes | Indexed sections: ${written.noteSections.length}`,
+    ].join("\n");
+
+    return this.buildResult(summary, NOTES_CHAR_BUDGET, scope, written.noteSections.length);
   }
 
   private resolveScopedAssetRef(

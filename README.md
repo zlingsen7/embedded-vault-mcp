@@ -44,7 +44,7 @@ All knowledge lives in one local vault directory (default `~/.embedded-vault`, o
 
 - **Shared packs (`chip:<slug>`, `component:<slug>`)** store reusable chip HAL headers, CMSIS-SVD files, vendor examples, silicon errata, and external component drivers.
 - **Private projects (`project:<slug>`)** store board-specific pinouts, schematics, and firmware code. Each project mounts only the shared chips and components listed in its `uses` block.
-- **Scope isolation.** When the MCP server starts with `--project <slug>` or detects `.embedded-mcp.yaml` in `--workspace <dir>`, queries see only that project and its mounted shared packs. Unmounted chips and other private projects return zero hits, and `read_source` rejects out-of-scope pack IDs.
+- **Scope isolation & lock.** When the MCP server starts with `--project <slug>`, `--workspace <dir>` (with `.embedded-mcp.yaml`), or `--pack <packId>`, scope is pinned: queries see only in-scope packs, and per-call arguments cannot switch projects, switch workspaces, or access unmounted packs (narrowing to an already-mounted `packId` remains allowed).
 
 ## Web maintenance panel
 
@@ -83,9 +83,9 @@ emb-vault-mcp     [--vault <dir>] [--project <slug>] [--workspace <dir>] [--pack
 
 ## MCP tools and token budgets
 
-The server exposes 7 read-only tools with a total tool schema and instruction footprint of ~1,211 tokens:
+The server exposes 8 tools (7 read-only tools and 1 guarded private note writer) with a measured `tools/list` schema footprint of 1,207 tokens (1,418 tokens including server instructions):
 
-| Tool | Purpose | Budget guard |
+| Tool | Purpose | Budget / safety guard |
 | --- | --- | --- |
 | `get_platform_overview` | Mounted packs, peripherals, note outline, PDF paths | 3,800 chars; collapses PDFs when count > 15 |
 | `lookup_symbol` | Exact and FTS5 C/C++ function, struct, enum, macro search | 4,800 chars; max 10 results with line refs |
@@ -94,6 +94,14 @@ The server exposes 7 read-only tools with a total tool schema and instruction fo
 | `read_source` | Bounded line-numbered source or note slice | 6,800 chars; max 150 lines; strips license headers |
 | `search_code` | Regex or literal line search across SDK and example files | 4,000 chars; skips files > 2 MB; 1-line context |
 | `get_board_notes` | Note section search or full TOC | 4,800 chars; private project notes rank first |
+| `save_project_note` | Write or append a note in the active private project's `notes/` | 256 KB max; allowlisted text extensions; non-empty content |
+
+### MCP security red lines
+
+- **Pinned scope lock.** Servers pinned via `--project`, `--workspace`, or `--pack` reject cross-project, cross-workspace, and out-of-scope `packId` overrides on both read and write tools.
+- **Read-only shared packs.** Shared `chip:*` and `component:*` packs cannot be modified via MCP; `save_project_note` writes only to existing private `project:*` packs and never auto-creates projects.
+- **Strict `notes/` jail.** `save_project_note` rejects `..` traversal, symlinks, absolute paths, and null bytes, restricts extensions to `.md`, `.markdown`, `.txt`, `.csv`, `.tsv`, `.yaml`, and `.yml`, forbids empty content, and caps files at 256 KB.
+- **No agent deletion.** MCP tools cannot delete vault files, packs, or notes.
 
 ## MCP client configuration
 

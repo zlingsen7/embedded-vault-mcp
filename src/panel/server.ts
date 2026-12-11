@@ -1,4 +1,3 @@
-import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
@@ -23,7 +22,6 @@ import {
   parsePackId,
 } from "../domain/types.js";
 import { VaultIndexer } from "../indexers/indexer.js";
-import { validateArchiveEntryPath } from "../ingest/archive.js";
 import {
   IngestionManager,
   deleteVaultAsset,
@@ -34,6 +32,7 @@ import { QueryResult, QueryService } from "../mcp/query_service.js";
 import { MCP_SERVER_INSTRUCTIONS, createEmbeddedMcpServer } from "../mcp/server.js";
 import { VaultDb } from "../storage/db.js";
 import { VaultManager, buildWorkspaceLinkConfig, resolveSafePath } from "../vault/layout.js";
+import { writeVaultNote } from "../vault/notes_writer.js";
 
 const DEFAULT_JSON_BODY_LIMIT = 4 * 1024 * 1024;
 const MAX_UPLOAD_BODY_LIMIT = 128 * 1024 * 1024;
@@ -42,17 +41,6 @@ const MAX_PREVIEW_BYTES = 200 * 1024;
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_PUBLIC_DIR = path.resolve(MODULE_DIR, "../../public");
 const RESOLVED_MCP_BIN = path.resolve(MODULE_DIR, "../../dist/mcp-bin.js");
-
-const NOTE_EXTENSIONS = new Set([
-  ".md",
-  ".markdown",
-  ".txt",
-  ".csv",
-  ".tsv",
-  ".yaml",
-  ".yml",
-  ".json",
-]);
 
 const STATIC_ASSETS: Record<string, { file: string; mime: string }> = {
   "/": { file: "index.html", mime: "text/html; charset=utf-8" },
@@ -272,6 +260,18 @@ const TOOL_DISPATCH: Record<string, ToolRunner> = {
       .parse(raw);
     return qs.getBoardNotes(params);
   },
+  save_project_note: (qs, raw) => {
+    const params = z
+      .object({
+        relPath: z.string().min(1),
+        content: z.string().min(1),
+        mode: z.enum(["overwrite", "append"]).optional(),
+        heading: z.string().optional(),
+        project: z.string().trim().min(1).optional(),
+      })
+      .parse(raw);
+    return qs.saveProjectNote(params);
+  },
 };
 
 const QueryBodySchema = z.object({
@@ -337,41 +337,6 @@ function buildMcpClientConfig(
   );
   const cliCommand = ["node", ...args].map(shellArg).join(" ");
   return { mcpConfigJson, cliCommand };
-}
-
-function normalizeNoteSubPath(rawRelPath: string): string {
-  const clean = validateArchiveEntryPath(rawRelPath);
-  const parts = clean.split("/").filter((p) => p.length > 0);
-  const first = parts[0]?.toLowerCase();
-  const stripped =
-    parts.length >= 2 && (first === "note" || first === "notes")
-      ? parts.slice(1).join("/")
-      : clean;
-  if (!stripped) {
-    throw new HttpError(400, "Note path cannot be empty");
-  }
-  const ext = path.posix.extname(stripped).toLowerCase();
-  if (!NOTE_EXTENSIONS.has(ext)) {
-    throw new HttpError(
-      400,
-      `Unsupported note extension "${ext || "(none)"}". Allowed: ${Array.from(NOTE_EXTENSIONS).join(", ")}`,
-    );
-  }
-  return stripped;
-}
-
-function writeFileAtomicSync(targetPath: string, content: string): void {
-  const dir = path.dirname(targetPath);
-  fs.mkdirSync(dir, { recursive: true });
-  const tmpPath = path.join(dir, `.${path.basename(targetPath)}.tmp.${crypto.randomUUID()}`);
-  try {
-    fs.writeFileSync(tmpPath, content, "utf8");
-    fs.renameSync(tmpPath, targetPath);
-  } finally {
-    if (fs.existsSync(tmpPath)) {
-      fs.rmSync(tmpPath, { force: true });
-    }
-  }
 }
 
 function readAssetPreview(absPath: string, category: string): {
@@ -509,14 +474,14 @@ function sendError(res: http.ServerResponse, err: unknown): void {
   }
   const message = err instanceof Error ? err.message : String(err);
   let status = 500;
-  if (/access denied|outside active scope/i.test(message)) {
+  if (/access denied|outside (?:the )?active(?: pinned)? scope|scope violation|write denied/i.test(message)) {
     status = 403;
   } else if (/not found|missing on disk/i.test(message)) {
     status = 404;
   } else if (/already exists/i.test(message)) {
     status = 409;
   } else if (
-    /invalid|traversal|symlink|null byte|absolute|cannot be empty|missing value|unsupported|ambiguous|pdf-mcp/i.test(
+    /invalid|traversal|symlink|null byte|absolute|cannot be empty|missing value|unsupported|ambiguous|pdf-mcp|exceeds/i.test(
       message,
     )
   ) {
@@ -865,20 +830,22 @@ export function createPanelServer(opts: PanelServerOptions): PanelServerHandle {
     compileRoute("PUT", "/api/packs/:packId/notes", async ({ req, res, params }) => {
       const { kind, slug } = parsePackId(params.packId ?? "");
       assertPackExistsInManifest(vault, kind, slug);
-      const packId = makePackId(kind, slug);
       const body = UpsertNoteSchema.parse(await readJsonBody(req));
-
-      const subRel = normalizeNoteSubPath(body.relPath);
-      const notesDir = vault.categoryDir(kind, slug, "note");
-      fs.mkdirSync(notesDir, { recursive: true });
-      const targetAbs = resolveSafePath(notesDir, subRel);
-      writeFileAtomicSync(targetAbs, body.content);
-
-      const indexResult = indexer.indexPack(kind, slug);
-      const packRelPath = `notes/${subRel}`;
-      const asset = db.getAssetByPath(packId, packRelPath);
-      const noteSections = asset ? db.listNoteSectionsByAsset(asset.id) : [];
-      sendJson(res, 200, { asset, indexResult, noteSections });
+      const result = writeVaultNote({
+        vault,
+        db,
+        kind,
+        slug,
+        relPath: body.relPath,
+        content: body.content,
+        mode: "overwrite",
+        allowEmpty: true,
+      });
+      sendJson(res, 200, {
+        asset: result.asset,
+        indexResult: result.indexResult,
+        noteSections: result.noteSections,
+      });
     }),
 
     compileRoute("POST", "/api/assets/reclassify", async ({ req, res }) => {

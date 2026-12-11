@@ -17,6 +17,7 @@ import { QueryService } from "../src/mcp/query_service.js";
 import { MCP_SERVER_INSTRUCTIONS } from "../src/mcp/server.js";
 import { VaultDb } from "../src/storage/db.js";
 import { VaultManager } from "../src/vault/layout.js";
+import { MAX_PROJECT_NOTE_BYTES, normalizeNoteSubPath } from "../src/vault/notes_writer.js";
 
 const REPO_ROOT = path.resolve(import.meta.dirname, "..");
 const DIST_MCP_BIN = path.join(REPO_ROOT, "dist", "mcp-bin.js");
@@ -450,7 +451,7 @@ describe("anti-bloat primitives", () => {
   });
 });
 
-describe("QueryService scope isolation and 7 tools", () => {
+describe("QueryService scope isolation and 8 tools", () => {
   it("isolates projects and rejects cross-project or unmounted readSource refs", () => {
     const fixture = buildRichFixtureVault({ pdfCount: 3 });
     try {
@@ -499,6 +500,246 @@ describe("QueryService scope isolation and 7 tools", () => {
       });
       expect(packOverride.meta.scopeMode).toBe("pack");
       expect(packOverride.meta.resultCount).toBe(1);
+
+      const chipPackNarrow = qsA.lookupRegister({
+        peripheral: "SPI1",
+        register: "CR1",
+        packId: "chip:stm32f407",
+      });
+      expect(chipPackNarrow.meta.scopeMode).toBe("pack");
+      expect(chipPackNarrow.text).toContain("SPI1.CR1");
+
+      const otherWsDir = makeTempDir("mcp-other-ws-");
+      expect(() => qsA.getPlatformOverview({ project: "ble-tag" })).toThrow(/Scope violation/i);
+      expect(() => qsA.lookupSymbol({ query: "ble_tag_secret_init", project: "ble-tag" })).toThrow(
+        /Scope violation/i,
+      );
+      expect(() => qsA.lookupRegister({ peripheral: "RADIO", project: "ble-tag" })).toThrow(
+        /Scope violation/i,
+      );
+      expect(() => qsA.searchExamples({ project: "ble-tag" })).toThrow(/Scope violation/i);
+      expect(() =>
+        qsA.readSource({ ref: "project:ble-tag:notes/ble_keys.md", project: "ble-tag" }),
+      ).toThrow(/Scope violation/i);
+      expect(() => qsA.searchCode({ pattern: "ble_tag_secret_init", project: "ble-tag" })).toThrow(
+        /Scope violation/i,
+      );
+      expect(() => qsA.getBoardNotes({ project: "ble-tag" })).toThrow(/Scope violation/i);
+
+      expect(() => qsA.getPlatformOverview({ packId: "project:ble-tag" })).toThrow(
+        /Scope violation/i,
+      );
+      expect(() => qsA.getPlatformOverview({ packId: "chip:esp32s3" })).toThrow(/Scope violation/i);
+      expect(() => qsA.getPlatformOverview({ workspaceDir: otherWsDir })).toThrow(
+        /Scope violation/i,
+      );
+    } finally {
+      fixture.db.close();
+    }
+  });
+
+  it("supports save_project_note overwrite, heading append, and enforces all write red lines", () => {
+    const fixture = buildRichFixtureVault({ pdfCount: 2 });
+    try {
+      const qsDrone = new QueryService(fixture.vault, fixture.db, { project: "drone-fc" });
+
+      const firstWrite = qsDrone.saveProjectNote({
+        relPath: "pinout_extra.md",
+        content: "# Extra Pinout\n\n## Power\n\n5V BEC feeds LDO.\n",
+      });
+      expect(firstWrite.text).toContain("project:drone-fc:notes/pinout_extra.md");
+      expect(firstWrite.text).toContain("Mode: overwrite");
+
+      const afterFirst = qsDrone.getBoardNotes({ topic: "BEC" });
+      expect(afterFirst.meta.resultCount).toBe(1);
+      expect(afterFirst.text).toContain("5V BEC feeds LDO.");
+
+      qsDrone.saveProjectNote({
+        relPath: "notes/pinout_extra.md",
+        content: "# Extra Pinout\n\n## Telemetry\n\nUSART2 on PA2/PA3.\n",
+        mode: "overwrite",
+      });
+      expect(qsDrone.getBoardNotes({ topic: "BEC" }).meta.resultCount).toBe(0);
+      expect(qsDrone.getBoardNotes({ topic: "Telemetry" }).text).toContain("USART2 on PA2/PA3.");
+
+      const appended = qsDrone.saveProjectNote({
+        relPath: "./notes/pinout_extra.md",
+        content: "PA5 SCK, PA6 MISO, PA7 MOSI.",
+        mode: "append",
+        heading: "SPI1 Bus",
+      });
+      expect(appended.text).toContain("Mode: append");
+
+      const noteAbs = path.join(
+        fixture.vault.categoryDir("project", "drone-fc", "note"),
+        "pinout_extra.md",
+      );
+      const diskText = fs.readFileSync(noteAbs, "utf8");
+      expect(diskText).toContain("USART2 on PA2/PA3.\n\n## SPI1 Bus\n\nPA5 SCK, PA6 MISO, PA7 MOSI.");
+
+      const afterAppend = qsDrone.getBoardNotes({ topic: "SPI1 Bus" });
+      expect(afterAppend.text).toContain("PA5 SCK, PA6 MISO, PA7 MOSI.");
+
+      qsDrone.saveProjectNote({
+        relPath: "fresh_heading.md",
+        content: "Add 100nF decoupling capacitor on VDDA.",
+        mode: "append",
+        heading: "ADC Noise Fix",
+      });
+      const freshAbs = path.join(
+        fixture.vault.categoryDir("project", "drone-fc", "note"),
+        "fresh_heading.md",
+      );
+      expect(fs.readFileSync(freshAbs, "utf8")).toBe(
+        "## ADC Noise Fix\n\nAdd 100nF decoupling capacitor on VDDA.\n",
+      );
+      expect(qsDrone.getBoardNotes({ topic: "decoupling" }).text).toContain("ADC Noise Fix");
+
+      qsDrone.saveProjectNote({
+        relPath: "pin_table.csv",
+        content: "pin,signal\nPA5,SPI1_SCK\n",
+      });
+      expect(qsDrone.getBoardNotes({ topic: "SPI1_SCK" }).text).toContain("pin_table.csv");
+
+      expect(() =>
+        qsDrone.saveProjectNote({
+          project: "ble-tag",
+          relPath: "hijack.md",
+          content: "should fail",
+        }),
+      ).toThrow(/Scope violation/i);
+      expect(
+        fs.existsSync(path.join(fixture.vault.categoryDir("project", "ble-tag", "note"), "hijack.md")),
+      ).toBe(false);
+
+      const qsChip = new QueryService(fixture.vault, fixture.db, { packId: "chip:stm32f407" });
+      expect(() =>
+        qsChip.saveProjectNote({ relPath: "chip_hack.md", content: "shared write" }),
+      ).toThrow(/Write denied.*read-only/i);
+      expect(() =>
+        qsChip.saveProjectNote({
+          project: "drone-fc",
+          relPath: "chip_hack.md",
+          content: "switch project",
+        }),
+      ).toThrow(/Scope violation/i);
+
+      const qsComp = new QueryService(fixture.vault, fixture.db, { packId: "component:mpu6050" });
+      expect(() =>
+        qsComp.saveProjectNote({ relPath: "comp_hack.md", content: "shared write" }),
+      ).toThrow(/Write denied.*read-only/i);
+
+      const qsWs = new QueryService(fixture.vault, fixture.db, {
+        workspaceDir: fixture.wsDroneDir,
+      });
+      expect(() =>
+        qsWs.saveProjectNote({ project: "ble-tag", relPath: "bad.md", content: "x" }),
+      ).toThrow(/Scope violation/i);
+      const wsWrite = qsWs.saveProjectNote({
+        relPath: "ws_bringup.txt",
+        content: "Workspace note saved.\n",
+      });
+      expect(wsWrite.text).toContain("project:drone-fc:notes/ws_bringup.txt");
+
+      const qsProjPack = new QueryService(fixture.vault, fixture.db, {
+        packId: "project:drone-fc",
+      });
+      expect(() => qsProjPack.getPlatformOverview({ packId: "chip:stm32f407" })).toThrow(
+        /Scope violation/i,
+      );
+      expect(
+        qsProjPack.saveProjectNote({ relPath: "pack_only.md", content: "allowed\n" }).text,
+      ).toContain("project:drone-fc:notes/pack_only.md");
+
+      const qsUnscoped = new QueryService(fixture.vault, fixture.db);
+      expect(() =>
+        qsUnscoped.saveProjectNote({ relPath: "no_proj.md", content: "fail" }),
+      ).toThrow(/Write denied.*existing private project/i);
+      expect(() =>
+        qsUnscoped.saveProjectNote({
+          project: "phantom-board",
+          relPath: "no_proj.md",
+          content: "fail",
+        }),
+      ).toThrow(/not found/i);
+      expect(fs.existsSync(path.join(fixture.vaultDir, "projects", "phantom-board"))).toBe(false);
+
+      const qsGhostPack = new QueryService(fixture.vault, fixture.db, {
+        packId: "project:phantom-board",
+      });
+      expect(() =>
+        qsGhostPack.saveProjectNote({ relPath: "no_proj.md", content: "fail" }),
+      ).toThrow(/Write denied.*does not exist/i);
+      expect(fs.existsSync(path.join(fixture.vaultDir, "projects", "phantom-board"))).toBe(false);
+
+      const badPaths = [
+        "../sdk/evil.c",
+        "../sdk/evil.md",
+        "/etc/passwd",
+        "../../shared/chips/stm32f407/notes/x.md",
+        "notes/../../shared/chips/stm32f407/notes/x.md",
+        "C:\\evil.md",
+        "pinout.md\0.txt",
+        "",
+        "   ",
+        "notes/",
+      ];
+      for (const badPath of badPaths) {
+        expect(() => normalizeNoteSubPath(badPath)).toThrow();
+        expect(() =>
+          qsDrone.saveProjectNote({ relPath: badPath, content: "blocked" }),
+        ).toThrow();
+      }
+
+      for (const badExt of ["driver.c", "hack.sh", "reg.svd", "meta.json", "README", ".md"]) {
+        expect(() =>
+          qsDrone.saveProjectNote({ relPath: badExt, content: "blocked" }),
+        ).toThrow(/extension/i);
+      }
+
+      for (const emptyText of ["", "   \n\t  "]) {
+        expect(() =>
+          qsDrone.saveProjectNote({ relPath: "empty.md", content: emptyText }),
+        ).toThrow(/empty/i);
+      }
+
+      const outsideTarget = path.join(makeTempDir("mcp-symlink-target-"), "outside.md");
+      fs.writeFileSync(outsideTarget, "outside", "utf8");
+      const symlinkPath = path.join(
+        fixture.vault.categoryDir("project", "drone-fc", "note"),
+        "linked.md",
+      );
+      fs.symlinkSync(outsideTarget, symlinkPath);
+      expect(() =>
+        qsDrone.saveProjectNote({ relPath: "linked.md", content: "overwrite symlink" }),
+      ).toThrow(/symlink/i);
+      expect(fs.readFileSync(outsideTarget, "utf8")).toBe("outside");
+
+      const oversized = "x".repeat(MAX_PROJECT_NOTE_BYTES + 1);
+      expect(() =>
+        qsDrone.saveProjectNote({ relPath: "too_big.md", content: oversized }),
+      ).toThrow(/exceeds/i);
+      expect(
+        fs.existsSync(
+          path.join(fixture.vault.categoryDir("project", "drone-fc", "note"), "too_big.md"),
+        ),
+      ).toBe(false);
+
+      const nearLimit = "a".repeat(MAX_PROJECT_NOTE_BYTES - 10);
+      qsDrone.saveProjectNote({ relPath: "near_limit.txt", content: nearLimit });
+      expect(() =>
+        qsDrone.saveProjectNote({
+          relPath: "near_limit.txt",
+          content: "extra bytes pushing over limit",
+          mode: "append",
+        }),
+      ).toThrow(/exceeds/i);
+      expect(
+        fs.readFileSync(
+          path.join(fixture.vault.categoryDir("project", "drone-fc", "note"), "near_limit.txt"),
+          "utf8",
+        ),
+      ).toBe(nearLimit);
     } finally {
       fixture.db.close();
     }
@@ -675,7 +916,7 @@ describe("CLI entrypoints and live stdio MCP server integration", () => {
     }
   });
 
-  it("serves all 7 tools over live stdio JSON-RPC with lean schema footprint and strict scope", async () => {
+  it("serves all 8 tools over live stdio JSON-RPC with lean schema footprint and strict scope", async () => {
     ensureBuiltDist();
     const fixture = buildRichFixtureVault({ pdfCount: 3 });
     fixture.db.close();
@@ -701,6 +942,7 @@ describe("CLI entrypoints and live stdio MCP server integration", () => {
       expect(instructionsTokens).toBeLessThanOrEqual(250);
 
       const listed = await client.listTools();
+      expect(listed.tools).toHaveLength(8);
       const toolNames = listed.tools.map((t) => t.name).sort();
       expect(toolNames).toEqual([
         "get_board_notes",
@@ -708,13 +950,22 @@ describe("CLI entrypoints and live stdio MCP server integration", () => {
         "lookup_register",
         "lookup_symbol",
         "read_source",
+        "save_project_note",
         "search_code",
         "search_examples",
       ]);
 
+      const saveToolMeta = listed.tools.find((t) => t.name === "save_project_note");
+      expect(saveToolMeta?.annotations).toMatchObject({
+        readOnlyHint: false,
+        destructiveHint: false,
+        openWorldHint: false,
+      });
+
       const serializedToolsJson = JSON.stringify(listed.tools);
       const schemaTokenCount = estimateTokens(serializedToolsJson);
       expect(schemaTokenCount).toBeLessThan(1500);
+      expect(schemaTokenCount).toBeLessThan(1450);
 
       console.info(
         `[mcp-metrics] tools=${listed.tools.length} schemaChars=${serializedToolsJson.length} schemaTokens=${schemaTokenCount} instructionTokens=${instructionsTokens}`,
@@ -763,6 +1014,78 @@ describe("CLI entrypoints and live stdio MCP server integration", () => {
       });
       expect(deniedRes.isError).toBe(true);
       expect(getSingleTextContent(deniedRes)).toMatch(/access denied|outside active scope/i);
+
+      const saveOverwriteRes = await client.callTool({
+        name: "save_project_note",
+        arguments: {
+          relPath: "live_bringup.md",
+          content: "# Live Bringup\n\nInitial 3.3V rail verified.\n",
+          mode: "overwrite",
+        },
+      });
+      expect(saveOverwriteRes.isError).not.toBe(true);
+      expect(getSingleTextContent(saveOverwriteRes)).toContain(
+        "project:drone-fc:notes/live_bringup.md",
+      );
+
+      const saveAppendRes = await client.callTool({
+        name: "save_project_note",
+        arguments: {
+          relPath: "live_bringup.md",
+          content: "PA5 SCK, PA6 MISO, PA7 MOSI.",
+          mode: "append",
+          heading: "SPI1 Wiring",
+        },
+      });
+      expect(saveAppendRes.isError).not.toBe(true);
+      expect(getSingleTextContent(saveAppendRes)).toContain("Mode: append");
+
+      const liveNotesRes = await client.callTool({
+        name: "get_board_notes",
+        arguments: { topic: "SPI1 Wiring" },
+      });
+      expect(liveNotesRes.isError).not.toBe(true);
+      const liveNotesText = getSingleTextContent(liveNotesRes);
+      expect(liveNotesText).toContain("project:drone-fc");
+      expect(liveNotesText).toContain("PA5 SCK, PA6 MISO, PA7 MOSI.");
+
+      const crossProjectWriteRes = await client.callTool({
+        name: "save_project_note",
+        arguments: {
+          project: "ble-tag",
+          relPath: "pwn.md",
+          content: "cross-project write attempt",
+        },
+      });
+      expect(crossProjectWriteRes.isError).toBe(true);
+      expect(getSingleTextContent(crossProjectWriteRes)).toMatch(/Scope violation/i);
+
+      const crossProjectReadRes = await client.callTool({
+        name: "get_platform_overview",
+        arguments: { project: "ble-tag" },
+      });
+      expect(crossProjectReadRes.isError).toBe(true);
+      expect(getSingleTextContent(crossProjectReadRes)).toMatch(/Scope violation/i);
+
+      const traversalWriteRes = await client.callTool({
+        name: "save_project_note",
+        arguments: {
+          relPath: "../../shared/chips/stm32f407/notes/x.md",
+          content: "escape",
+        },
+      });
+      expect(traversalWriteRes.isError).toBe(true);
+      expect(getSingleTextContent(traversalWriteRes)).toMatch(/traversal/i);
+
+      const badExtWriteRes = await client.callTool({
+        name: "save_project_note",
+        arguments: {
+          relPath: "driver.c",
+          content: "int x;",
+        },
+      });
+      expect(badExtWriteRes.isError).toBe(true);
+      expect(getSingleTextContent(badExtWriteRes)).toMatch(/extension/i);
 
       expect(stderrChunks.join("")).toBe("");
     } finally {

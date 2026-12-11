@@ -14,6 +14,7 @@ export const MCP_SERVER_INSTRUCTIONS = [
   "4. Use search_examples for L2 example cards (no code) and get_board_notes for pinout/errata notes.",
   "5. Use search_code for regex/literal matches, then read_source (<packId>:<relPath> or symbol) for bounded line-numbered slices.",
   "6. For PDFs (datasheets, manuals, schematics, errata), pass absPath from get_platform_overview to pdf-mcp.",
+  "7. Shared packs are read-only; use save_project_note for pinouts/pitfalls in the active private project's notes/.",
 ].join("\n");
 
 export interface EmbeddedMcpServerOptions {
@@ -30,6 +31,12 @@ export interface ParsedMcpCliOptions {
 
 const READ_ONLY_ANNOTATIONS = {
   readOnlyHint: true,
+} as const;
+
+const WRITE_NOTE_ANNOTATIONS = {
+  readOnlyHint: false,
+  destructiveHint: false,
+  openWorldHint: false,
 } as const;
 
 export function createEmbeddedMcpServer(opts: EmbeddedMcpServerOptions): McpServer {
@@ -175,6 +182,26 @@ export function createEmbeddedMcpServer(opts: EmbeddedMcpServerOptions): McpServ
     },
     async (args) => {
       const res = queryService.getBoardNotes(args);
+      return { content: [{ type: "text", text: res.text }] };
+    },
+  );
+
+  server.registerTool(
+    "save_project_note",
+    {
+      description:
+        "Save or append a Markdown/CSV/TXT note inside the active private project's notes/ only (shared packs are read-only).",
+      inputSchema: {
+        relPath: z.string().min(1).describe("Path under notes/"),
+        content: z.string().min(1),
+        mode: z.enum(["overwrite", "append"]).optional(),
+        heading: z.string().optional(),
+        project: z.string().optional(),
+      },
+      annotations: WRITE_NOTE_ANNOTATIONS,
+    },
+    async (args) => {
+      const res = queryService.saveProjectNote(args);
       return { content: [{ type: "text", text: res.text }] };
     },
   );
