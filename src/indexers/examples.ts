@@ -1,0 +1,331 @@
+import fs from "node:fs";
+import path from "node:path";
+import { detectPeripheral } from "../ingest/classifier.js";
+import { UpsertExampleInput } from "../storage/db.js";
+
+const SOURCE_EXTENSIONS = new Set([".c", ".cpp", ".cc", ".cxx", ".h", ".hpp", ".hh"]);
+const C_ENTRY_FILES = new Set(["main.c", "main.cpp", "app_main.c", "app_main.cpp"]);
+const PROJECT_MARKER_FILES = new Set([
+  "readme.md",
+  "readme.txt",
+  "readme",
+  "cmakelists.txt",
+  "makefile",
+  "prj.conf",
+  ...C_ENTRY_FILES,
+]);
+const IGNORED_SUBDIRS = new Set(["__macosx", ".git", "node_modules", "debug", "release", "build"]);
+
+const DRIVER_CALL_PATTERNS: readonly RegExp[] = [
+  /\b(HAL_[A-Z0-9]+_[A-Za-z0-9_]+)\s*\(/g,
+  /\b(LL_[A-Z0-9]+_[A-Za-z0-9_]+)\s*\(/g,
+  /\b((?:spi|i2c|uart|usart|lpuart|adc|dac|gpio|tim|pwm|ledc|rmt|twai|can|fdcan|usb|eth|sdmmc|qspi|ospi|i2s|sai|rtc|dma|wifi|ble|esp|nrfx?|nrf_drv)_[a-zA-Z0-9_]+)\s*\(/g,
+];
+
+const TAG_RULES: readonly { tag: string; pattern: RegExp }[] = [
+  { tag: "DMA", pattern: /(?:^|[^a-z0-9])DMA(?:[^a-z0-9]|$)|_DMA\b|\bdma_/i },
+  { tag: "IT", pattern: /_IT\b|\b(?:IRQ|ISR|EXTI|interrupt)\b/i },
+  { tag: "Polling", pattern: /\b(?:polling|HAL_MAX_DELAY)\b/i },
+  { tag: "RTOS", pattern: /\b(?:FreeRTOS|xTaskCreate|vTaskDelay|osThread|Zephyr|k_thread)\b/i },
+  {
+    tag: "LowPower",
+    pattern: /\b(?:low[_\s-]?power|stop[_\s-]?mode|standby|deep[_\s-]?sleep|light[_\s-]?sleep|PWR_Enter)\b/i,
+  },
+];
+
+function toPosix(p: string): string {
+  return p.replace(/\\/g, "/");
+}
+
+function collectFilesRecursive(dir: string): string[] {
+  const out: string[] = [];
+  const stack: string[] = [dir];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    if (!current) {
+      continue;
+    }
+    const entries = fs.readdirSync(current, { withFileTypes: true });
+    for (const entry of entries) {
+      if (entry.isSymbolicLink()) {
+        continue;
+      }
+      if (entry.isDirectory()) {
+        if (!IGNORED_SUBDIRS.has(entry.name.toLowerCase())) {
+          stack.push(path.join(current, entry.name));
+        }
+      } else if (entry.isFile()) {
+        out.push(path.join(current, entry.name));
+      }
+    }
+  }
+  out.sort();
+  return out;
+}
+
+function isExampleProjectDir(dir: string): boolean {
+  const entries = fs.readdirSync(dir, { withFileTypes: true });
+  for (const entry of entries) {
+    if (entry.isFile()) {
+      const lower = entry.name.toLowerCase();
+      if (
+        PROJECT_MARKER_FILES.has(lower) ||
+        lower.endsWith(".ioc") ||
+        lower.endsWith(".uvprojx") ||
+        lower.endsWith(".uvproj")
+      ) {
+        return true;
+      }
+    } else if (entry.isDirectory() && /^(src|inc|main)$/i.test(entry.name)) {
+      const subDir = path.join(dir, entry.name);
+      const subEntries = fs.readdirSync(subDir, { withFileTypes: true });
+      if (subEntries.some((s) => s.isFile() && C_ENTRY_FILES.has(s.name.toLowerCase()))) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function extractReadmeParagraph(readmeText: string): string | null {
+  const lines = readmeText.replace(/\r\n/g, "\n").split("\n");
+  const paragraph: string[] = [];
+  let inFence = false;
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (/^(`{3,}|~{3,})/.test(line)) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) {
+      continue;
+    }
+    if (!line) {
+      if (paragraph.length > 0) {
+        break;
+      }
+      continue;
+    }
+    if (
+      line.startsWith("#") ||
+      line.startsWith("<!--") ||
+      line.startsWith("[![") ||
+      /^[-=*]{3,}$/.test(line)
+    ) {
+      if (paragraph.length > 0) {
+        break;
+      }
+      continue;
+    }
+    paragraph.push(line);
+  }
+
+  if (paragraph.length === 0) {
+    return null;
+  }
+  const joined = paragraph.join(" ").replace(/\s+/g, " ").trim();
+  return joined.length > 280 ? `${joined.slice(0, 277)}...` : joined;
+}
+
+function extractTopCComment(cText: string): string | null {
+  const blockRegex = /\/\*[\s\S]*?\*\//g;
+  let match: RegExpExecArray | null;
+  while ((match = blockRegex.exec(cText)) !== null) {
+    const block = match[0];
+    if (/copyright|spdx|license|all rights reserved/i.test(block) && !/@brief/i.test(block)) {
+      continue;
+    }
+    const cleaned = block
+      .split("\n")
+      .map((line) =>
+        line
+          .trim()
+          .replace(/^\/\*\*?/, "")
+          .replace(/\*\/$/, "")
+          .replace(/^\*+\s?/, "")
+          .replace(/^[@\\]brief\s+/i, "")
+          .trim(),
+      )
+      .filter((l) => l.length > 0 && !/^[*=-]+$/.test(l) && !/^@(?:file|author|date|version)\b/i.test(l))
+      .join(" ")
+      .replace(/\s+/g, " ")
+      .trim();
+
+    if (cleaned.length > 0) {
+      return cleaned.length > 280 ? `${cleaned.slice(0, 277)}...` : cleaned;
+    }
+  }
+  return null;
+}
+
+function detectDriverCalls(texts: readonly string[]): string[] {
+  const calls = new Set<string>();
+  for (const text of texts) {
+    for (const pattern of DRIVER_CALL_PATTERNS) {
+      pattern.lastIndex = 0;
+      let match: RegExpExecArray | null;
+      while ((match = pattern.exec(text)) !== null) {
+        const fnName = match[1];
+        if (fnName) {
+          calls.add(fnName);
+        }
+        if (calls.size >= 12) {
+          return Array.from(calls);
+        }
+      }
+    }
+  }
+  return Array.from(calls);
+}
+
+function sortKeyFiles(relFiles: readonly string[]): string[] {
+  const score = (rel: string): number => {
+    const base = path.posix.basename(rel).toLowerCase();
+    if (base.startsWith("readme")) return 0;
+    if (C_ENTRY_FILES.has(base)) return 1;
+    if (base.endsWith(".c") || base.endsWith(".cpp")) return 2;
+    if (base.endsWith(".h") || base.endsWith(".hpp")) return 3;
+    return 4;
+  };
+  return [...relFiles]
+    .sort((a, b) => score(a) - score(b) || a.localeCompare(b))
+    .slice(0, 15);
+}
+
+function buildExampleEntry(
+  packId: string,
+  name: string,
+  relDir: string,
+  baseDir: string,
+  absFiles: readonly string[],
+): UpsertExampleInput {
+  const relFiles = absFiles.map((abs) => toPosix(path.relative(baseDir, abs)));
+  const keyFiles = sortKeyFiles(relFiles);
+
+  let readmeSummary: string | null = null;
+  let mainCommentSummary: string | null = null;
+  const sourceTexts: string[] = [];
+
+  for (const abs of absFiles) {
+    const base = path.basename(abs).toLowerCase();
+    const ext = path.extname(base);
+    if (base.startsWith("readme")) {
+      const text = fs.readFileSync(abs, "utf8");
+      readmeSummary ??= extractReadmeParagraph(text);
+    } else if (SOURCE_EXTENSIONS.has(ext)) {
+      const text = fs.readFileSync(abs, "utf8");
+      sourceTexts.push(text);
+      if (C_ENTRY_FILES.has(base)) {
+        mainCommentSummary ??= extractTopCComment(text);
+      }
+    }
+  }
+
+  const calls = detectDriverCalls(sourceTexts);
+  const prose = readmeSummary ?? mainCommentSummary ?? `${name} example (${keyFiles.join(", ")})`;
+  const callSuffix = calls.length > 0 ? ` Calls: ${calls.slice(0, 6).join(", ")}.` : "";
+  const summary = `${prose}${callSuffix}`.trim();
+
+  const combinedContext = `${relDir} ${name} ${prose} ${calls.join(" ")} ${sourceTexts.join("\n")}`;
+  const peripheral = detectPeripheral(relDir, `${name} ${calls.join(" ")} ${prose}`);
+
+  const tags = new Set<string>();
+  if (peripheral) {
+    tags.add(peripheral);
+  }
+  for (const rule of TAG_RULES) {
+    if (rule.pattern.test(combinedContext)) {
+      tags.add(rule.tag);
+    }
+  }
+
+  return {
+    packId,
+    name,
+    relDir,
+    peripheral,
+    summary,
+    keyFiles,
+    tags: Array.from(tags),
+  };
+}
+
+export function scanExamples(examplesRootDir: string, packId: string): UpsertExampleInput[] {
+  const resolvedRoot = path.resolve(examplesRootDir);
+  if (!fs.existsSync(resolvedRoot) || !fs.statSync(resolvedRoot).isDirectory()) {
+    return [];
+  }
+
+  const results: UpsertExampleInput[] = [];
+  const rootEntries = fs.readdirSync(resolvedRoot, { withFileTypes: true });
+  const directFiles = rootEntries
+    .filter((e) => e.isFile() && !e.name.startsWith("."))
+    .map((e) => path.join(resolvedRoot, e.name))
+    .sort();
+
+  if (directFiles.length > 0) {
+    const mainFiles = directFiles.filter((abs) => {
+      const ext = path.extname(abs).toLowerCase();
+      if (ext !== ".c" && ext !== ".cpp") {
+        return false;
+      }
+      const txt = fs.readFileSync(abs, "utf8");
+      return /\b(?:int\s+main|void\s+app_main)\s*\(/.test(txt);
+    });
+
+    const hasEntryFileName = directFiles.some((abs) =>
+      C_ENTRY_FILES.has(path.basename(abs).toLowerCase()),
+    );
+
+    if (mainFiles.length >= 2 && !hasEntryFileName) {
+      for (const mainFile of mainFiles) {
+        const rel = toPosix(path.relative(resolvedRoot, mainFile));
+        const name = path.basename(mainFile, path.extname(mainFile));
+        results.push(buildExampleEntry(packId, name, rel, resolvedRoot, [mainFile]));
+      }
+    } else {
+      results.push(buildExampleEntry(packId, "examples", ".", resolvedRoot, directFiles));
+    }
+  }
+
+  const walkDir = (dir: string): void => {
+    const entries = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) =>
+      a.name.localeCompare(b.name),
+    );
+    const subDirs = entries.filter(
+      (e) =>
+        e.isDirectory() &&
+        !e.isSymbolicLink() &&
+        !IGNORED_SUBDIRS.has(e.name.toLowerCase()),
+    );
+
+    if (dir !== resolvedRoot && isExampleProjectDir(dir)) {
+      const files = collectFilesRecursive(dir);
+      if (files.length > 0) {
+        const relDir = toPosix(path.relative(resolvedRoot, dir));
+        results.push(buildExampleEntry(packId, path.basename(dir), relDir, dir, files));
+      }
+      return;
+    }
+
+    if (dir !== resolvedRoot) {
+      const hasDirectSources = entries.some(
+        (e) => e.isFile() && SOURCE_EXTENSIONS.has(path.extname(e.name).toLowerCase()),
+      );
+      if (hasDirectSources && subDirs.length === 0) {
+        const files = collectFilesRecursive(dir);
+        const relDir = toPosix(path.relative(resolvedRoot, dir));
+        results.push(buildExampleEntry(packId, path.basename(dir), relDir, dir, files));
+        return;
+      }
+    }
+
+    for (const sub of subDirs) {
+      walkDir(path.join(dir, sub.name));
+    }
+  };
+
+  walkDir(resolvedRoot);
+  return results;
+}
