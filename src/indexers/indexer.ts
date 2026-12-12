@@ -18,6 +18,7 @@ import { VaultDb } from "../storage/db.js";
 import { readConfirmed } from "../vault/confirmed.js";
 import { VaultManager } from "../vault/layout.js";
 import { parseCSymbols } from "./c_parser.js";
+import type { CodeRef } from "./code_refs.js";
 import { scanExamples } from "./examples.js";
 import { parseNoteSections } from "./notes.js";
 import { parseSvdRegisters } from "./svd_parser.js";
@@ -285,6 +286,7 @@ export class VaultIndexer {
 
       const existingExampleCount = this.db.countExamplesForPack(packId);
       const needsCodeFtsBackfill = !this.db.hasAnyCodeFts([packId]);
+      const missingRefs = this.db.missingRefFiles(packId);
 
       let hasExampleCandidates = false;
       let exampleCategoryTouched =
@@ -304,9 +306,11 @@ export class VaultIndexer {
           opts?.pdfSubtypeOverrides?.[candidate.relPath] ??
           opts?.pdfSubtypeOverrides?.[candidate.subRel];
         const isCodeCategory = candidate.category === "sdk" || candidate.category === "example";
+        const needsRefs = existing && missingRefs.has(existing.id);
 
         if (
           !opts?.force &&
+          !needsRefs &&
           !opts?.importedPaths?.has(candidate.relPath) &&
           existing &&
           existing.category === candidate.category &&
@@ -341,6 +345,7 @@ export class VaultIndexer {
 
         if (
           !opts?.force &&
+          !needsRefs &&
           existing &&
           existing.category === candidate.category &&
           existing.absPath === candidate.absPath &&
@@ -409,6 +414,7 @@ export class VaultIndexer {
 
         try {
           if (isCodeCategory) {
+            const refs: CodeRef[] = [];
             const shouldParseC = C_PARSE_EXTENSIONS.has(ext);
             const canIndexCodeFts = sizeBytes <= MAX_CODE_FTS_FILE_BYTES;
             if (shouldParseC || canIndexCodeFts) {
@@ -423,8 +429,8 @@ export class VaultIndexer {
                 this.db.deleteCodeContentForAsset(asset.id);
               }
 
-              if (shouldParseC) {
-                const symbols = parseCSymbols(text, candidate.relPath);
+              if (shouldParseC && !isBinary) {
+                const symbols = parseCSymbols(text, candidate.relPath, refs);
                 symbolsIndexed += this.db.replaceSymbolsForAsset(asset.id, packId, symbols);
               } else if (existing) {
                 this.db.replaceSymbolsForAsset(asset.id, packId, []);
@@ -433,6 +439,7 @@ export class VaultIndexer {
               this.db.deleteCodeContentForAsset(asset.id);
               this.db.replaceSymbolsForAsset(asset.id, packId, []);
             }
+            this.db.replaceCodeRefs(asset.id, packId, refs);
           } else if (candidate.category === "svd") {
             if (SVD_EXTENSIONS.has(ext)) {
               const text = (buf ?? fs.readFileSync(candidate.absPath)).toString("utf8");
@@ -492,10 +499,11 @@ export class VaultIndexer {
         }
 
         const scannedExamplesByDir = new Map<string, ReturnType<typeof scanExamples>[number]>();
+        const exampleDirs = new Map<string, string>();
         for (const [rootIdx, exRoot] of exampleRoots.entries()) {
-          for (const ex of scanExamples(exRoot, packId)) {
-            const relDir =
-              rootIdx === 0 ? ex.relDir : `local/${rootIdx - 1}/${ex.relDir}`;
+          const scopedDir = (dir: string) => rootIdx === 0 ? dir : `local/${rootIdx - 1}/${dir}`;
+          for (const ex of scanExamples(exRoot, packId, (abs, dir) => exampleDirs.set(abs, scopedDir(dir)))) {
+            const relDir = scopedDir(ex.relDir);
             if (!scannedExamplesByDir.has(relDir)) {
               scannedExamplesByDir.set(relDir, { ...ex, relDir });
             }
@@ -507,6 +515,7 @@ export class VaultIndexer {
           this.db.upsertExample(ex);
         }
         examplesIndexed = scannedExamplesByDir.size;
+        this.db.syncExampleRefs(packId, exampleDirs);
       }
       this.db.syncConfirmed(packId, readConfirmed(packRoot));
     });

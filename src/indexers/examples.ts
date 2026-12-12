@@ -287,13 +287,19 @@ function buildExampleEntry(
   };
 }
 
-export function scanExamples(examplesRootDir: string, packId: string): UpsertExampleInput[] {
+export function scanExamples(
+  examplesRootDir: string, packId: string, onFile?: (abs: string, relDir: string) => void,
+): UpsertExampleInput[] {
   const resolvedRoot = path.resolve(examplesRootDir);
   if (!fs.existsSync(resolvedRoot) || !fs.statSync(resolvedRoot).isDirectory()) {
     return [];
   }
 
   const results: UpsertExampleInput[] = [];
+  function add(name: string, relDir: string, dir: string, files: string[]) {
+    results.push(buildExampleEntry(packId, name, relDir, dir, files));
+    if (onFile) for (const file of files) onFile(file, relDir);
+  }
   const rootEntries = fs.readdirSync(resolvedRoot, { withFileTypes: true });
   const directFiles = rootEntries
     .filter((e) => e.isFile() && !e.name.startsWith("."))
@@ -318,10 +324,10 @@ export function scanExamples(examplesRootDir: string, packId: string): UpsertExa
       for (const mainFile of mainFiles) {
         const rel = toPosix(path.relative(resolvedRoot, mainFile));
         const name = path.basename(mainFile, path.extname(mainFile));
-        results.push(buildExampleEntry(packId, name, rel, resolvedRoot, [mainFile]));
+        add(name, rel, resolvedRoot, [mainFile]);
       }
     } else {
-      results.push(buildExampleEntry(packId, "examples", ".", resolvedRoot, directFiles));
+      add("examples", ".", resolvedRoot, directFiles);
     }
   }
 
@@ -340,7 +346,7 @@ export function scanExamples(examplesRootDir: string, packId: string): UpsertExa
       const files = collectFilesRecursive(dir);
       if (files.length > 0) {
         const relDir = toPosix(path.relative(resolvedRoot, dir));
-        results.push(buildExampleEntry(packId, path.basename(dir), relDir, dir, files));
+        add(path.basename(dir), relDir, dir, files);
       }
       return;
     }
@@ -352,7 +358,7 @@ export function scanExamples(examplesRootDir: string, packId: string): UpsertExa
       if (hasDirectSources && subDirs.length === 0) {
         const files = collectFilesRecursive(dir);
         const relDir = toPosix(path.relative(resolvedRoot, dir));
-        results.push(buildExampleEntry(packId, path.basename(dir), relDir, dir, files));
+        add(path.basename(dir), relDir, dir, files);
         return;
       }
     }

@@ -1,6 +1,7 @@
 import { SymbolKind } from "../domain/types.js";
 import { detectPeripheral } from "../ingest/classifier.js";
 import { SymbolInput } from "../storage/db.js";
+import { CodeRef, collectBodyRefs } from "./code_refs.js";
 
 const MAX_BODY_PREVIEW_LINES = 30;
 const CONTROL_KEYWORDS = new Set([
@@ -289,7 +290,7 @@ function isIncludeGuardMacro(
   return lastIfndefName === name;
 }
 
-export function parseCSymbols(content: string, relPath: string): SymbolInput[] {
+export function parseCSymbols(content: string, relPath: string, refs?: CodeRef[]): SymbolInput[] {
   const src = content.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
   if (src.trim().length === 0) {
     return [];
@@ -307,6 +308,7 @@ export function parseCSymbols(content: string, relPath: string): SymbolInput[] {
   let stmtStart = -1;
   let parenDepth = 0;
   let braceDepth = 0;
+  let bodyStart = -1;
   let transparentBraceDepths: number[] = [];
   let sawTopEquals = false;
   let sawTypeBraceBlock = false;
@@ -530,6 +532,7 @@ export function parseCSymbols(content: string, relPath: string): SymbolInput[] {
 
     if (ch === "{") {
       if (braceDepth === 0 && stmtStart !== -1) {
+        bodyStart = i;
         const cleanPrefix = stripCommentsAndNormalize(src.slice(stmtStart, i));
         if (/^(?:extern\s+"C"|namespace\b)/i.test(cleanPrefix)) {
           transparentBraceDepths.push(0);
@@ -552,13 +555,10 @@ export function parseCSymbols(content: string, relPath: string): SymbolInput[] {
         braceDepth -= 1;
         if (braceDepth === 0 && stmtStart !== -1 && !sawTypeBraceBlock) {
           if (!sawTopEquals) {
-            const rawDecl = src.slice(stmtStart, i + 1);
-            const openBracePos = rawDecl.indexOf("{");
-            const cleanHeader = stripCommentsAndNormalize(
-              openBracePos === -1 ? rawDecl : rawDecl.slice(0, openBracePos),
-            );
+            const cleanHeader = stripCommentsAndNormalize(src.slice(stmtStart, bodyStart));
             const fnName = extractFunctionName(cleanHeader);
             if (fnName) {
+              if (refs) collectBodyRefs(src.slice(bodyStart, i + 1), lineAt(lineStarts, bodyStart), fnName, relPath, refs);
               const startLine = lineAt(lineStarts, stmtStart);
               const endLine = lineAt(lineStarts, i);
               const docComment = takePendingDoc(startLine);

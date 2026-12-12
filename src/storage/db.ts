@@ -21,8 +21,44 @@ import {
 } from "../domain/types.js";
 
 import { ConfirmedFiles, ConfirmedValues, fileKey, MetadataFilter, metadataKeys } from "../vault/confirmed.js";
+import type { CodeRef } from "../indexers/code_refs.js";
 
-const CURRENT_SCHEMA_VERSION = 3;
+export interface RefScope {
+  packIds: PackId[];
+  metadata?: MetadataFilter;
+}
+
+export interface SourceRef extends CodeRef {
+  packId: PackId;
+  assetId: number;
+  relPath: string;
+  exampleDir: string | null;
+  sdk: string;
+  version: string;
+}
+
+const CURRENT_SCHEMA_VERSION = 4;
+
+const MIGRATION_V4_SQL = `
+CREATE TABLE IF NOT EXISTS code_ref_files (
+  asset_id INTEGER PRIMARY KEY REFERENCES assets(id) ON DELETE CASCADE,
+  example_dir TEXT
+);
+CREATE TABLE IF NOT EXISTS code_refs (
+  asset_id INTEGER NOT NULL REFERENCES code_ref_files(asset_id) ON DELETE CASCADE,
+  pack_id TEXT NOT NULL,
+  line INTEGER NOT NULL,
+  kind TEXT NOT NULL,
+  target TEXT NOT NULL,
+  peripheral TEXT NOT NULL,
+  owner TEXT NOT NULL,
+  PRIMARY KEY(asset_id, line, kind, target, peripheral, owner)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_refs_target ON code_refs(pack_id, target, kind);
+CREATE INDEX IF NOT EXISTS idx_refs_owner ON code_refs(pack_id, owner, kind);
+CREATE INDEX IF NOT EXISTS idx_refs_peripheral ON code_refs(pack_id, peripheral, kind);
+CREATE INDEX IF NOT EXISTS idx_ref_examples ON code_ref_files(example_dir);
+`;
 
 const MIGRATION_V1_SQL = `
 CREATE TABLE IF NOT EXISTS assets (
@@ -513,6 +549,7 @@ export class VaultDb {
           sdk TEXT NOT NULL, version TEXT NOT NULL
         )`);
       }
+      if (currentVersion < 4) this.db.exec(MIGRATION_V4_SQL);
       this.db
         .prepare(
           "INSERT INTO schema_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -866,6 +903,67 @@ export class VaultDb {
       "SELECT * FROM note_sections WHERE asset_id = ? ORDER BY start_line ASC, id ASC LIMIT ?",
     ).all(assetId, safeLimit);
     return rows.map((row) => decodeNoteSectionRow(row));
+  }
+
+  // Files with no references still get a marker, so an incremental index only backfills once.
+  missingRefFiles(packId: PackId): Set<number> {
+    const rows = this.prepare(`SELECT a.id FROM assets a LEFT JOIN code_ref_files f ON f.asset_id = a.id
+      WHERE a.pack_id = ? AND a.category IN ('sdk','example') AND f.asset_id IS NULL`).all(packId);
+    return new Set(rows.map(row => row.id as number));
+  }
+
+  replaceCodeRefs(assetId: number, packId: PackId, refs: CodeRef[]): void {
+    this.runInTransaction(() => {
+      this.prepare("INSERT OR IGNORE INTO code_ref_files(asset_id) VALUES (?)").run(assetId);
+      this.prepare("DELETE FROM code_refs WHERE asset_id = ?").run(assetId);
+      const put = this.prepare(`INSERT OR IGNORE INTO code_refs(asset_id, pack_id, line, kind, target, peripheral, owner)
+        VALUES (?, ?, ?, ?, ?, ?, ?)`);
+      for (const ref of refs) put.run(assetId, packId, ref.line, ref.kind, ref.target, ref.peripheral, ref.owner);
+    });
+  }
+
+  syncExampleRefs(packId: PackId, dirs: Map<string, string>): void {
+    const rows = this.prepare("SELECT id, abs_path FROM assets WHERE pack_id = ? AND category = 'example'").all(packId);
+    const update = this.prepare("UPDATE code_ref_files SET example_dir = ? WHERE asset_id = ?");
+    for (const row of rows) update.run(dirs.get(row.abs_path as string) ?? null, row.id);
+  }
+
+  findCodeRefs(scope: RefScope, match: {
+    target?: string; owner?: string; peripheral?: string; kind?: CodeRef["kind"];
+    exampleDir?: string; exampleOnly?: boolean; assetId?: number;
+  }): SourceRef[] {
+    const filter = packFilterClause("r.pack_id", scope.packIds, scope.metadata);
+    if (!filter) return [];
+    const where = [filter.clause];
+    const params = filter.params;
+    for (const key of ["target", "owner", "peripheral", "kind"] as const) {
+      if (match[key] !== undefined) {
+        where.push(`r.${key} = ?`);
+        params.push(match[key]);
+      }
+    }
+    if (match.assetId !== undefined) {
+      where.push("r.asset_id = ?");
+      params.push(match.assetId);
+    }
+    if (match.exampleOnly) where.push("f.example_dir IS NOT NULL");
+    if (match.exampleDir !== undefined) {
+      where.push("f.example_dir = ?");
+      params.push(match.exampleDir);
+    }
+    const rows = this.prepare(`SELECT r.*, a.rel_path, f.example_dir, m.sdk, m.version FROM code_refs r
+      JOIN assets a ON a.id = r.asset_id AND a.pack_id = r.pack_id
+      JOIN code_ref_files f ON f.asset_id = r.asset_id
+      LEFT JOIN confirmed_metadata m ON m.asset_id = r.asset_id
+      WHERE ${where.join(" AND ")}
+      ORDER BY f.example_dir IS NULL, r.pack_id, a.rel_path, r.line, r.target, r.owner
+      LIMIT 100`).all(...params);
+    return rows.map(r => ({
+      packId: r.pack_id as PackId, assetId: r.asset_id as number, relPath: r.rel_path as string,
+      line: r.line as number, kind: r.kind as CodeRef["kind"], target: r.target as string,
+      owner: r.owner as string, peripheral: r.peripheral as string, exampleDir: r.example_dir as string | null,
+      sdk: (r.sdk as string) ?? "", version: (r.version as string) ?? "",
+    }));
   }
 
   replaceSymbolsForAsset(assetId: number, packId: string, symbols: SymbolInput[]): number {
