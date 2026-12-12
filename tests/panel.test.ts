@@ -2,6 +2,7 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import zlib from "node:zlib";
 import { strToU8, zipSync } from "fflate";
 import { afterEach, describe, expect, it } from "vitest";
@@ -663,6 +664,30 @@ describe("Panel HTTP server and REST API integration", () => {
 
     db.checkFtsIntegrity();
   });
+
+  it("serves reads and queues writes while the indexing thread waits for a writer", async () => {
+    const { vault, baseUrl, db } = await startTestServer();
+    vault.createSharedPack({ kind: "chip", slug: "busy", name: "Demo" });
+    fs.writeFileSync(path.join(vault.categoryDir("chip", "busy", "sdk"), "busy.c"), "void WorkerProbe(void) {}");
+    const lock = new DatabaseSync(vault.dbPath);
+    lock.exec("BEGIN IMMEDIATE");
+    const index = () => fetchJson<{ totalIndexedAssets: number }>(baseUrl + "/api/index", { method: "POST", body: "{}" });
+    const first = index();
+    const second = index();
+    try {
+      const status = async () => (await fetchJson<{ active: string; queued: number }>(baseUrl + "/api/index/status")).data;
+      await expect.poll(status, { timeout: 3000 }).toMatchObject({ active: "index", queued: 1 });
+      const overview = await fetchJson<{ stats: { assets: number } }>(baseUrl + "/api/overview");
+      expect(overview.data.stats.assets).toBe(0);
+      expect((await status()).active).toBe("index");
+    } finally {
+      lock.exec("ROLLBACK");
+      lock.close();
+    }
+    const results = await Promise.all([first, second]);
+    expect(results.map(item => item.data.totalIndexedAssets).sort()).toEqual([0, 1]);
+    expect(db.findSymbolsExact({name:"WorkerProbe"})).toHaveLength(1);
+  }, 15000);
 
   it("starts and closes cleanly via startPanelServer on localhost ephemeral port", async () => {
     const vaultDir = makeTempDir("panel-start-helper-");

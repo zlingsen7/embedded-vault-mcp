@@ -22,13 +22,9 @@ import {
   makePackId,
   parsePackId,
 } from "../domain/types.js";
-import { VaultIndexer } from "../indexers/indexer.js";
+import { IndexJobs } from "./index_jobs.js";
 import { ImportConflictError } from "../ingest/import_plan.js";
-import {
-  IngestionManager,
-  deleteVaultAsset,
-  reclassifyVaultAsset,
-} from "../ingest/pipeline.js";
+import { IngestionManager } from "../ingest/pipeline.js";
 import { estimateTokens } from "../mcp/anti_bloat.js";
 import { ConfirmationSchema } from "../vault/confirmed.js";
 import { QueryResult, QueryService } from "../mcp/query_service.js";
@@ -44,12 +40,10 @@ import { VaultDb } from "../storage/db.js";
 import {
   ConflictStrategySchema,
   exportVaultBundle,
-  importVaultBundle,
   inspectVaultBundle,
   isVaultBundleZip,
 } from "../vault/bundle.js";
 import { VaultManager, buildWorkspaceLinkConfig, resolveSafePath } from "../vault/layout.js";
-import { writeVaultNote } from "../vault/notes_writer.js";
 
 const DEFAULT_JSON_BODY_LIMIT = 4 * 1024 * 1024;
 const MAX_UPLOAD_BODY_LIMIT = 128 * 1024 * 1024;
@@ -641,7 +635,7 @@ function matchRoute(
 export function createPanelServer(opts: PanelServerOptions): PanelServerHandle {
   const { vault, db } = opts;
   const publicDir = path.resolve(opts.publicDir ?? DEFAULT_PUBLIC_DIR);
-  const indexer = new VaultIndexer(vault, db);
+  const jobs = new IndexJobs(vault.vaultDir);
   const ingestion = new IngestionManager(vault, db);
   const pdf = new LocalPdfSessions();
   const queryService = new QueryService(vault, db, undefined, pdf);
@@ -790,7 +784,7 @@ export function createPanelServer(opts: PanelServerOptions): PanelServerHandle {
     compileRoute("POST", "/api/projects", async ({ req, res }) => {
       const body = CreateProjectSchema.parse(await readJsonBody(req));
       const project = vault.createProject(body);
-      const indexResult = indexer.indexPack("project", project.slug);
+      const indexResult = await jobs.run({ op: "index", packId: makePackId("project", project.slug) });
       sendJson(res, 201, { project, indexResult });
     }),
 
@@ -800,7 +794,7 @@ export function createPanelServer(opts: PanelServerOptions): PanelServerHandle {
       const project = vault.updateProject({ slug, ...body });
       const needsReindex =
         body.localAssets !== undefined || body.workspacePath !== undefined;
-      const indexResult = needsReindex ? indexer.indexPack("project", slug) : undefined;
+      const indexResult = needsReindex ? await jobs.run({ op: "index", packId: makePackId("project", slug) }) : undefined;
       sendJson(res, 200, {
         project,
         ...(indexResult ? { indexResult } : {}),
@@ -830,7 +824,7 @@ export function createPanelServer(opts: PanelServerOptions): PanelServerHandle {
         ...(workspaceDir ? { workspaceDir } : {}),
         ...(body.direction ? { direction: body.direction } : {}),
       });
-      const indexResult = indexer.indexPack("project", slug);
+      const indexResult = await jobs.run({ op: "index", packId: makePackId("project", slug) });
       const configPath = project.workspacePath
         ? path.join(project.workspacePath, ".embedded-mcp.yaml")
         : null;
@@ -913,12 +907,7 @@ export function createPanelServer(opts: PanelServerOptions): PanelServerHandle {
         throw new HttpError(404, `Staged bundle "${body.bundleId}" not found`);
       }
 
-      const zipBuffer = fs.readFileSync(stagedPath);
-      const result = await importVaultBundle(zipBuffer, vault, db, {
-        conflictStrategy: body.conflictStrategy,
-        selectedPackIds: body.selectedPackIds,
-      });
-      fs.rmSync(stagedPath, { force: true });
+      const result = await jobs.run({ op: "bundle", id: body.bundleId, options: body });
       sendJson(res, 200, result);
     }),
 
@@ -957,25 +946,25 @@ export function createPanelServer(opts: PanelServerOptions): PanelServerHandle {
         }
       }
 
-      const batch = await ingestion.stageFiles(inputs);
+      const batch = await jobs.run({ op: "upload", files: inputs });
       sendJson(res, 200, batch);
     }),
 
     compileRoute("POST", "/api/ingest/stage-path", async ({ req, res }) => {
       const body = StagePathSchema.parse(await readJsonBody(req));
-      const batch = await ingestion.stageLocalPath(body.localPath);
+      const batch = await jobs.run({ op: "stage", path: body.localPath });
       sendJson(res, 200, batch);
     }),
 
     compileRoute("POST", "/api/ingest/batches/:batchId/preview", async ({ req, res, params }) => {
       const body = CommitBatchSchema.parse(await readJsonBody(req));
-      sendJson(res, 200, ingestion.previewBatch(params.batchId ?? "", body));
+      sendJson(res, 200, await jobs.run({ op: "preview", batchId: params.batchId ?? "", options: body }));
     }),
 
     compileRoute("POST", "/api/ingest/batches/:batchId/commit", async ({ req, res, params }) => {
       const batchId = params.batchId ?? "";
       const body = CommitBatchSchema.parse(await readJsonBody(req));
-      const result = ingestion.commitBatch(batchId, body);
+      const result = await jobs.run({ op: "commit", batchId, options: body });
       sendJson(res, 200, result);
     }),
 
@@ -1054,48 +1043,40 @@ export function createPanelServer(opts: PanelServerOptions): PanelServerHandle {
       const { kind, slug } = parsePackId(params.packId ?? "");
       assertPackExistsInManifest(vault, kind, slug);
       const body = UpsertNoteSchema.parse(await readJsonBody(req));
-      const result = writeVaultNote({
-        vault,
-        db,
+      const result = await jobs.run({ op: "note", input: {
         kind,
         slug,
         relPath: body.relPath,
         content: body.content,
         mode: "overwrite",
         allowEmpty: true,
-      });
-      sendJson(res, 200, {
-        asset: result.asset,
-        indexResult: result.indexResult,
-        noteSections: result.noteSections,
-      });
+      } });
+      sendJson(res, 200, result);
     }),
 
     compileRoute("POST", "/api/assets/reclassify", async ({ req, res }) => {
       const body = ReclassifyAssetSchema.parse(await readJsonBody(req));
-      const result = reclassifyVaultAsset(vault, db, body);
+      const result = await jobs.run({ op: "move", input: body });
       sendJson(res, 200, result);
     }),
 
     compileRoute("DELETE", "/api/assets", async ({ req, res }) => {
       const body = DeleteAssetSchema.parse(await readJsonBody(req));
-      const result = deleteVaultAsset(vault, db, body);
-      if (!result.deleted) {
+      const result = await jobs.run({ op: "delete", input: body });
+      if (!result || typeof result !== "object" || !("deleted" in result) || !result.deleted) {
         throw new HttpError(404, `Asset "${body.relPath}" not found in "${body.packId}"`);
       }
       sendJson(res, 200, result);
     }),
 
+    compileRoute("GET", "/api/index/status", ({ res }) => sendJson(res, 200, jobs.status())),
     compileRoute("POST", "/api/index", async ({ req, res }) => {
       const body = ReindexSchema.parse(await readJsonBody(req, { allowEmpty: true }));
       if (body.packId) {
         const { kind, slug } = parsePackId(body.packId);
         assertPackExistsInManifest(vault, kind, slug);
-        const result = indexer.indexPack(kind, slug, { force: body.force });
-        sendJson(res, 200, result);
-        return;
       }
-      const result = indexer.indexAll({ force: body.force });
+      const result = await jobs.run({ op: "index", ...body });
       sendJson(res, 200, result);
     }),
 
@@ -1112,7 +1093,8 @@ export function createPanelServer(opts: PanelServerOptions): PanelServerHandle {
       }
       const controller = new AbortController();
       res.once("close", () => controller.abort());
-      const result = await runner(queryService, body.params ?? {}, controller.signal);
+      const run = () => runner(queryService, body.params ?? {}, controller.signal);
+      const result = await (body.tool === "vault_save_note" ? jobs.serialize(run) : run());
       sendJson(res, 200, result);
     }),
   ];
@@ -1164,7 +1146,11 @@ export function createPanelServer(opts: PanelServerOptions): PanelServerHandle {
         return;
       }
 
-      await match.route.handler({ req, res, url, params: match.params });
+      const serve = () => {
+        if (!req.destroyed || req.complete) return match.route.handler({ req, res, url, params: match.params });
+      };
+      if (url.pathname === "/api/query" || (method === "GET" && url.pathname !== "/api/export")) await serve();
+      else await jobs.serialize(serve);
     } catch (err) {
       if (!res.headersSent) {
         sendError(res, err);
@@ -1175,7 +1161,7 @@ export function createPanelServer(opts: PanelServerOptions): PanelServerHandle {
   });
 
   const close = async (): Promise<void> => {
-    await Promise.all([pdf.close(), new Promise<void>((resolve, reject) => {
+    await Promise.all([jobs.close(), pdf.close(), new Promise<void>((resolve, reject) => {
       if (!server.listening) {
         resolve();
         return;
