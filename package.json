@@ -13,6 +13,7 @@
   "scripts": {
     "build": "tsc",
     "benchmark": "npm run build && node scripts/benchmark.mjs",
+    "stress:sdk": "npm run build && node scripts/stress-sdk.mjs",
     "pretest": "npm run build",
     "test": "vitest run",
     "typecheck": "tsc --noEmit",
