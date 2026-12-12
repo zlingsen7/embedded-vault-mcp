@@ -66,7 +66,7 @@ export class LocalPdfSessions {
     if (idle && idle.key !== key) await idle.client.close();
     if (!command || this.closed) throw new PdfFailure("PDF-MCP 未启用或未安装");
     const reuse = idle?.key === key;
-    const client = reuse ? idle.client : new Client({ name: "embedded-vault", version: "0.1.0" });
+    const client = reuse ? idle.client : new Client({ name: "embedded-vault", version: "0.2.0" });
     this.active.add(client);
     let healthy = true;
     client.onclose = () => {

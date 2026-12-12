@@ -4,7 +4,30 @@ Search MCU SDKs, CMSIS-SVD registers, examples, notes and PDF manuals in a local
 
 [Development roadmap / 中文开发章程](docs/roadmap/README.md) tracks import protection, PDF navigation, and related queries.
 
-## Requirements
+## Windows desktop (x64)
+
+Download the [Windows release](https://github.com/zlingsen7/embedded-vault-mcp/releases/tag/v0.2.0). Run the Setup executable, or extract the **entire ZIP** and open `Embedded Vault.exe`. Both editions include the runtime for the panel, SQLite indexer and MCP server. No separate Node.js installation is required.
+
+The default library is `%USERPROFILE%\.embedded-vault`. Set `EMB_VAULT_DIR` before launching to use another location. The ZIP keeps data in the same user library as the installer. Back up existing libraries before upgrading.
+
+Copy the project's MCP configuration from the panel. It references this app's executable and sets `ELECTRON_RUN_AS_NODE` for the MCP process only. Copy the configuration again if you move the extracted app. [PDF page verification](#pairing-with-pdf-mcp) requires a separate local PDF-MCP installation.
+
+The Windows artifacts are unsigned. Compare the output of `Get-FileHash -Algorithm SHA256 .\<downloaded-file>` with the release checksum file.
+
+### Build the Windows packages from source
+
+Run these commands from the repository root with x64 Node.js 24 on Windows. The first build downloads the desktop runtime and packaging tools. The smoke test opens the app with a temporary library, indexes a sample file, queries it over HTTP and MCP, and closes the app.
+
+```powershell
+npm.cmd ci
+npm.cmd ci --prefix desktop
+npm.cmd --prefix desktop run package
+node desktop/smoke-windows.mjs
+```
+
+The installer, ZIP and SHA-256 list are written to `release/`. Packaging never publishes automatically.
+
+## CLI and source requirements
 
 - Node.js `>= 22.5.0` (uses built-in `node:sqlite` FTS5 and native `FormData` parsing)
 - npm

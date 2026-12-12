@@ -126,26 +126,30 @@ function createWindow(url) {
     },
   });
 
-  mainWindow.loadURL(url);
-
+  const origin = new URL(url).origin;
+  mainWindow.webContents.on("will-navigate", (event, targetUrl) => {
+    if (new URL(targetUrl).origin !== origin) event.preventDefault();
+  });
   mainWindow.webContents.setWindowOpenHandler(({ url: targetUrl }) => {
-    if (targetUrl.startsWith("http://127.0.0.1")) {
-      return { action: "allow" };
+    const target = new URL(targetUrl);
+    if (target.origin === origin) return { action: "allow" };
+    if (target.protocol === "https:" || target.protocol === "http:") {
+      void shell.openExternal(target.href);
     }
-    shell.openExternal(targetUrl);
     return { action: "deny" };
   });
 
   mainWindow.on("closed", () => {
     mainWindow = null;
   });
+  return mainWindow.loadURL(url);
 }
 
 app.whenReady().then(async () => {
   buildAppMenu();
   try {
     const url = await startBackend();
-    createWindow(url);
+    await createWindow(url);
 
     app.on("activate", () => {
       if (BrowserWindow.getAllWindows().length === 0 && serverHandle) {
@@ -167,13 +171,15 @@ app.on("window-all-closed", () => {
   }
 });
 
-app.on("before-quit", async () => {
-  if (serverHandle) {
-    try {
-      await serverHandle.close();
-    } catch {
-      // ignore close errors on exit
-    }
+// Electron does not wait for an async listener. Drain queued writes before exiting.
+let closing = false;
+app.on("before-quit", (event) => {
+  if (!serverHandle) return;
+  event.preventDefault();
+  if (closing) return;
+  closing = true;
+  serverHandle.close().catch(console.error).finally(() => {
     serverHandle = null;
-  }
+    app.quit();
+  });
 });
