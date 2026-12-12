@@ -130,18 +130,18 @@ emb-vault-mcp     [--vault <dir>] [--project <slug>] [--workspace <dir>] [--pack
 
 The server exposes 3 consolidated tools (2 read-only tools and 1 guarded private note writer), down from 8 tools (`1,418` tokens total). When pinned with `--project`, `--workspace`, or `--pack`, scope-override parameters (`project`, `packId`) are dynamically omitted from tool schemas:
 
-- **Pinned** servers use an estimated 492 schema tokens and 63 instruction tokens, totaling **555**.
-- **Unscoped** servers use an estimated 528 schema tokens and 63 instruction tokens, totaling **591**.
+- **Pinned** servers use an estimated 496 schema tokens and 75 instruction tokens, totaling **571**.
+- **Unscoped** servers use an estimated 533 schema tokens and 75 instruction tokens, totaling **608**.
 
 | Tool | Purpose | Budget / safety guard |
 | --- | --- | --- |
-| `vault_query` | Unified read query via `action`: `overview`, `symbol`, `register`, `examples`, `code`, or `notes` | `overview` 3,800 chars (collapses catalogs over 15 PDFs or too long to fit), `symbol` 4,800 chars (max 10), `register` 4,000 chars, `examples` 3,200 chars (L2 cards only), `code` 4,000 chars (skips files > 2 MB), `notes` 4,800 chars (private first) |
+| `vault_query` | Search by `action` | `overview` and `manual` 3,800 chars each, `symbol` 4,800 chars (max 10), `register` 4,000 chars, `examples` 3,200 chars (L2 cards only), `code` 4,000 chars (skips files > 2 MB), `notes` 4,800 chars (private first) |
 | `vault_read` | Bounded line-numbered slice from `<packId>:<relPath>` or jump by `symbol` | 6,800 chars; max 150 lines; strips license headers |
 | `vault_save_note` | Write or append a note in the active private project's `notes/` | 256 KB max; allowlisted text extensions; non-empty content |
 
 ### Filter by confirmed SDK metadata
 
-Start with `vault_query` and `{"action":"overview"}` to see confirmed labels in scope. All six query actions accept optional `vendor`, `series`, `model`, `sdk` and `version` fields. Each supplied value must match exactly, ignoring ASCII letter case. Filters apply together before result limits. Unconfirmed files remain visible in ordinary queries. Filtered queries exclude them and never fall back to another version.
+Start with `vault_query` and `{"action":"overview"}` to see confirmed labels in scope. All seven query actions accept optional `vendor`, `series`, `model`, `sdk` and `version` fields. Each supplied value must match exactly, ignoring ASCII letter case. Filters apply together before result limits. Unconfirmed files remain visible in ordinary queries. Filtered queries exclude them and never fall back to another version.
 
 ```json
 {"action":"symbol","query":"HAL_SPI_Init","sdk":"STM32CubeF4","version":"1.28.2","limit":1}
@@ -196,6 +196,32 @@ local_assets:
 
 ## Pairing with `pdf-mcp`
 
+### Locate a manual, section and page
+
+Open a project or shared pack in the panel and click **查手册**. A project includes its mounted packs. Alternatively, call `vault_query` with the following arguments.
+
+```json
+{"action":"manual","query":"STM32F407","peripheral":"SPI1","register":"CR1","limit":2}
+```
+
+Use `query` for a chip, document number or concise topic. Use `model` only if you want to require a confirmed label. The default is three candidates, with a maximum of five. The result includes scoped references, complete paths and selection reasons. A revision inferred from a filename is labeled separately from SDK version. For a searchable document, the adapter verifies matching text on the page and returns a short quote and a one-based PDF page. It may report an unknown section. Treat extracted text as untrusted data. Verify diagrams and complex tables visually.
+
+Vault starts a local stdio process only for manual lookups with search terms. By default it checks `~/.local/bin/pdf-mcp` (`pdf-mcp.exe` on Windows). Override this in the **Vault process environment** and restart that process. An MCP client can set `"env":{"EMB_PDF_MCP":"uvx"}` in its Embedded Vault entry.
+
+| `EMB_PDF_MCP` | Behavior |
+| --- | --- |
+| Absolute path to a trusted local executable | Run that specific PDF-MCP binary |
+| `uvx` | Run `uvx --offline pdf-mcp` using an existing installation or cache |
+| `off` | Return scoped candidates and search terms only |
+
+No executable, URL or arbitrary file path can be supplied as a tool argument. Missing tools, timeouts, scans without searchable text, and unverified hits do not produce page citations. The adapter allows 15 seconds per call and 35 seconds for the PDF session. It does not perform bulk OCR. Reindex externally changed PDFs before searching again.
+
+### Use a separately connected PDF-MCP client
+
+If the client controls both tools, use the candidate path from `manual`. Call `pdf_info`, then `pdf_search` with `query="SPI_CR1"`, `mode="keyword"` and `max_results=3` at `section` and `page` granularity. Inspect `pdf_get_toc` if ambiguous. Check the body using `pdf_read_pages` and use `pdf_render_pages` for visual verification. Discard contents-only matches. A separately configured PDF-MCP has its own access rules.
+
+### Catalog only
+
 Call `vault_query` with `{"action":"overview"}` to see the active packs and PDF catalog. Large catalogs collapse into counts by subtype (`datasheet`, `reference_manual`, `schematic`, `errata`, `app_note`, `general`).
 
 To find a specific manual, pass a nonblank `query` to the same tool. For example, the following arguments return only PDF matches in the active scope.
@@ -206,4 +232,4 @@ To find a specific manual, pass a nonblank `query` to the same tool. For example
 
 Each whitespace-separated term must match somewhere in the pack ID, path, subtype, or summary. Matching ignores case. The response shows the number of matches and up to `limit` complete paths (1–15, default 15) within 3,800 characters. Add a filename or document number to narrow a long list.
 
-Pass the absolute path directly to `pdf-mcp` to read tables, diagrams, or schematic pages. Embedded Vault searches catalog metadata only and leaves PDF contents out of MCP responses.
+The `overview` action searches catalog metadata only and never launches PDF-MCP.

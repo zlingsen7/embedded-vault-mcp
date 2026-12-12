@@ -1055,6 +1055,54 @@ function renderFileList(listEl, packId) {
   appendNextSlice();
 }
 
+function openManualSearch({ kind, packId, slug, cfg }) {
+  const input = (label, placeholder) => el("input", { className: "input", type: "text", placeholder,
+    attrs: { "aria-label": label, maxlength: "100", autocomplete: "off" } });
+  const query = input("型号、文档号或主题", "如 STM32F407 或 RM0008");
+  const peripheral = input("外设", "如 SPI1");
+  const register = input("寄存器", "如 CR1");
+  const status = el("div", { className: "manual-status", attrs: { role: "status" },
+    text: kind === "project" ? "仅查当前项目及已挂载的资料包。" : "仅查当前资料包。" });
+  const results = el("div");
+  const fields = el("div", { className: "manual-fields" }, field("型号、文档号或主题", query),
+    field("外设", peripheral), field("寄存器", register));
+  const controller = new AbortController();
+  const submit = btn("查找手册", async () => {
+    const scope = kind === "project" ? { project: slug } : { packId };
+    const params = { action: "manual", ...scope, query: query.value.trim(),
+      peripheral: peripheral.value.trim(), register: register.value.trim() };
+    if (!params.query && !params.peripheral && !params.register) {
+      status.textContent = "请至少填写一项。";
+      query.focus();
+      return;
+    }
+    clearNode(results);
+    submit.disabled = fields.inert = true;
+    status.textContent = "正在筛选手册并核对正文，关闭窗口可取消…";
+    try {
+      const data = await apiJson("/api/query", { method: "POST", signal: controller.signal,
+        headers: { "Content-Type": "application/json" }, body: JSON.stringify({ tool: "vault_query", params }) });
+      const manuals = data.meta.manuals ?? [];
+      status.textContent = manuals.length ? `候选手册 ${manuals.length} 本 · 页码按 PDF 文件从 1 开始${data.meta.truncated ? " · 部分候选已省略" : ""}` : data.text;
+      for (const item of manuals) {
+        results.appendChild(el("section", { className: "manual-result" },
+          el("div", { className: "metadata-line" }, el("strong", { text: item.ref, title: item.path }),
+            btn("复制路径", () => void copyText(item.path, "手册路径"), "btn sm")),
+          el("div", { text: `修订版 ${item.revision} · ${item.reason}` }),
+          el("div", { className: "manual-finding", text: item.finding })));
+      }
+    } catch (error) {
+      if (!controller.signal.aborted) status.textContent = "查询失败，" + error.message;
+    } finally {
+      submit.disabled = fields.inert = false;
+    }
+  }, "btn primary");
+  fields.addEventListener("keydown", e => { if (e.key === "Enter" && !e.isComposing) submit.click(); });
+  showModal("查手册 · " + cfg.name, el("div", {}, fields, status, results),
+    [btn("关闭", closeModal, "btn ghost"), submit], { wide: true, onClose: () => controller.abort() });
+  query.focus();
+}
+
 function renderPackView() {
   const entry = findPackEntry(state.activePackId);
   if (!entry) return el("div", { className: "empty-state", text: "未找到选中的知识包。" });
@@ -1070,6 +1118,7 @@ function renderPackView() {
         "div",
         { className: "head-actions" },
         btn("导入", () => { state.stagedTargetPackId = packId; state.activeView = "ingest"; renderAll(); }, "btn primary"),
+        btn("查手册", () => openManualSearch(entry)),
         btn("新建笔记", () => openNoteModal(packId, null)),
         el("button", { className: "icon-btn", type: "button", title: "设置", attrs: { "aria-label": "设置" }, on: { click: () => openPackSettingsModal(entry) } }, svgIcon("moreHorizontal", 16)),
       ),
