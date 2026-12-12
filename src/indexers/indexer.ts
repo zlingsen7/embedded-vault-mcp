@@ -3,6 +3,8 @@ import fs from "node:fs";
 import path from "node:path";
 import {
   AssetCategory,
+  AssetCategorySchema,
+  CATEGORY_SUBDIRS,
   AssetRecord,
   PackId,
   PackKind,
@@ -57,15 +59,6 @@ interface CandidateAsset {
   absPath: string;
   origin: "vault" | "local";
 }
-
-const ALL_CATEGORIES: readonly AssetCategory[] = ["sdk", "svd", "example", "note", "pdf"];
-const CATEGORY_SUBDIR_NAME: Record<AssetCategory, string> = {
-  sdk: "sdk",
-  svd: "svd",
-  example: "examples",
-  note: "notes",
-  pdf: "pdfs",
-};
 
 const C_PARSE_EXTENSIONS = new Set([
   ".h",
@@ -148,7 +141,7 @@ function localBindingPrefix(
   absTarget: string,
   workspacePath?: string,
 ): string {
-  const catSubdir = CATEGORY_SUBDIR_NAME[category];
+  const catSubdir = CATEGORY_SUBDIRS[category];
   if (workspacePath) {
     const rel = path.relative(path.resolve(workspacePath), absTarget);
     if (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel)) {
@@ -243,7 +236,7 @@ export class VaultIndexer {
     const warnings: string[] = [];
 
     const candidates: CandidateAsset[] = [];
-    for (const category of ALL_CATEGORIES) {
+    for (const category of AssetCategorySchema.options) {
       const catDir = this.vault.categoryDir(validKind, validSlug, category);
       const categoryPath = toPosix(path.relative(packRoot, catDir));
       for (const fileAbs of walkFilesSafe(catDir)) {

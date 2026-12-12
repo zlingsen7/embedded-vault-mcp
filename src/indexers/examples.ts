@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { detectPeripheral } from "../ingest/classifier.js";
+import { detectPeripheral, isIgnoredDir } from "../ingest/classifier.js";
 import { UpsertExampleInput } from "../storage/db.js";
 
 const SOURCE_EXTENSIONS = new Set([".c", ".cpp", ".cc", ".cxx", ".h", ".hpp", ".hh"]);
@@ -14,28 +14,6 @@ const PROJECT_MARKER_FILES = new Set([
   "prj.conf",
   ...C_ENTRY_FILES,
 ]);
-const IGNORED_SUBDIRS = new Set([
-  "__macosx",
-  ".git",
-  ".svn",
-  ".vscode",
-  ".idea",
-  ".settings",
-  "node_modules",
-  "debug",
-  "release",
-  "build",
-  "objects",
-  "listings",
-  "obj",
-  "out",
-  "rte",
-]);
-
-function isIgnoredSubdir(name: string): boolean {
-  const lower = name.toLowerCase();
-  return IGNORED_SUBDIRS.has(lower) || lower.startsWith("cmake-build-");
-}
 
 const DRIVER_CALL_PATTERNS: readonly RegExp[] = [
   /\b(HAL_[A-Z0-9]+_[A-Za-z0-9_]+)\s*\(/g,
@@ -72,7 +50,7 @@ function collectFilesRecursive(dir: string): string[] {
         continue;
       }
       if (entry.isDirectory()) {
-        if (!isIgnoredSubdir(entry.name)) {
+        if (!isIgnoredDir(entry.name)) {
           stack.push(path.join(current, entry.name));
         }
       } else if (entry.isFile()) {
@@ -339,7 +317,7 @@ export function scanExamples(
       (e) =>
         e.isDirectory() &&
         !e.isSymbolicLink() &&
-        !isIgnoredSubdir(e.name),
+        !isIgnoredDir(e.name),
     );
 
     if (dir !== resolvedRoot && isExampleProjectDir(dir)) {

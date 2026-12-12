@@ -6,6 +6,7 @@ import YAML from "yaml";
 import {
   AssetCategory,
   AssetCategorySchema,
+  CATEGORY_SUBDIRS,
   LocalAssetBindings,
   LocalAssetBindingsSchema,
   PackId,
@@ -30,16 +31,6 @@ import {
 
 const WORKSPACE_LINK_FILENAME = ".embedded-mcp.yaml";
 const MANIFEST_FILENAME = "vault.yaml";
-
-const CATEGORY_SUBDIRS: Record<AssetCategory, string> = {
-  sdk: "sdk",
-  svd: "svd",
-  example: "examples",
-  note: "notes",
-  pdf: "pdfs",
-};
-
-const ALL_CATEGORIES: readonly AssetCategory[] = ["sdk", "svd", "example", "note", "pdf"];
 
 export function resolveSafePath(baseDir: string, relPath: string): string {
   if (baseDir.includes("\0") || relPath.includes("\0")) {
@@ -271,7 +262,7 @@ export class VaultManager {
   private ensurePackDirs(kind: PackKind, slug: string): void {
     const root = this.packRootDir(kind, slug);
     fs.mkdirSync(root, { recursive: true });
-    for (const category of ALL_CATEGORIES) {
+    for (const category of AssetCategorySchema.options) {
       fs.mkdirSync(this.categoryDir(kind, slug, category), { recursive: true });
     }
   }

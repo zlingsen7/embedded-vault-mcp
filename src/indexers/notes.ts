@@ -23,19 +23,7 @@ export function parseNoteSections(content: string, relPath: string): NoteSection
   const baseTitle = path.posix.basename(relPath.replace(/\\/g, "/")) || relPath;
   const ext = path.posix.extname(baseTitle.toLowerCase());
 
-  if (!MARKDOWN_EXTENSIONS.has(ext)) {
-    const endIdx = trimTrailingBlankLineIndex(lines, 0, lines.length - 1);
-    return [
-      {
-        relPath,
-        heading: baseTitle,
-        level: 1,
-        content: normalized.trim(),
-        startLine: 1,
-        endLine: endIdx + 1,
-      },
-    ];
-  }
+  const isMarkdown = MARKDOWN_EXTENSIONS.has(ext);
 
   interface HeadingAnchor {
     lineIdx: number;
@@ -44,16 +32,12 @@ export function parseNoteSections(content: string, relPath: string): NoteSection
   }
 
   const anchors: HeadingAnchor[] = [];
-  let activeFence: { char: string; len: number } | null = null;
+  let activeFence: RegExp | null = null;
 
-  for (let i = 0; i < lines.length; i += 1) {
+  for (let i = 0; isMarkdown && i < lines.length; i += 1) {
     const line = lines[i] ?? "";
     if (activeFence) {
-      const trimmed = line.trim();
-      if (
-        trimmed.startsWith(activeFence.char.repeat(activeFence.len)) &&
-        new RegExp(`^${activeFence.char}{${activeFence.len},}\\s*$`).test(trimmed)
-      ) {
+      if (activeFence.test(line)) {
         activeFence = null;
       }
       continue;
@@ -61,7 +45,7 @@ export function parseNoteSections(content: string, relPath: string): NoteSection
 
     const fenceMatch = line.match(FENCE_OPEN_PATTERN);
     if (fenceMatch && fenceMatch[1]) {
-      activeFence = { char: fenceMatch[1][0] ?? "`", len: fenceMatch[1].length };
+      activeFence = new RegExp(`^\\s*${fenceMatch[1][0]}{${fenceMatch[1].length},}\\s*$`);
       continue;
     }
 

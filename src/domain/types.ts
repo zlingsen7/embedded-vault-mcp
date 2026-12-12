@@ -1,8 +1,5 @@
 import { z } from "zod";
 
-export const ScopeKindSchema = z.enum(["shared", "private"]);
-export type ScopeKind = z.infer<typeof ScopeKindSchema>;
-
 export const SharedPackKindSchema = z.enum(["chip", "component"]);
 export type SharedPackKind = z.infer<typeof SharedPackKindSchema>;
 
@@ -11,6 +8,10 @@ export type PackKind = z.infer<typeof PackKindSchema>;
 
 export const AssetCategorySchema = z.enum(["sdk", "svd", "example", "note", "pdf"]);
 export type AssetCategory = z.infer<typeof AssetCategorySchema>;
+
+export const CATEGORY_SUBDIRS = {
+  sdk: "sdk", svd: "svd", example: "examples", note: "notes", pdf: "pdfs",
+} as const satisfies Record<AssetCategory, string>;
 
 export const PdfSubtypeSchema = z.enum([
   "datasheet",
@@ -71,10 +72,6 @@ export const PackIdSchema = z
     return `${kind}:${slug}`;
   });
 
-export function scopeKindForPackKind(kind: PackKind): ScopeKind {
-  return kind === "project" ? "private" : "shared";
-}
-
 export const SharedPackConfigSchema = z.object({
   kind: SharedPackKindSchema,
   slug: PackSlugSchema,
@@ -123,42 +120,45 @@ export const ProjectConfigSchema = z.object({
 });
 export type ProjectConfig = z.infer<typeof ProjectConfigSchema>;
 
+export const ManifestPacksSchema = z.object({
+  chips: z.record(PackSlugSchema, SharedPackConfigSchema).default({}),
+  components: z.record(PackSlugSchema, SharedPackConfigSchema).default({}),
+  projects: z.record(PackSlugSchema, ProjectConfigSchema).default({}),
+});
+
+export function validateManifestPacks(manifest: z.infer<typeof ManifestPacksSchema>, ctx: z.RefinementCtx): void {
+  for (const [key, entry] of Object.entries(manifest.chips)) {
+    if (entry.kind !== "chip" || entry.slug !== key) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["chips", key],
+        message: `Chip entry "${key}" must have kind "chip" and slug "${key}"`,
+      });
+    }
+  }
+  for (const [key, entry] of Object.entries(manifest.components)) {
+    if (entry.kind !== "component" || entry.slug !== key) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["components", key],
+        message: `Component entry "${key}" must have kind "component" and slug "${key}"`,
+      });
+    }
+  }
+  for (const [key, entry] of Object.entries(manifest.projects)) {
+    if (entry.slug !== key) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["projects", key],
+        message: `Project entry "${key}" must have slug "${key}"`,
+      });
+    }
+  }
+}
+
 export const VaultManifestSchema = z
-  .object({
-    version: z.literal(1),
-    chips: z.record(PackSlugSchema, SharedPackConfigSchema).default({}),
-    components: z.record(PackSlugSchema, SharedPackConfigSchema).default({}),
-    projects: z.record(PackSlugSchema, ProjectConfigSchema).default({}),
-  })
-  .superRefine((manifest, ctx) => {
-    for (const [key, entry] of Object.entries(manifest.chips)) {
-      if (entry.kind !== "chip" || entry.slug !== key) {
-        ctx.addIssue({
-          code: z.ZodIssueCode.custom,
-          path: ["chips", key],
-          message: `Chip entry "${key}" must have kind "chip" and slug "${key}"`,
-        });
-      }
-    }
-    for (const [key, entry] of Object.entries(manifest.components)) {
-      if (entry.kind !== "component" || entry.slug !== key) {
-        ctx.addIssue({
-          code: z.ZodIssueCode.custom,
-          path: ["components", key],
-          message: `Component entry "${key}" must have kind "component" and slug "${key}"`,
-        });
-      }
-    }
-    for (const [key, entry] of Object.entries(manifest.projects)) {
-      if (entry.slug !== key) {
-        ctx.addIssue({
-          code: z.ZodIssueCode.custom,
-          path: ["projects", key],
-          message: `Project entry "${key}" must have slug "${key}"`,
-        });
-      }
-    }
-  });
+  .object({ version: z.literal(1), ...ManifestPacksSchema.shape })
+  .superRefine(validateManifestPacks);
 export type VaultManifest = z.infer<typeof VaultManifestSchema>;
 
 export const WorkspaceLinkConfigSchema = z.object({

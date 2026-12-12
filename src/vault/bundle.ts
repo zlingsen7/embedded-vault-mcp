@@ -12,10 +12,12 @@ import {
   PackSlug,
   PackSlugSchema,
   ProjectConfig,
-  ProjectConfigSchema,
+  AssetCategorySchema,
+  CATEGORY_SUBDIRS,
+  ManifestPacksSchema,
   ProjectUses,
   SharedPackConfig,
-  SharedPackConfigSchema,
+  validateManifestPacks,
   emptyLocalAssets,
   makePackId,
   parsePackId,
@@ -42,22 +44,6 @@ const DEFAULT_BUNDLE_MAX_FILES = 20_000;
 const MAX_BUNDLE_JSON_PROBE_BYTES = 8 * 1024 * 1024;
 const BUNDLE_MANIFEST_FILENAME = "bundle.json";
 
-const ALL_CATEGORIES: readonly AssetCategory[] = ["sdk", "svd", "example", "note", "pdf"];
-const CATEGORY_SUBDIRS: Record<AssetCategory, string> = {
-  sdk: "sdk",
-  svd: "svd",
-  example: "examples",
-  note: "notes",
-  pdf: "pdfs",
-};
-const SUBDIR_TO_CATEGORY: Record<string, AssetCategory> = {
-  sdk: "sdk",
-  svd: "svd",
-  examples: "example",
-  notes: "note",
-  pdfs: "pdf",
-};
-
 export const ConflictStrategySchema = z.enum(["merge", "skip", "overwrite"]);
 export type ConflictStrategy = z.infer<typeof ConflictStrategySchema>;
 
@@ -72,39 +58,11 @@ export const VaultBundleManifestSchema = z
     scope: BundleScopeSchema,
     rootPackId: PackIdSchema.optional(),
     includeMountedShared: z.boolean().optional(),
-    chips: z.record(PackSlugSchema, SharedPackConfigSchema).default({}),
-    components: z.record(PackSlugSchema, SharedPackConfigSchema).default({}),
-    projects: z.record(PackSlugSchema, ProjectConfigSchema).default({}),
+    ...ManifestPacksSchema.shape,
     confirmed: z.record(PackIdSchema, ConfirmedGroupsSchema).optional(),
   })
   .superRefine((manifest, ctx) => {
-    for (const [key, entry] of Object.entries(manifest.chips)) {
-      if (entry.kind !== "chip" || entry.slug !== key) {
-        ctx.addIssue({
-          code: z.ZodIssueCode.custom,
-          path: ["chips", key],
-          message: `Chip entry "${key}" must have kind "chip" and slug "${key}"`,
-        });
-      }
-    }
-    for (const [key, entry] of Object.entries(manifest.components)) {
-      if (entry.kind !== "component" || entry.slug !== key) {
-        ctx.addIssue({
-          code: z.ZodIssueCode.custom,
-          path: ["components", key],
-          message: `Component entry "${key}" must have kind "component" and slug "${key}"`,
-        });
-      }
-    }
-    for (const [key, entry] of Object.entries(manifest.projects)) {
-      if (entry.slug !== key) {
-        ctx.addIssue({
-          code: z.ZodIssueCode.custom,
-          path: ["projects", key],
-          message: `Project entry "${key}" must have slug "${key}"`,
-        });
-      }
-    }
+    validateManifestPacks(manifest, ctx);
     if (manifest.rootPackId) {
       const { kind, slug } = parsePackId(manifest.rootPackId);
       const bucket =
@@ -480,7 +438,7 @@ export function exportVaultBundle(
     const prefix = packZipPrefix(kind, slug);
     const existing = readConfirmed(vault.packRootDir(kind, slug));
     const portable: ConfirmedFiles = new Map();
-    for (const category of ALL_CATEGORIES) {
+    for (const category of AssetCategorySchema.options) {
       const catDir = vault.categoryDir(kind, slug, category);
       const catSubdir = CATEGORY_SUBDIRS[category];
       for (const fileAbs of walkDirFilesSafe(catDir)) {
@@ -649,7 +607,7 @@ function parseBundleAssetPath(
     throw new Error(`Unexpected root entry "${rawRelPath}" in vault bundle`);
   }
 
-  const category = SUBDIR_TO_CATEGORY[catDirName];
+  const category = AssetCategorySchema.options.find((key) => CATEGORY_SUBDIRS[key] === catDirName);
   if (!category) {
     throw new Error(`Invalid bundle category directory "${catDirName}" in "${rawRelPath}"`);
   }
@@ -942,7 +900,7 @@ export async function importVaultBundle(
         db.deletePackData(item.packId);
       }
 
-      for (const category of ALL_CATEGORIES) {
+      for (const category of AssetCategorySchema.options) {
         fs.mkdirSync(vault.categoryDir(item.kind, item.slug, category), { recursive: true });
       }
 

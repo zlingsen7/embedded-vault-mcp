@@ -242,7 +242,7 @@ const NOTE_EXTENSIONS = new Set([
 
 const ENTRYPOINT_PATTERN = /\b(?:int\s+main|void\s+(?:app_main|setup|loop))\s*\(/;
 
-function isIgnoredDir(segment: string): boolean {
+export function isIgnoredDir(segment: string): boolean {
   const lower = segment.toLowerCase();
   return IGNORED_DIRS.has(lower) || lower.startsWith("cmake-build-");
 }
