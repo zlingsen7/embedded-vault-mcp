@@ -7,10 +7,9 @@ import { VaultManager } from "../vault/layout.js";
 import { QueryResult, QueryScopeOverride, QueryService } from "./query_service.js";
 
 export const MCP_SERVER_INSTRUCTIONS = [
-  "Embedded Vault MCP (scoped, anti-bloat).",
-  "1. Call vault_query(action='overview') first for packs, peripherals, notes, and PDF absPaths (pass absPath to pdf-mcp).",
-  "2. Use vault_query(symbol|register|examples|code|notes) and vault_read for bounded slices.",
-  "3. Shared packs are read-only; vault_save_note writes/appends notes in active private project.",
+  "Start with vault_query(action='overview') for packs, confirmed SDKs and PDF paths for pdf-mcp.",
+  "Filters match confirmed metadata exactly. Use vault_read for slices.",
+  "Shared packs are read-only. Save notes only in the active private project.",
 ].join("\n");
 
 export interface EmbeddedMcpServerOptions {
@@ -49,6 +48,11 @@ export const VAULT_TOOL_SCHEMAS = {
   vault_query: z
     .object({
       action: VaultQueryActionSchema,
+      vendor: z.string().optional(),
+      series: z.string().optional(),
+      model: z.string().optional(),
+      sdk: z.string().optional(),
+      version: z.string().optional(),
       query: z.string().optional(),
       peripheral: z.string().optional(),
       register: z.string().optional(),
@@ -87,8 +91,13 @@ export type VaultQueryArgs = z.infer<typeof VAULT_TOOL_SCHEMAS.vault_query>;
 export type VaultReadArgs = z.infer<typeof VAULT_TOOL_SCHEMAS.vault_read>;
 export type VaultSaveNoteArgs = z.infer<typeof VAULT_TOOL_SCHEMAS.vault_save_note>;
 
-function pickScope(args: QueryScopeOverride): QueryScopeOverride {
+function pickScope(args: VaultQueryArgs) {
+  const { vendor, series, model, sdk, version } = args;
+  const metadata = { vendor, series, model, sdk, version };
+  const filters = Object.values(metadata).filter(value => value !== undefined);
+  if (filters.some(value => !value.trim())) throw new Error("Metadata filters cannot be blank");
   return {
+    ...(filters.length ? { metadata } : {}),
     ...(args.project !== undefined ? { project: args.project } : {}),
     ...(args.packId !== undefined ? { packId: args.packId } : {}),
   };

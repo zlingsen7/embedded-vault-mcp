@@ -17,6 +17,7 @@ import {
 } from "../domain/types.js";
 import { detectPeripheral } from "../ingest/classifier.js";
 import { VaultDb } from "../storage/db.js";
+import type { MetadataFilter } from "../vault/confirmed.js";
 import { VaultManager } from "../vault/layout.js";
 import { NoteWriteMode, writeVaultNote } from "../vault/notes_writer.js";
 import {
@@ -55,26 +56,30 @@ export interface QueryResult {
   meta: QueryResultMeta;
 }
 
-export interface GetPlatformOverviewOptions extends QueryScopeOverride {
+interface FilteredScope extends QueryScopeOverride {
+  metadata?: MetadataFilter;
+}
+
+export interface GetPlatformOverviewOptions extends FilteredScope {
   pdfQuery?: string;
   limit?: number;
 }
 
-export interface LookupSymbolOptions extends QueryScopeOverride {
+export interface LookupSymbolOptions extends FilteredScope {
   query: string;
   kind?: SymbolKind;
   peripheral?: string;
   limit?: number;
 }
 
-export interface LookupRegisterOptions extends QueryScopeOverride {
+export interface LookupRegisterOptions extends FilteredScope {
   peripheral?: string;
   register?: string;
   query?: string;
   limit?: number;
 }
 
-export interface SearchExamplesOptions extends QueryScopeOverride {
+export interface SearchExamplesOptions extends FilteredScope {
   query?: string;
   peripheral?: string;
   limit?: number;
@@ -89,14 +94,14 @@ export interface ReadSourceOptions extends QueryScopeOverride {
   stripLicense?: boolean;
 }
 
-export interface SearchCodeOptions extends QueryScopeOverride {
+export interface SearchCodeOptions extends FilteredScope {
   pattern: string;
   scope?: "sdk" | "example" | "all";
   peripheral?: string;
   limit?: number;
 }
 
-export interface GetBoardNotesOptions extends QueryScopeOverride {
+export interface GetBoardNotesOptions extends FilteredScope {
   topic?: string;
   limit?: number;
 }
@@ -499,7 +504,7 @@ export class QueryService {
   getPlatformOverview(opts?: GetPlatformOverviewOptions): QueryResult {
     const scope = this.resolveCallScope(opts);
     const pdfAssets = this.db.listAssets({
-      packIds: scope.allowedPackIds,
+      packIds: scope.allowedPackIds, metadata: opts?.metadata,
       category: "pdf",
     });
     const pdfQuery = opts?.pdfQuery?.trim();
@@ -509,15 +514,19 @@ export class QueryService {
     }
 
     const manifest = this.vault.readManifest();
-    const stats = this.db.getStats(scope.allowedPackIds);
-    const peripherals = this.db.listDistinctPeripherals(scope.allowedPackIds);
+    const stats = this.db.getStats(scope.allowedPackIds, opts?.metadata);
+    if (opts?.metadata && !stats.assets) {
+      return this.buildResult("No files match the confirmed metadata in scope.", OVERVIEW_CHAR_BUDGET, scope, 0);
+    }
+    const peripherals = this.db.listDistinctPeripherals(scope.allowedPackIds, opts?.metadata);
     const noteSections = this.db.listNoteSections({
-      packIds: scope.allowedPackIds,
+      packIds: scope.allowedPackIds, metadata: opts?.metadata,
       limit: 200,
     });
     const privateLabels: string[] = [];
     const sharedLabels: string[] = [];
     for (const packId of scope.allowedPackIds) {
+      if (opts?.metadata && !stats.packs[packId]) continue;
       const colonIdx = packId.indexOf(":");
       const kind = packId.slice(0, colonIdx);
       const slug = packId.slice(colonIdx + 1);
@@ -545,6 +554,21 @@ export class QueryService {
       `Peripherals (${peripherals.length}): ${peripherals.length > 0 ? peripherals.join(", ") : "none"}`,
     );
 
+    const confirmed = this.db.confirmedSummary(scope.allowedPackIds, opts?.metadata);
+    if (confirmed.length) {
+      lines.push("", "## Confirmed SDK metadata");
+      let remaining = 1000;
+      for (const { packId, values } of confirmed) {
+        const fields = Object.entries(values).filter(([, value]) => value)
+          .map(([key, value]) => `${key}=${value}`);
+        const line = `- ${packId} ${fields.join(" · ")}`;
+        if ((remaining -= line.length + 1) < 0) {
+          lines.push("More matches. Filter by sdk, version, series or model.");
+          break;
+        }
+        lines.push(line);
+      }
+    }
     lines.push("", "## PDF Catalog (for pdf-mcp)");
     // Leave room for the notes heading and truncation marker after the last path.
     const catalogBudget = OVERVIEW_CHAR_BUDGET - lines.join("\n").length - 64;
@@ -601,7 +625,7 @@ export class QueryService {
       lines.join("\n"),
       OVERVIEW_CHAR_BUDGET,
       scope,
-      scope.allowedPackIds.length,
+      privateLabels.length + sharedLabels.length,
     );
   }
 
@@ -620,7 +644,7 @@ export class QueryService {
     const limit = clampBounded(opts.limit, 5, 1, 10);
     const exactMatches = this.db.findSymbolsExact({
       name: query,
-      packIds: scope.allowedPackIds,
+      packIds: scope.allowedPackIds, metadata: opts?.metadata,
       kind: opts.kind,
       peripheral: opts.peripheral,
       limit,
@@ -638,7 +662,7 @@ export class QueryService {
     if (results.length < limit) {
       const ftsMatches = this.db.searchSymbols({
         query,
-        packIds: scope.allowedPackIds,
+        packIds: scope.allowedPackIds, metadata: opts?.metadata,
         kind: opts.kind,
         peripheral: opts.peripheral,
         limit: limit * 2,
@@ -699,7 +723,7 @@ export class QueryService {
       const regs = this.db.listRegistersForPeripheral({
         peripheral,
         registerName: register,
-        packIds: scope.allowedPackIds,
+        packIds: scope.allowedPackIds, metadata: opts?.metadata,
         limit,
       });
 
@@ -725,7 +749,7 @@ export class QueryService {
       const limit = clampBounded(opts?.limit, 50, 1, 100);
       const regs = this.db.listRegistersForPeripheral({
         peripheral,
-        packIds: scope.allowedPackIds,
+        packIds: scope.allowedPackIds, metadata: opts?.metadata,
         limit,
       });
 
@@ -757,7 +781,7 @@ export class QueryService {
       const regs = this.db.searchRegisters({
         query: effectiveQuery,
         peripheral,
-        packIds: scope.allowedPackIds,
+        packIds: scope.allowedPackIds, metadata: opts?.metadata,
         limit,
       });
 
@@ -792,7 +816,7 @@ export class QueryService {
       return this.buildResult(lines.join("\n"), REGISTER_CHAR_BUDGET, scope, regs.length);
     }
 
-    const peripherals = this.db.listRegisterPeripherals(scope.allowedPackIds);
+    const peripherals = this.db.listRegisterPeripherals(scope.allowedPackIds, opts?.metadata);
     if (peripherals.length === 0) {
       return this.buildResult(
         `No SVD register peripherals indexed in active scope (${scope.mode}).`,
@@ -822,12 +846,12 @@ export class QueryService {
     const examples = query
       ? this.db.searchExamples({
           query,
-          packIds: scope.allowedPackIds,
+          packIds: scope.allowedPackIds, metadata: opts?.metadata,
           peripheral,
           limit,
         })
       : this.db.listExamples({
-          packIds: scope.allowedPackIds,
+          packIds: scope.allowedPackIds, metadata: opts?.metadata,
           peripheral,
           limit,
         });
@@ -974,9 +998,9 @@ export class QueryService {
     const loadScopedCodeAssets = (): AssetRecord[] =>
       codeScope === "all"
         ? this.db
-            .listAssets({ packIds: scope.allowedPackIds })
+            .listAssets({ packIds: scope.allowedPackIds, metadata: opts?.metadata })
             .filter((asset) => asset.category === "sdk" || asset.category === "example")
-        : this.db.listAssets({ packIds: scope.allowedPackIds, category: codeScope });
+        : this.db.listAssets({ packIds: scope.allowedPackIds, metadata: opts?.metadata, category: codeScope });
 
     let assets: AssetRecord[];
     let skippedLarge = 0;
@@ -993,7 +1017,7 @@ export class QueryService {
       if (smallPackIds.length === 0) {
         assets = [];
         skippedLarge = this.db.countLargeCodeAssets({
-          packIds: scope.allowedPackIds,
+          packIds: scope.allowedPackIds, metadata: opts?.metadata,
           categories,
           minSizeExclusive: MAX_CODE_SEARCH_FILE_BYTES,
         });
@@ -1008,12 +1032,12 @@ export class QueryService {
           const ftsQuery = requiredTokens.map((t) => `"${t}"`).join(" ");
           const candidateIds = this.db.searchCodeCandidateAssetIds({
             ftsQuery,
-            packIds: scope.allowedPackIds,
+            packIds: scope.allowedPackIds, metadata: opts?.metadata,
             categories,
           });
           assets = this.db.getAssetsByIds(candidateIds);
           skippedLarge = this.db.countLargeCodeAssets({
-            packIds: scope.allowedPackIds,
+            packIds: scope.allowedPackIds, metadata: opts?.metadata,
             categories,
             minSizeExclusive: MAX_CODE_SEARCH_FILE_BYTES,
           });
@@ -1142,7 +1166,7 @@ export class QueryService {
       const limit = clampBounded(opts?.limit, 8, 1, 20);
       const rawMatches = this.db.searchNoteSections({
         query: topic,
-        packIds: scope.allowedPackIds,
+        packIds: scope.allowedPackIds, metadata: opts?.metadata,
         limit: limit * 2,
       });
 
@@ -1181,7 +1205,7 @@ export class QueryService {
     }
 
     const sections = this.db.listNoteSections({
-      packIds: scope.allowedPackIds,
+      packIds: scope.allowedPackIds, metadata: opts?.metadata,
       limit: 200,
     });
 
