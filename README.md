@@ -2,7 +2,7 @@
 
 Local embedded firmware knowledge vault, offline maintenance web panel, and anti-bloat stdio MCP server for MCU SDKs, CMSIS-SVD register maps, example trees, board notes, and PDF path catalogs.
 
-[Development roadmap / 中文开发章程](docs/roadmap/README.md) covers proposed improvements to imports, PDF navigation, and related queries.
+[Development roadmap / 中文开发章程](docs/roadmap/README.md) tracks import protection, PDF navigation, and related queries.
 
 ## Requirements
 
@@ -69,6 +69,32 @@ Open `http://127.0.0.1:4173` in a browser. The UI uses zero external CDNs and ru
 3. **Maintain assets and notes.** Filter pack files by category, inspect indexed C/C++ symbols and SVD register bit fields, edit Markdown, CSV, or TXT notes inline in `notes/`, move files between shared and private packs, mount shared packs onto a private project, or manage metadata and `.embedded-mcp.yaml` sync in pack settings.
 4. **Export and import portable `.zip` bundles.** Click the package icon in the sidebar footer (`导出 / 导入资料库`) or `导出 .zip` in pack settings to back up the full vault, share a single chip/component pack, or export a private project with its mounted shared packs. Dropping an exported `.zip` bundle into the **导入资料** dropzone opens the bundle preview directly with `合并`, `跳过已有`, or `覆盖` conflict handling.
 5. **Generate client config.** Click **接入 MCP** in the titlebar to copy scoped `mcpServers` JSON or `.embedded-mcp.yaml` configs.
+
+### Import review and replacement
+
+The panel previews regular uploads, extracted archives and local scans against the selected pack. Use **冲突** to review blocked paths or different versions, and **重复** to find identical content. Changing the pack, category or destination refreshes the preview and clears replacement approvals.
+
+| Check | Default result |
+| --- | --- |
+| Same path and SHA-256 | Skip writing the file. An explicit PDF subtype edit can still update the index. |
+| Same content at different paths | Keep both paths to preserve relative SDK references. Choose **跳过** to omit a copy. |
+| Different content already on disk | Choose **改名**, **跳过** or **替换** for that file. The panel shows sizes and abbreviated SHA-256 hashes for comparison. |
+| Incompatible batch entries or a directory blocking a file | Rename or skip the conflicting entries before committing. |
+
+API clients can POST `packKind`, `packSlug` and optional `overrides` to `/api/ingest/batches/:batchId/preview`. The response includes `previewId` and `items` with IDs, destinations, statuses and proposed actions. For example, after previewing a change to an existing note, POST the following body to `/api/ingest/batches/:batchId/commit` with the returned ID and the actual item key.
+
+```json
+{
+  "packKind": "chip",
+  "packSlug": "demo",
+  "previewId": "<returned previewId>",
+  "overrides": { "item-0": { "category": "note", "replace": true } }
+}
+```
+
+Use `category: "ignore"` to skip or `relPath` to rename, then preview again. Only explicit replacements require a preview ID. Stale previews and unresolved conflicts return HTTP 409. Refresh the preview and review the changes before retrying. A regular import that fails during copying or indexing rolls back the writes and keeps the batch for retry. If restoration fails, inspect the reported `.staging/<batchId>/recovery/` folder before another import. The panel protects such batches from cancellation and automatic cleanup. These safeguards cover handled errors. They do not provide crash recovery after power loss.
+
+Portable vault bundles continue to use their separate merge, skip and overwrite workflow.
 
 ## CLI commands
 
