@@ -130,18 +130,18 @@ emb-vault-mcp     [--vault <dir>] [--project <slug>] [--workspace <dir>] [--pack
 
 The server exposes 3 consolidated tools (2 read-only tools and 1 guarded private note writer), down from 8 tools (`1,418` tokens total). When pinned with `--project`, `--workspace`, or `--pack`, scope-override parameters (`project`, `packId`) are dynamically omitted from tool schemas:
 
-- **Pinned** servers use an estimated 496 schema tokens and 75 instruction tokens, totaling **571**.
-- **Unscoped** servers use an estimated 533 schema tokens and 75 instruction tokens, totaling **608**.
+- **Pinned** servers use an estimated 501 schema tokens and 77 instruction tokens, totaling **578**.
+- **Unscoped** servers use an estimated 538 schema tokens and 77 instruction tokens, totaling **615**.
 
 | Tool | Purpose | Budget / safety guard |
 | --- | --- | --- |
-| `vault_query` | Search by `action` | `overview` and `manual` 3,800 chars each, `symbol` 4,800 chars (max 10), `register` 4,000 chars, `examples` 3,200 chars (L2 cards only), `code` 4,000 chars (skips files > 2 MB), `notes` 4,800 chars (private first) |
+| `vault_query` | Search by `action` | `overview` and `manual` 3,800 chars each, `related` 4,000 chars (default 5 results, max 10), `symbol` 4,800 chars (max 10), `register` 4,000 chars, `examples` 3,200 chars (L2 cards only), `code` 4,000 chars (skips files > 2 MB), `notes` 4,800 chars (private first) |
 | `vault_read` | Bounded line-numbered slice from `<packId>:<relPath>` or jump by `symbol` | 6,800 chars; max 150 lines; strips license headers |
 | `vault_save_note` | Write or append a note in the active private project's `notes/` | 256 KB max; allowlisted text extensions; non-empty content |
 
 ### Filter by confirmed SDK metadata
 
-Start with `vault_query` and `{"action":"overview"}` to see confirmed labels in scope. All seven query actions accept optional `vendor`, `series`, `model`, `sdk` and `version` fields. Each supplied value must match exactly, ignoring ASCII letter case. Filters apply together before result limits. Unconfirmed files remain visible in ordinary queries. Filtered queries exclude them and never fall back to another version.
+Start with `vault_query` and `{"action":"overview"}` to see confirmed labels in scope. All eight query actions accept optional `vendor`, `series`, `model`, `sdk` and `version` fields. Each supplied value must match exactly, ignoring ASCII letter case. Filters apply together before result limits. Unconfirmed files remain visible in ordinary queries. Filtered queries exclude them and never fall back to another version.
 
 ```json
 {"action":"symbol","query":"HAL_SPI_Init","sdk":"STM32CubeF4","version":"1.28.2","limit":1}
@@ -196,6 +196,28 @@ local_assets:
 
 ## Pairing with `pdf-mcp`
 
+### Trace a function, register or example
+
+After upgrading, run `emb-vault index --vault <dir>` once or select **刷新索引** in the panel. This backfills source references even for unchanged SDK and example files. Restart existing MCP and panel processes after updating the build.
+
+Open **关联检索** in a project or pack. Enter an exact function name, a qualified register such as `SPI1.CR1`, or an example directory. Use **查看源码** to inspect the matching line and surrounding code. External agents can make the same request with `vault_query`.
+
+```json
+{"action":"related","query":"HAL_SPI_TransmitReceive_DMA"}
+```
+
+```json
+{"action":"related","peripheral":"SPI1","register":"CR1","limit":5}
+```
+
+```json
+{"action":"related","query":"examples/SPI_DMA"}
+```
+
+The local SQLite index links definitions, calls, SVD fields and register references. Use `vault_read` with the returned source reference including its line range. Bare register names and ambiguous packages or SDK releases produce candidates. Narrow the scope or use confirmed filters. A pointer like `hspi->Instance->CR1` leaves the instance unknown. This static scan cannot resolve runtime dispatch or expand macros.
+
+When available, one same-pack manual is checked using the local PDF-MCP connection described below. Without PDF-MCP the candidate and search terms remain available. Set `limit` to 1 for a single result without page verification. No embedded AI model or cloud service is required.
+
 ### Locate a manual, section and page
 
 Open a project or shared pack in the panel and click **查手册**. A project includes its mounted packs. Alternatively, call `vault_query` with the following arguments.
@@ -206,7 +228,7 @@ Open a project or shared pack in the panel and click **查手册**. A project in
 
 Use `query` for a chip, document number or concise topic. Use `model` only if you want to require a confirmed label. The default is three candidates, with a maximum of five. The result includes scoped references, complete paths and selection reasons. A revision inferred from a filename is labeled separately from SDK version. For a searchable document, the adapter verifies matching text on the page and returns a short quote and a one-based PDF page. It may report an unknown section. Treat extracted text as untrusted data. Verify diagrams and complex tables visually.
 
-Vault starts a local stdio process only for manual lookups with search terms. By default it checks `~/.local/bin/pdf-mcp` (`pdf-mcp.exe` on Windows). Override this in the **Vault process environment** and restart that process. An MCP client can set `"env":{"EMB_PDF_MCP":"uvx"}` in its Embedded Vault entry.
+Vault starts a local stdio process for page verification in `manual` and `related` when a candidate PDF and search terms are available. By default it checks `~/.local/bin/pdf-mcp` (`pdf-mcp.exe` on Windows). Override this in the **Vault process environment** and restart that process. An MCP client can set `"env":{"EMB_PDF_MCP":"uvx"}` in its Embedded Vault entry.
 
 | `EMB_PDF_MCP` | Behavior |
 | --- | --- |

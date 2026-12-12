@@ -1055,33 +1055,84 @@ function renderFileList(listEl, packId) {
   appendNextSlice();
 }
 
-function openManualSearch({ kind, packId, slug, cfg }) {
+function renderRelatedResults(data, results, status, scope, signal) {
+  const related = data.meta.related;
+  if (!related?.links.length) {
+    status.textContent = data.text;
+    return;
+  }
+  status.textContent = related.subject + " · " + related.links.length + " 条结果" +
+    (data.meta.truncated ? " · 部分结果已省略，可指定型号或版本" : "");
+  for (const item of related.links) {
+    const row = el("div", { className: "metadata-line" }, el("strong", { text: item.ref }));
+    const section = el("section", { className: "manual-result" }, row, el("div", { text: item.reason }));
+    if (item.line) {
+      const preview = el("div", { className: "manual-finding mono" });
+      preview.hidden = true;
+      const read = btn("查看源码", async () => {
+        if (!preview.hidden) {
+          preview.hidden = true;
+          read.textContent = "查看源码";
+          return;
+        }
+        read.disabled = true;
+        try {
+          const params = { ...scope, ref: item.ref, startLine: Math.max(1, item.line - 2), endLine: item.line + 2 };
+          const source = await apiJson("/api/query", { method: "POST", signal,
+            headers: { "Content-Type": "application/json" }, body: JSON.stringify({ tool: "vault_read", params }) });
+          preview.textContent = source.text;
+        } catch (error) {
+          preview.textContent = "读取失败，" + error.message;
+        } finally {
+          preview.hidden = false;
+          read.textContent = "收起源码";
+          read.disabled = false;
+        }
+      }, "btn sm");
+      row.appendChild(read);
+      section.appendChild(preview);
+    }
+    row.appendChild(btn("复制引用", () => void copyText(item.ref, "资料引用"), "btn sm"));
+    if (item.finding) section.appendChild(el("div", { className: "manual-finding", text: item.finding }));
+    results.appendChild(section);
+  }
+}
+
+function openLookup({ kind, packId, slug, cfg }, action) {
+  const related = action === "related";
+  const title = related ? "关联检索" : "查手册";
   const input = (label, placeholder) => el("input", { className: "input", type: "text", placeholder,
-    attrs: { "aria-label": label, maxlength: "100", autocomplete: "off" } });
-  const query = input("型号、文档号或主题", "如 STM32F407 或 RM0008");
-  const peripheral = input("外设", "如 SPI1");
-  const register = input("寄存器", "如 CR1");
+    attrs: { "aria-label": label, maxlength: "240", autocomplete: "off" } });
+  const spec = related ? [
+    ["query", "函数名、寄存器或示例目录", "HAL_SPI_Init、SPI1.CR1 或 examples/SPI"],
+    ["model", "芯片型号", "选填，精确匹配"], ["version", "SDK 版本", "选填，如 1.28.2"],
+  ] : [
+    ["query", "型号、文档号或主题", "如 STM32F407 或 RM0008"],
+    ["peripheral", "外设", "如 SPI1"], ["register", "寄存器", "如 CR1"],
+  ];
+  const controls = spec.map(([key, label, hint]) => ({ key, label, node: input(label, hint) }));
+  const query = controls[0].node;
   const status = el("div", { className: "manual-status", attrs: { role: "status" },
     text: kind === "project" ? "仅查当前项目及已挂载的资料包。" : "仅查当前资料包。" });
   const results = el("div");
-  const fields = el("div", { className: "manual-fields" }, field("型号、文档号或主题", query),
-    field("外设", peripheral), field("寄存器", register));
+  const fields = el("div", { className: "manual-fields" }, controls.map(({ label, node }) => field(label, node)));
   const controller = new AbortController();
-  const submit = btn("查找手册", async () => {
+  const submit = btn(related ? "查找关联" : "查找手册", async () => {
     const scope = kind === "project" ? { project: slug } : { packId };
-    const params = { action: "manual", ...scope, query: query.value.trim(),
-      peripheral: peripheral.value.trim(), register: register.value.trim() };
+    const params = { action, ...scope };
+    for (const { key, node } of controls) if (node.value.trim()) params[key] = node.value.trim();
+    clearNode(results);
     if (!params.query && !params.peripheral && !params.register) {
-      status.textContent = "请至少填写一项。";
+      status.textContent = related ? "请填写函数名、寄存器或示例目录。" : "请至少填写一项。";
       query.focus();
       return;
     }
-    clearNode(results);
     submit.disabled = fields.inert = true;
-    status.textContent = "正在筛选手册并核对正文，关闭窗口可取消…";
+    status.textContent = related ? "正在检索关联并核对手册，关闭窗口可取消…" : "正在筛选手册并核对正文，关闭窗口可取消…";
     try {
       const data = await apiJson("/api/query", { method: "POST", signal: controller.signal,
         headers: { "Content-Type": "application/json" }, body: JSON.stringify({ tool: "vault_query", params }) });
+      if (related) return renderRelatedResults(data, results, status, scope, controller.signal);
       const manuals = data.meta.manuals ?? [];
       status.textContent = manuals.length ? `候选手册 ${manuals.length} 本 · 页码按 PDF 文件从 1 开始${data.meta.truncated ? " · 部分候选已省略" : ""}` : data.text;
       for (const item of manuals) {
@@ -1098,7 +1149,7 @@ function openManualSearch({ kind, packId, slug, cfg }) {
     }
   }, "btn primary");
   fields.addEventListener("keydown", e => { if (e.key === "Enter" && !e.isComposing) submit.click(); });
-  showModal("查手册 · " + cfg.name, el("div", {}, fields, status, results),
+  showModal(title + " · " + cfg.name, el("div", {}, fields, status, results),
     [btn("关闭", closeModal, "btn ghost"), submit], { wide: true, onClose: () => controller.abort() });
   query.focus();
 }
@@ -1118,7 +1169,8 @@ function renderPackView() {
         "div",
         { className: "head-actions" },
         btn("导入", () => { state.stagedTargetPackId = packId; state.activeView = "ingest"; renderAll(); }, "btn primary"),
-        btn("查手册", () => openManualSearch(entry)),
+        btn("关联检索", () => openLookup(entry, "related")),
+        btn("查手册", () => openLookup(entry, "manual")),
         btn("新建笔记", () => openNoteModal(packId, null)),
         el("button", { className: "icon-btn", type: "button", title: "设置", attrs: { "aria-label": "设置" }, on: { click: () => openPackSettingsModal(entry) } }, svgIcon("moreHorizontal", 16)),
       ),
