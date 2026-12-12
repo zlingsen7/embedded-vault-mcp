@@ -17,6 +17,7 @@ import {
 } from "../domain/types.js";
 import { PackIndexResult, VaultIndexer } from "../indexers/indexer.js";
 import { applyImport, ImportPreview, ImportTarget, planImport, validatePlan } from "./import_plan.js";
+import { detectMetadata, MetadataGroupSchema } from "./metadata.js";
 import { VaultDb } from "../storage/db.js";
 import { VaultManager, resolveSafePath } from "../vault/layout.js";
 import {
@@ -88,6 +89,7 @@ const StagedItemSchema = z.object({
 export type StagedItem = z.infer<typeof StagedItemSchema>;
 
 const StagedBatchSchema = z.object({
+  metadataGroups: z.array(MetadataGroupSchema).default([]),
   batchId: z.string().min(1),
   createdAt: z.string().min(1),
   items: z.array(StagedItemSchema),
@@ -173,7 +175,8 @@ function joinPosix(prefix: string, rel: string): string {
 
 function readTextSnippet(absPath: string): string | undefined {
   const ext = path.extname(absPath).toLowerCase();
-  if (!TEXT_SNIPPET_EXTENSIONS.has(ext)) {
+  if (!TEXT_SNIPPET_EXTENSIONS.has(ext) && ext !== ".ioc" &&
+      !/^(?:sdkconfig(?:\.defaults(?:\.[\w-]+)?)?|version\.cmake)$/i.test(path.basename(absPath))) {
     return undefined;
   }
   const fd = fs.openSync(absPath, "r");
@@ -820,7 +823,15 @@ export class IngestionManager {
       }
     }
 
+    // Keep the selected directory / archive name as evidence without changing import paths.
+    const metadataGroups = detectMetadata(stagedEntries.map((entry, i) => ({
+      ...batchInputs[i],
+      id: `item-${i}`,
+      container: path.isAbsolute(entry.sourceName) ? path.basename(entry.sourceName)
+        : isSupportedArchive(entry.sourceName) ? entry.sourceName : undefined,
+    })));
     const batch: StagedBatch = {
+      metadataGroups,
       batchId,
       createdAt: new Date().toISOString(),
       items,

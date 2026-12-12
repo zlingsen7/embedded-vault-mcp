@@ -7,6 +7,7 @@ import { strToU8, zipSync } from "fflate";
 import { afterEach, describe, expect, it } from "vitest";
 import YAML from "yaml";
 import { WorkspaceLinkConfigSchema } from "../src/domain/types.js";
+import type { StagedBatch } from "../src/ingest/pipeline.js";
 import { createPanelServer, startPanelServer } from "../src/panel/server.js";
 import { VaultDb } from "../src/storage/db.js";
 import { VaultManager } from "../src/vault/layout.js";
@@ -1032,6 +1033,64 @@ describe("Panel HTTP server and REST API integration", () => {
 
     dst.db.checkFtsIntegrity();
   });
+});
+
+it("returns separate SDK suggestions for mixed archives without changing target paths", async () => {
+  const { baseUrl, vault, db } = await startTestServer();
+  vault.createSharedPack({ kind: "chip", slug: "demo", name: "Demo" });
+  const form = new FormData();
+  form.append("files", new Blob([zipSync({
+    "package.xml": strToU8('<Package><PackDescription Release="FW.F4.1.28.0"/></Package>'),
+    "Drivers/stm32f407xx.h": strToU8("int read_sensor(void);"),
+  })]), "STM32Cube_FW_F4_V1.27.0.zip");
+  form.append("files", new Blob([zipSync({
+    "tools/cmake/version.cmake": strToU8("set(IDF_VERSION_MAJOR 5)\nset(IDF_VERSION_MINOR 3)\nset(IDF_VERSION_PATCH 2)"),
+    "examples/demo/sdkconfig": strToU8('CONFIG_IDF_TARGET="esp32s3"'),
+    "components/other.h": strToU8("int other(void);"),
+  })]), "esp-idf.zip");
+  const staged = await fetchJson<StagedBatch>(baseUrl + "/api/ingest/stage-upload", {
+    method: "POST", body: form,
+  });
+  expect(staged.status).toBe(200);
+  const { metadataGroups, items, ignoredItems, batchId } = staged.data;
+  expect(metadataGroups).toHaveLength(2);
+  expect(metadataGroups.flatMap(g => g.itemIds).sort()).toEqual([...items, ...ignoredItems].map(i => i.id).sort());
+  const cube = metadataGroups.find(g => g.root.startsWith("STM32Cube"))!;
+  const idf = metadataGroups.find(g => g.root === "esp-idf.zip")!;
+  expect(cube.fields.version.value).toBe("1.28.0");
+  expect(cube.fields.model.value).toBeNull();
+  expect(idf.fields.version.value).toBe("5.3.2");
+  expect(idf.fields.model.value).toBeNull();
+  expect(idf.fields.model.candidates[0]).toMatchObject({ scope: "project", value: "ESP32-S3" });
+  const endpoint = baseUrl + "/api/ingest/batches/" + batchId;
+  const post = <T>(route: string, body: unknown) => fetchJson<T>(endpoint + route, {
+    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+  });
+  const pack = { packKind: "chip", packSlug: "demo" };
+  const preview = await post<{ previewId: string }>("/preview", pack);
+  expect(preview.status).toBe(200);
+  expect((await post("/commit", { ...pack, previewId: preview.data.previewId })).status).toBe(200);
+  expect(db.getAssetByPath("chip:demo", "sdk/Drivers/stm32f407xx.h")).not.toBeNull();
+  expect(db.getAssetByPath("chip:demo", "sdk/components/other.h")).not.toBeNull();
+});
+
+it("uses the selected local SDK folder as evidence without exposing absolute metadata paths", async () => {
+  const { baseUrl } = await startTestServer();
+  const dir = path.join(makeTempDir("sdk-metadata-"), "STM32Cube_FW_F4_V1.28.0");
+  fs.mkdirSync(dir);
+  fs.writeFileSync(path.join(dir, "board.ioc"), "Mcu.UserName=STM32F407VGT6\r\n");
+  fs.writeFileSync(path.join(dir, "driver.h"), "int demo(void);");
+  const result = await fetchJson<StagedBatch>(baseUrl + "/api/ingest/stage-path", {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ localPath: dir }),
+  });
+  expect(result.status).toBe(200);
+  const groups = result.data.metadataGroups;
+  expect(groups).toHaveLength(1);
+  expect(groups[0].root).toBe(path.basename(dir));
+  expect(groups[0].fields.version.value).toBe("1.28.0");
+  expect(groups[0].fields.model.candidates[0].source).toBe("STM32Cube_FW_F4_V1.28.0/board.ioc");
+  expect(JSON.stringify(groups)).not.toContain("sdk-metadata-");
 });
 
 it("requires a fresh preview and explicit consent before replacing a file in a batch", async () => {
