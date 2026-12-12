@@ -109,6 +109,7 @@ export const QUERY_DISPATCH: Record<VaultQueryAction, QueryActionRunner> = {
     qs.getPlatformOverview({
       ...pickScope(args),
       ...(args.query !== undefined ? { pdfQuery: args.query } : {}),
+      ...(args.limit !== undefined ? { limit: args.limit } : {}),
     }),
   symbol: (qs, args) =>
     qs.lookupSymbol({

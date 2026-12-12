@@ -95,7 +95,7 @@ The server exposes 3 consolidated tools (2 read-only tools and 1 guarded private
 
 | Tool | Purpose | Budget / safety guard |
 | --- | --- | --- |
-| `vault_query` | Unified read query via `action`: `overview`, `symbol`, `register`, `examples`, `code`, or `notes` | `overview` 3,800 chars (collapses PDFs > 15); `symbol` 4,800 chars (max 10); `register` 4,000 chars; `examples` 3,200 chars (L2 cards only); `code` 4,000 chars (skips files > 2 MB); `notes` 4,800 chars (private first) |
+| `vault_query` | Unified read query via `action`: `overview`, `symbol`, `register`, `examples`, `code`, or `notes` | `overview` 3,800 chars (collapses catalogs over 15 PDFs or too long to fit), `symbol` 4,800 chars (max 10), `register` 4,000 chars, `examples` 3,200 chars (L2 cards only), `code` 4,000 chars (skips files > 2 MB), `notes` 4,800 chars (private first) |
 | `vault_read` | Bounded line-numbered slice from `<packId>:<relPath>` or jump by `symbol` | 6,800 chars; max 150 lines; strips license headers |
 | `vault_save_note` | Write or append a note in the active private project's `notes/` | 256 KB max; allowlisted text extensions; non-empty content |
 
@@ -146,4 +146,14 @@ local_assets:
 
 ## Pairing with `pdf-mcp`
 
-`embedded-vault-mcp` does not extract or stream raw PDF text into tool responses. Instead, it classifies PDFs (`datasheet`, `reference_manual`, `schematic`, `errata`, `app_note`, `general`) and prints their exact filesystem `absPath` in `vault_query(action='overview')`. When an agent needs electrical tables, timing diagrams, or schematic pages, it reads the `absPath` from `vault_query(action='overview')` and passes that path directly to `pdf-mcp`.
+Call `vault_query` with `{"action":"overview"}` to see the active packs and PDF catalog. Large catalogs collapse into counts by subtype (`datasheet`, `reference_manual`, `schematic`, `errata`, `app_note`, `general`).
+
+To find a specific manual, pass a nonblank `query` to the same tool. For example, the following arguments return only PDF matches in the active scope.
+
+```json
+{ "action": "overview", "query": "stm32f407 reference manual", "limit": 3 }
+```
+
+Each whitespace-separated term must match somewhere in the pack ID, path, subtype, or summary. Matching ignores case. The response shows the number of matches and up to `limit` complete paths (1–15, default 15) within 3,800 characters. Add a filename or document number to narrow a long list.
+
+Pass the absolute path directly to `pdf-mcp` to read tables, diagrams, or schematic pages. Embedded Vault searches catalog metadata only and leaves PDF contents out of MCP responses.

@@ -57,6 +57,7 @@ export interface QueryResult {
 
 export interface GetPlatformOverviewOptions extends QueryScopeOverride {
   pdfQuery?: string;
+  limit?: number;
 }
 
 export interface LookupSymbolOptions extends QueryScopeOverride {
@@ -140,6 +141,10 @@ function truncateText(raw: string, maxChars: number): string {
     return cleaned;
   }
   return `${cleaned.slice(0, Math.max(0, maxChars - 3)).trimEnd()}...`;
+}
+
+function formatPdfRow(pdf: AssetRecord): string {
+  return `- [${pdf.pdfSubtype ?? "general"}] (${pdf.packId}) ${pdf.absPath}`;
 }
 
 function formatPreviewLines(preview: string, maxLines = 12, maxChars = 600): string {
@@ -446,8 +451,63 @@ export class QueryService {
     };
   }
 
+  private searchPdfCatalog(
+    scope: ResolvedScope,
+    pdfAssets: AssetRecord[],
+    pdfQuery: string,
+    requestedLimit?: number,
+  ): QueryResult {
+    const terms = pdfQuery.toLowerCase().split(/\s+/);
+    const matches = pdfAssets.filter((pdf) => {
+      const metadata = [
+        pdf.packId, pdf.relPath, pdf.absPath, pdf.pdfSubtype ?? "general", pdf.summary,
+      ].join(" ").toLowerCase();
+      return terms.every((term) => metadata.includes(term));
+    });
+    if (!matches.length) {
+      return this.buildResult(
+        `No PDFs matching "${truncateText(pdfQuery, 160)}" (${pdfAssets.length} total in scope).`,
+        OVERVIEW_CHAR_BUDGET, scope, 0,
+      );
+    }
+
+    const maxRows = OVERVIEW_PDF_COLLAPSE_THRESHOLD;
+    const limit = clampBounded(requestedLimit, maxRows, 1, maxRows);
+    const title = `## PDF Catalog (for pdf-mcp, scope: ${scope.mode})`;
+    const hint = "Refine `query` by pack, subtype or filename to narrow the results.";
+    const rows: string[] = [];
+    // Reserve room for the count and hint so a path is never cut in half.
+    const count = (shown: number) => `Showing ${shown} of ${matches.length} PDFs.`;
+    let remaining = OVERVIEW_CHAR_BUDGET - title.length - count(limit).length - hint.length - 2;
+    for (const pdf of matches) {
+      if (rows.length === limit) break;
+      const row = formatPdfRow(pdf);
+      if (row.length + 1 > remaining) continue;
+      rows.push(row);
+      remaining -= row.length + 1;
+    }
+    const lines = [title, count(rows.length), ...rows];
+    const omitted = rows.length < matches.length;
+    if (omitted) {
+      lines.push(rows.length ? hint : "Matching paths exceed the response budget.");
+    }
+    const result = this.buildResult(lines.join("\n"), OVERVIEW_CHAR_BUDGET, scope, rows.length);
+    result.meta.truncated ||= omitted;
+    return result;
+  }
+
   getPlatformOverview(opts?: GetPlatformOverviewOptions): QueryResult {
     const scope = this.resolveCallScope(opts);
+    const pdfAssets = this.db.listAssets({
+      packIds: scope.allowedPackIds,
+      category: "pdf",
+    });
+    const pdfQuery = opts?.pdfQuery?.trim();
+    if (pdfQuery) {
+      // A long notes outline must not displace an explicitly requested PDF path.
+      return this.searchPdfCatalog(scope, pdfAssets, pdfQuery, opts?.limit);
+    }
+
     const manifest = this.vault.readManifest();
     const stats = this.db.getStats(scope.allowedPackIds);
     const peripherals = this.db.listDistinctPeripherals(scope.allowedPackIds);
@@ -455,11 +515,6 @@ export class QueryService {
       packIds: scope.allowedPackIds,
       limit: 200,
     });
-    const pdfAssets = this.db.listAssets({
-      packIds: scope.allowedPackIds,
-      category: "pdf",
-    });
-
     const privateLabels: string[] = [];
     const sharedLabels: string[] = [];
     for (const packId of scope.allowedPackIds) {
@@ -490,8 +545,33 @@ export class QueryService {
       `Peripherals (${peripherals.length}): ${peripherals.length > 0 ? peripherals.join(", ") : "none"}`,
     );
 
-    lines.push("");
-    lines.push("## Notes Outline");
+    lines.push("", "## PDF Catalog (for pdf-mcp)");
+    // Leave room for the notes heading and truncation marker after the last path.
+    const catalogBudget = OVERVIEW_CHAR_BUDGET - lines.join("\n").length - 64;
+    const pdfRows = pdfAssets.length <= OVERVIEW_PDF_COLLAPSE_THRESHOLD
+      ? pdfAssets.map(formatPdfRow)
+      : null;
+    if (pdfAssets.length === 0) {
+      lines.push("(no PDFs in scope)");
+    } else if (pdfRows && pdfRows.join("\n").length < catalogBudget) {
+      lines.push(...pdfRows);
+    } else {
+      const subtypeCounts = new Map<string, number>();
+      for (const pdf of pdfAssets) {
+        const subtype = pdf.pdfSubtype ?? "general";
+        subtypeCounts.set(subtype, (subtypeCounts.get(subtype) ?? 0) + 1);
+      }
+      const breakdown = Array.from(subtypeCounts.entries())
+        .sort((a, b) => a[0].localeCompare(b[0]))
+        .map(([subtype, cnt]) => `${subtype}: ${cnt}`)
+        .join(", ");
+      lines.push(
+        `Collapsed ${pdfAssets.length} PDFs by subtype: ${breakdown}.`,
+        'Use vault_query(action="overview", query="datasheet") to find paths by pack, subtype or filename.',
+      );
+    }
+
+    lines.push("", "## Notes Outline");
     if (noteSections.length === 0) {
       lines.push("(no indexed notes in scope)");
     } else {
@@ -514,45 +594,6 @@ export class QueryService {
       });
       for (const group of orderedGroups) {
         lines.push(`- ${group.packId}:${group.relPath}: ${group.headings.join("; ")}`);
-      }
-    }
-
-    lines.push("");
-    lines.push("## PDF Catalog (for pdf-mcp)");
-    const pdfQuery = opts?.pdfQuery?.trim() ?? "";
-    if (pdfAssets.length === 0) {
-      lines.push("(no PDFs in scope)");
-    } else if (!pdfQuery && pdfAssets.length > OVERVIEW_PDF_COLLAPSE_THRESHOLD) {
-      const subtypeCounts = new Map<string, number>();
-      for (const pdf of pdfAssets) {
-        const subtype = pdf.pdfSubtype ?? "general";
-        subtypeCounts.set(subtype, (subtypeCounts.get(subtype) ?? 0) + 1);
-      }
-      const breakdown = Array.from(subtypeCounts.entries())
-        .sort((a, b) => a[0].localeCompare(b[0]))
-        .map(([subtype, cnt]) => `${subtype}: ${cnt}`)
-        .join(", ");
-      lines.push(
-        `Collapsed ${pdfAssets.length} PDFs (>${OVERVIEW_PDF_COLLAPSE_THRESHOLD} threshold): ${breakdown}.`,
-      );
-      lines.push(
-        'Pass `pdfQuery` (e.g. "datasheet", "errata", or a chip/peripheral term) to expand matching PDFs and absolute paths.',
-      );
-    } else {
-      const queryLower = pdfQuery.toLowerCase();
-      const matched = pdfQuery
-        ? pdfAssets.filter((pdf) =>
-            `${pdf.packId} ${pdf.relPath} ${pdf.absPath} ${pdf.pdfSubtype ?? ""} ${pdf.summary ?? ""}`
-              .toLowerCase()
-              .includes(queryLower),
-          )
-        : pdfAssets;
-      if (matched.length === 0) {
-        lines.push(`No PDFs matching "${pdfQuery}" (${pdfAssets.length} total in scope).`);
-      } else {
-        for (const pdf of matched) {
-          lines.push(`- [${pdf.pdfSubtype ?? "general"}] (${pdf.packId}) ${pdf.absPath}`);
-        }
       }
     }
 
@@ -801,7 +842,7 @@ export class QueryService {
     }
 
     const cards: string[] = [
-      `Examples (${examples.length}, L2 summary cards; use read_source on keyFiles for code):`,
+      `Examples (${examples.length}, L2 summary cards; use vault_read with a key file ref for code):`,
     ];
     for (const ex of examples) {
       const refs = ex.keyFiles.slice(0, 8).map((kf) => formatExampleKeyFileRef(ex, kf));
@@ -902,7 +943,7 @@ export class QueryService {
     const pattern = opts.pattern.trim();
     if (!pattern) {
       return this.buildResult(
-        "Provide a non-empty search `pattern`.",
+        "Provide a non-empty search `query`.",
         CODE_SEARCH_CHAR_BUDGET,
         scope,
         0,
@@ -1174,7 +1215,7 @@ export class QueryService {
     });
 
     const lines: string[] = [
-      `Board & pack notes TOC (${sections.length} section(s) in scope; pass \`topic\` to read content):`,
+      `Board & pack notes TOC (${sections.length} section(s) in scope; pass \`query\` to read content):`,
     ];
     for (const group of ordered) {
       lines.push(`- ${group.packId}:${group.relPath}`);

@@ -436,7 +436,8 @@ describe("anti-bloat primitives", () => {
 
       const collapsed = qs.getPlatformOverview();
       expect(collapsed.text).toContain(`Collapsed ${OVERVIEW_PDF_COLLAPSE_THRESHOLD + 3} PDFs`);
-      expect(collapsed.text).toContain("pdfQuery");
+      expect(collapsed.text).toContain('vault_query(action="overview", query="datasheet")');
+      expect(collapsed.text).not.toContain("pdfQuery");
       expect(collapsed.text).not.toContain("STM32_App_Note_AN5010.pdf");
 
       const expanded = qs.getPlatformOverview({ pdfQuery: "errata" });
@@ -445,6 +446,48 @@ describe("anti-bloat primitives", () => {
       const errataAbs = fixture.pdfPaths.find((p) => p.endsWith("ES0182_Silicon_Errata.pdf"));
       expect(errataAbs).toBeDefined();
       expect(expanded.text).toContain(errataAbs!);
+      expect(expanded.meta).toMatchObject({ resultCount: 1, truncated: false });
+      const limited = qs.getPlatformOverview({ pdfQuery: "chip:stm32f407", limit: 999 });
+      expect(limited.meta).toMatchObject({ resultCount: 15, truncated: true });
+      expect(limited.text).toContain("Showing 15 of 18 PDFs");
+      const other = new QueryService(fixture.vault, fixture.db, { project: "ble-tag" });
+      const isolated = other.getPlatformOverview({ pdfQuery: "errata" });
+      expect(isolated.meta.resultCount).toBe(0);
+      expect(isolated.text).not.toContain(errataAbs!);
+    } finally {
+      fixture.db.close();
+    }
+  });
+
+  it("preserves complete PDF paths within the character budget", () => {
+    const fixture = buildRichFixtureVault({ pdfCount: 0 });
+    try {
+      const qs = new QueryService(fixture.vault, fixture.db, { project: "drone-fc" });
+      const paths = Array.from({ length: 10 }, (_, i) =>
+        path.join(fixture.vaultDir, "manuals/".repeat(70), `guide-${i}.pdf`),
+      );
+      paths.forEach((absPath, i) => fixture.db.upsertAsset({
+        packId: "chip:stm32f407",
+        category: "pdf",
+        relPath: `pdfs/guide-${i}.pdf`,
+        absPath,
+        sizeBytes: 16,
+        mtimeMs: 1000,
+        contentHash: `guide-${i}`,
+        origin: "vault",
+      }));
+      const overview = qs.getPlatformOverview();
+      expect(overview.text).toContain("Collapsed 10 PDFs");
+      expect(overview.text).not.toContain("manuals");
+      const result = qs.getPlatformOverview({ pdfQuery: " GUIDE   STM32F407 " });
+      expect(result.text.length).toBeLessThanOrEqual(3800);
+      expect(result.meta.truncated).toBe(true);
+      expect(result.meta.resultCount).toBeGreaterThan(0);
+      expect(result.meta.resultCount).toBeLessThan(paths.length);
+      const rows = result.text.split("\n").filter((line) => line.startsWith("- ["));
+      expect(rows).toHaveLength(result.meta.resultCount);
+      rows.forEach((row, i) => expect(row.endsWith(paths[i]!)).toBe(true));
+      expect(result.text).toContain("Refine `query`");
     } finally {
       fixture.db.close();
     }
@@ -1192,6 +1235,21 @@ describe("CLI entrypoints and live stdio MCP server integration", () => {
       expect(overviewText).toContain("Drone Flight Controller");
       expect(overviewText).toContain("chip:stm32f407");
       expect(overviewText).not.toContain("ble-tag");
+      expect(overviewText).toContain("Collapsed 18 PDFs");
+
+      const pdfRes = await client.callTool({
+        name: "vault_query",
+        arguments: { action: "overview", query: "STM32F407 errata", limit: 1 },
+      });
+      expect(pdfRes.isError).not.toBe(true);
+      expect(getSingleTextContent(pdfRes)).toContain(fixture.pdfPaths[2]!);
+      expect(getSingleTextContent(pdfRes)).toContain("Showing 1 of 1 PDFs");
+      const limitedPdfRes = await client.callTool({
+        name: "vault_query",
+        arguments: { action: "overview", query: "chip:stm32f407", limit: 2 },
+      });
+      expect(getSingleTextContent(limitedPdfRes)).toContain("Showing 2 of 18 PDFs");
+      expect(getSingleTextContent(limitedPdfRes).match(/\.pdf$/gm)).toHaveLength(2);
 
       const symbolRes = await client.callTool({
         name: "vault_query",
@@ -1225,6 +1283,7 @@ describe("CLI entrypoints and live stdio MCP server integration", () => {
       });
       expect(examplesRes.isError).not.toBe(true);
       const examplesText = getSingleTextContent(examplesRes);
+      expect(examplesText).toContain("vault_read");
       expect(examplesText).toContain("SPI/SPI_DMA");
       expect(examplesText).toContain("HAL_SPI_TransmitReceive_DMA");
       expect(examplesText).not.toContain("EXAMPLE_BODY_ONLY_MARKER_XYZ");
@@ -1248,6 +1307,7 @@ describe("CLI entrypoints and live stdio MCP server integration", () => {
         arguments: { action: "notes" },
       });
       expect(notesTocRes.isError).not.toBe(true);
+      expect(getSingleTextContent(notesTocRes)).toContain("pass `query`");
       expect(getSingleTextContent(notesTocRes)).toContain("project:drone-fc:notes/board_bringup.md");
 
       const readRes = await client.callTool({
