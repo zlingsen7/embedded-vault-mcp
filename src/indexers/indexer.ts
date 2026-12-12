@@ -245,9 +245,10 @@ export class VaultIndexer {
     const candidates: CandidateAsset[] = [];
     for (const category of ALL_CATEGORIES) {
       const catDir = this.vault.categoryDir(validKind, validSlug, category);
+      const categoryPath = toPosix(path.relative(packRoot, catDir));
       for (const fileAbs of walkFilesSafe(catDir)) {
         const subRel = toPosix(path.relative(catDir, fileAbs));
-        const relPath = toPosix(path.relative(packRoot, fileAbs));
+        const relPath = categoryPath + "/" + subRel;
         candidates.push({
           category,
           relPath,
@@ -285,8 +286,9 @@ export class VaultIndexer {
       }
 
       const existingExampleCount = this.db.countExamplesForPack(packId);
-      const needsCodeFtsBackfill = !this.db.hasAnyCodeFts([packId]);
-      const missingRefs = this.db.missingRefFiles(packId);
+      const incrementalCode = !opts?.force && existingAssets.some(a => a.category === "sdk" || a.category === "example");
+      const needsCodeFtsBackfill = incrementalCode && !this.db.hasAnyCodeFts([packId]);
+      const missingRefs = incrementalCode ? this.db.missingRefFiles(packId) : undefined;
 
       let hasExampleCandidates = false;
       let exampleCategoryTouched =
@@ -306,7 +308,7 @@ export class VaultIndexer {
           opts?.pdfSubtypeOverrides?.[candidate.relPath] ??
           opts?.pdfSubtypeOverrides?.[candidate.subRel];
         const isCodeCategory = candidate.category === "sdk" || candidate.category === "example";
-        const needsRefs = existing && missingRefs.has(existing.id);
+        const needsRefs = existing && missingRefs?.has(existing.id);
 
         if (
           !opts?.force &&

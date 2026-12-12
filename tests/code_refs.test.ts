@@ -52,6 +52,29 @@ it("indexes body expressions with actual token lines, excluding prototypes, lite
   ]);
 });
 
+it("upgrades v4 search indexes in place and keeps escaped symbol prefixes literal", () => {
+  fs.writeFileSync(path.join(vault.categoryDir("chip", "test", "sdk"), "demo.c"),
+    "void Test_Fn(void) { Keep(); }\nvoid TestxFn(void) {}");
+  new VaultIndexer(vault, db).indexAll();
+  db.close();
+  const raw = new DatabaseSync(vault.dbPath);
+  raw.exec("DROP INDEX idx_symbol_prefix; DROP INDEX idx_register_lookup; DROP INDEX idx_asset_size;" +
+    "UPDATE schema_meta SET value='4' WHERE key='schema_version';");
+  raw.close();
+  db = new VaultDb(vault.dbPath);
+  expect(db.findSymbolsExact({ ...scope, name: "test_f" }).map(s => s.name)).toEqual(["Test_Fn"]);
+  expect(db.findCodeRefs(scope, { target: "Keep" })).toHaveLength(1);
+  expect(db.hasAnyCodeFts(["chip:test"])).toBe(true);
+  expect(db.hasAnyCodeFts(["chip:empty"])).toBe(false);
+  const verify = new DatabaseSync(vault.dbPath, { readOnly: true });
+  try {
+    expect(verify.prepare("SELECT name FROM sqlite_master WHERE type='index' AND name IN " +
+      "('idx_symbol_prefix','idx_register_lookup','idx_asset_size')").all()).toHaveLength(3);
+  } finally {
+    verify.close();
+  }
+});
+
 it("backfills a v3 database once and tracks edits, exact example boundaries, moves and deletion", async () => {
   const dir = vault.categoryDir("chip", "test", "example");
   for (const sub of ["SPI", "SPI_DMA"]) {

@@ -1213,14 +1213,14 @@ export class VaultDb {
   }
 
   hasAnyCodeFts(packIds?: string[]): boolean {
-    const filter = packFilterClause("pack_id", packIds);
+    if (!packIds) return !!this.prepare("SELECT 1 FROM code_fts LIMIT 1").get();
+    const filter = packFilterClause("a.pack_id", packIds);
     if (!filter) {
       return false;
     }
-    const whereSql = filter.clause ? `WHERE ${filter.clause}` : "";
-    const row = this.prepare(`SELECT 1 AS hit FROM code_fts ${whereSql} LIMIT 1`).get(
-      ...filter.params,
-    );
+    // The FTS pack_id column is unindexed. Probe rowids from the indexed asset table instead.
+    const row = this.prepare(`SELECT 1 FROM assets a CROSS JOIN code_fts f ON f.rowid = a.id
+      WHERE ${filter.clause} AND a.category IN ('sdk','example') LIMIT 1`).get(...filter.params);
     return row !== undefined;
   }
 

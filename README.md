@@ -139,6 +139,12 @@ The server exposes 3 consolidated tools (2 read-only tools and 1 guarded private
 | `vault_read` | Bounded line-numbered slice from `<packId>:<relPath>` or jump by `symbol` | 6,800 chars; max 150 lines; strips license headers |
 | `vault_save_note` | Write or append a note in the active private project's `notes/` | 256 KB max; allowlisted text extensions; non-empty content |
 
+### Performance checks
+
+Run `npm run benchmark` for a disposable SDK, SVD, source search and local HTTP benchmark. Add `-- --pdf` with a working local PDF-MCP to include page verification. The script checks the returned evidence and reports first-request times separately from medians of subsequent requests. See [measured results and limits](docs/performance.md).
+
+Database schema 5 adds indexes for case-insensitive symbol prefixes, register lookups and file sizes. Restart all services together after updating. A version 4 database upgrades on open. Earlier versions also need one index refresh for source references.
+
 ### Filter by confirmed SDK metadata
 
 Start with `vault_query` and `{"action":"overview"}` to see confirmed labels in scope. All eight query actions accept optional `vendor`, `series`, `model`, `sdk` and `version` fields. Each supplied value must match exactly, ignoring ASCII letter case. Filters apply together before result limits. Unconfirmed files remain visible in ordinary queries. Filtered queries exclude them and never fall back to another version.
@@ -237,6 +243,8 @@ Vault starts a local stdio process for page verification in `manual` and `relate
 | `off` | Return scoped candidates and search terms only |
 
 No executable, URL or arbitrary file path can be supplied as a tool argument. Missing tools, timeouts, scans without searchable text, and unverified hits do not produce page citations. The adapter allows 15 seconds per call and 35 seconds for the PDF session. It does not perform bulk OCR. Reindex externally changed PDFs before searching again.
+
+The panel and MCP server each keep at most one idle PDF client for 30 seconds. A process-local cache holds up to 128 verified page findings for five minutes. Cache hits still require an accessible in-scope asset with matching SHA-256, document path, command and search terms. Failed and unverified lookups are retried. Restart Vault after changing the PDF-MCP installation.
 
 ### Use a separately connected PDF-MCP client
 
