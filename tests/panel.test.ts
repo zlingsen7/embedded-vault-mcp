@@ -1033,3 +1033,41 @@ describe("Panel HTTP server and REST API integration", () => {
     dst.db.checkFtsIntegrity();
   });
 });
+
+it("requires a fresh preview and explicit consent before replacing a file in a batch", async () => {
+  const { baseUrl, vault, db } = await startTestServer();
+  vault.createSharedPack({ kind: "chip", slug: "demo", name: "Demo" });
+  const dir = vault.categoryDir("chip", "demo", "note");
+  const existing = path.join(dir, "last.md");
+  fs.writeFileSync(existing, "old");
+  const post = <T>(url: string, data: unknown) => fetchJson<T>(baseUrl + url, {
+    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(data),
+  });
+  const { data } = await post<{ batchId: string }>("/api/ingest/stage-upload", {
+    files: ["first.md", "last.md"].map(name => ({ name, contentBase64: Buffer.from("new").toString("base64") })),
+  });
+  const batch = `/api/ingest/batches/${data.batchId}`;
+  const pack = { packKind: "chip", packSlug: "demo" };
+  const preview = await post<{ previewId: string; items: {status: string}[] }>(batch + "/preview", pack);
+  expect(preview.status).toBe(200);
+  expect(preview.data.items[1].status).toBe("conflict");
+  expect((await post(batch + "/commit", pack)).status).toBe(409);
+  const replace = { ...pack, overrides: { "item-1": { category: "note", replace: true } } };
+  expect((await post(batch + "/commit", replace)).status).toBe(409);
+  fs.writeFileSync(existing, "alt");
+  const stale = await post<{preview: {previewId: string}}>(batch + "/commit", {
+    ...replace, previewId: preview.data.previewId,
+  });
+  expect(stale.status).toBe(409);
+  expect(stale.data.preview.previewId).not.toBe(preview.data.previewId);
+  expect(fs.readdirSync(dir)).toEqual(["last.md"]);
+  expect(fs.readFileSync(existing, "utf8")).toBe("alt");
+  expect(db.listAssets({ packIds: ["chip:demo"] })).toEqual([]);
+  const confirmed = await post<{importedCount: number}>(batch + "/commit", {
+    ...replace, previewId: stale.data.preview.previewId,
+  });
+  expect(confirmed.status).toBe(200);
+  expect(confirmed.data.importedCount).toBe(2);
+  expect(fs.readFileSync(existing, "utf8")).toBe("new");
+  expect(db.listAssets({ packIds: ["chip:demo"] })).toHaveLength(2);
+});

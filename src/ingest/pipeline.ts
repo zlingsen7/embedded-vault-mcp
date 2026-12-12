@@ -16,6 +16,7 @@ import {
   parsePackId,
 } from "../domain/types.js";
 import { PackIndexResult, VaultIndexer } from "../indexers/indexer.js";
+import { applyImport, ImportPreview, ImportTarget, planImport, validatePlan } from "./import_plan.js";
 import { VaultDb } from "../storage/db.js";
 import { VaultManager, resolveSafePath } from "../vault/layout.js";
 import {
@@ -98,12 +99,14 @@ const StagedBatchSchema = z.object({
 export type StagedBatch = z.infer<typeof StagedBatchSchema>;
 
 export interface BatchItemOverride {
+  replace?: boolean;
   category: AssetCategory | "ignore";
   relPath?: string;
   pdfSubtype?: PdfSubtype;
 }
 
 export interface CommitBatchOptions {
+  previewId?: string;
   packKind: PackKind;
   packSlug: string;
   overrides?: Record<string, BatchItemOverride>;
@@ -157,7 +160,7 @@ interface StagingContext {
   archiveSeq: number;
   archiveCount: number;
   warnings: string[];
-  stagedEntries: Map<string, StagedEntry>;
+  stagedEntries: StagedEntry[];
 }
 
 function toPosix(p: string): string {
@@ -493,6 +496,7 @@ export class IngestionManager {
         continue;
       }
       const dir = path.join(this.stagingRoot, entry.name);
+      if (fs.existsSync(path.join(dir, "recovery"))) continue;
       const manifestPath = path.join(dir, "batch.json");
       let timestampMs = fs.statSync(dir).mtimeMs;
       if (fs.existsSync(manifestPath)) {
@@ -521,7 +525,7 @@ export class IngestionManager {
       archiveSeq: 0,
       archiveCount: 0,
       warnings: [],
-      stagedEntries: new Map<string, StagedEntry>(),
+      stagedEntries: [],
     };
   }
 
@@ -541,7 +545,7 @@ export class IngestionManager {
       return this.finalizeStagedBatch(
         batchId,
         batchDir,
-        Array.from(ctx.stagedEntries.values()),
+        ctx.stagedEntries,
         ctx.warnings,
         ctx.archiveCount,
       );
@@ -573,7 +577,7 @@ export class IngestionManager {
     if (ctx.remainingBytes < 0) {
       throw new Error(`Batch exceeds maxTotalBytes limit (${ctx.maxTotalBytes})`);
     }
-    ctx.stagedEntries.set(safeRel, {
+    ctx.stagedEntries.push({
       relPath: safeRel,
       stagedAbsPath,
       sourceName,
@@ -829,70 +833,87 @@ export class IngestionManager {
     return batch;
   }
 
-  commitBatch(batchId: string, opts: CommitBatchOptions): CommitImportResult {
-    const packKind = PackKindSchema.parse(opts.packKind);
-    const packSlug = PackSlugSchema.parse(opts.packSlug);
-    assertPackExists(this.vault, packKind, packSlug);
 
+  private prepareBatch(batchId: string, opts: CommitBatchOptions) {
+    const kind = PackKindSchema.parse(opts.packKind);
+    const slug = PackSlugSchema.parse(opts.packSlug);
+    assertPackExists(this.vault, kind, slug);
+    const root = this.vault.packRootDir(kind, slug);
     const batchDir = this.resolveBatchDir(batchId);
+    this.assertNoRecovery(batchDir);
     const batch = this.getBatch(batchId);
-    const packRoot = this.vault.packRootDir(packKind, packSlug);
-
-    let importedCount = 0;
-    let skippedCount = 0;
-    const pdfSubtypeOverrides: Record<string, PdfSubtype> = {};
-
-    const allItems = [...batch.items, ...batch.ignoredItems];
-    for (const item of allItems) {
-      const override = opts.overrides?.[item.id] ?? opts.overrides?.[item.relPath];
-      const effectiveCategory = override?.category ?? item.category;
-
-      if (effectiveCategory === "ignore") {
-        skippedCount += 1;
+    const targets: ImportTarget[] = [];
+    const ignored: string[] = [];
+    for (const item of [...batch.items, ...batch.ignoredItems]) {
+      const override = opts.overrides?.[item.id] ??
+        (Object.hasOwn(opts.overrides ?? {}, item.relPath) ? opts.overrides?.[item.relPath] : undefined);
+      const selected = override?.category ?? item.category;
+      if (selected === "ignore") {
+        ignored.push(item.id);
         continue;
       }
-
-      const validCategory = AssetCategorySchema.parse(effectiveCategory);
-      const targetSubRel = override?.relPath
-        ? stripCategoryPrefix(override.relPath, validCategory)
-        : stripCategoryPrefix(item.relPath, validCategory);
-      if (!targetSubRel) {
-        throw new Error(`Invalid empty target path for staged item "${item.relPath}"`);
+      const category = AssetCategorySchema.parse(selected);
+      const subRel = stripCategoryPrefix(override?.relPath ?? item.relPath, category);
+      if (!subRel) throw new Error(`Invalid empty target path for "${item.relPath}"`);
+      const dir = this.vault.categoryDir(kind, slug, category);
+      const target = toPosix(path.relative(root, resolveSafePath(dir, subRel)));
+      if (isJunkArchivePath(target) || target.toLowerCase().split("/").includes("node_modules")) {
+        throw new Error(`Invalid import target excluded from indexing: "${target}"`);
       }
-
-      const categoryDir = this.vault.categoryDir(packKind, packSlug, validCategory);
-      fs.mkdirSync(categoryDir, { recursive: true });
-      const destAbs = resolveSafePath(categoryDir, targetSubRel);
-      fs.mkdirSync(path.dirname(destAbs), { recursive: true });
-      fs.copyFileSync(item.stagedAbsPath, destAbs);
-
-      if (validCategory === "pdf") {
-        const pdfSubtype = override?.pdfSubtype ?? item.pdfSubtype;
-        if (pdfSubtype) {
-          const packRel = toPosix(path.relative(packRoot, destAbs));
-          pdfSubtypeOverrides[packRel] = PdfSubtypeSchema.parse(pdfSubtype);
-        }
-      }
-
-      importedCount += 1;
+      const source = resolveSafePath(batchDir, path.relative(batchDir, item.stagedAbsPath));
+      targets.push({
+        id: item.id, target, source, replace: override?.replace === true,
+        pdfSubtype: category === "pdf" ? override?.pdfSubtype ?? item.pdfSubtype : undefined,
+      });
     }
+    const plan = planImport(batchId, makePackId(kind, slug), root, targets, ignored);
+    return { plan, kind, slug, root, batchDir };
+  }
 
-    const indexResult = this.indexer.indexPack(packKind, packSlug, {
-      ...(Object.keys(pdfSubtypeOverrides).length > 0 ? { pdfSubtypeOverrides } : {}),
-    });
+  previewBatch(batchId: string, opts: CommitBatchOptions): ImportPreview {
+    return this.prepareBatch(batchId, opts).plan.preview;
+  }
 
-    fs.rmSync(batchDir, { recursive: true, force: true });
-
+  commitBatch(batchId: string, opts: CommitBatchOptions): CommitImportResult {
+    const { plan, kind, slug, root, batchDir } = this.prepareBatch(batchId, opts);
+    validatePlan(plan, opts.previewId);
+    const pdfSubtypeOverrides: Record<string, PdfSubtype> = {};
+    const importedPaths = new Set<string>();
+    for (const file of plan.files) {
+      if (file.row.action !== "skip") importedPaths.add(file.target);
+      const explicit = opts.overrides?.[file.id]?.pdfSubtype;
+      if (file.pdfSubtype && (file.row.action !== "skip" || explicit)) {
+        pdfSubtypeOverrides[file.target] = PdfSubtypeSchema.parse(file.pdfSubtype);
+      }
+    }
+    const indexResult = applyImport(plan, root, batchDir, () =>
+      this.db.runInTransaction(() =>
+        this.indexer.indexPack(kind, slug, { pdfSubtypeOverrides, importedPaths }),
+      ),
+    );
+    try {
+      fs.rmSync(batchDir, { recursive: true, force: true });
+    } catch (err) {
+      indexResult.warnings.push(`Imported successfully, but staging cleanup failed: ${err}`);
+    }
     return {
-      packId: makePackId(packKind, packSlug),
-      importedCount,
-      skippedCount,
+      packId: plan.preview.packId,
+      importedCount: importedPaths.size,
+      skippedCount: plan.preview.items.length - importedPaths.size,
       indexResult,
     };
   }
 
+  private assertNoRecovery(batchDir: string): void {
+    const recovery = path.join(batchDir, "recovery");
+    if (fs.existsSync(recovery)) {
+      throw new Error(`Unresolved import recovery files in ${recovery}. Inspect before retrying.`);
+    }
+  }
+
   discardBatch(batchId: string): void {
     const batchDir = this.resolveBatchDir(batchId);
+    this.assertNoRecovery(batchDir);
     fs.rmSync(batchDir, { recursive: true, force: true });
   }
 

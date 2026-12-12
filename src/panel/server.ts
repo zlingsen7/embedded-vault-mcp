@@ -23,6 +23,7 @@ import {
   parsePackId,
 } from "../domain/types.js";
 import { VaultIndexer } from "../indexers/indexer.js";
+import { ImportConflictError } from "../ingest/import_plan.js";
 import {
   IngestionManager,
   deleteVaultAsset,
@@ -150,12 +151,14 @@ const StagePathSchema = z.object({
 });
 
 const BatchOverrideSchema = z.object({
+  replace: z.boolean().optional(),
   category: z.union([AssetCategorySchema, z.literal("ignore")]),
   relPath: z.string().min(1).optional(),
   pdfSubtype: PdfSubtypeSchema.optional(),
 });
 
 const CommitBatchSchema = z.object({
+  previewId: z.string().min(1).optional(),
   packKind: PackKindSchema,
   packSlug: PackSlugSchema,
   overrides: z.record(z.string(), BatchOverrideSchema).optional(),
@@ -537,6 +540,10 @@ function getManifestStatKey(vault: VaultManager): string {
 }
 
 function sendError(res: http.ServerResponse, err: unknown): void {
+  if (err instanceof ImportConflictError) {
+    sendJson(res, 409, { error: err.message, preview: err.preview });
+    return;
+  }
   if (err instanceof HttpError) {
     sendJson(res, err.statusCode, {
       error: err.message,
@@ -953,6 +960,11 @@ export function createPanelServer(opts: PanelServerOptions): PanelServerHandle {
       const body = StagePathSchema.parse(await readJsonBody(req));
       const batch = await ingestion.stageLocalPath(body.localPath);
       sendJson(res, 200, batch);
+    }),
+
+    compileRoute("POST", "/api/ingest/batches/:batchId/preview", async ({ req, res, params }) => {
+      const body = CommitBatchSchema.parse(await readJsonBody(req));
+      sendJson(res, 200, ingestion.previewBatch(params.batchId ?? "", body));
     }),
 
     compileRoute("POST", "/api/ingest/batches/:batchId/commit", async ({ req, res, params }) => {

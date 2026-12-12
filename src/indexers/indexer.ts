@@ -23,6 +23,8 @@ import { parseSvdRegisters } from "./svd_parser.js";
 
 export interface IndexPackOptions {
   force?: boolean;
+  /** Rehash these imports even when size and mtime match, and propagate parse errors. */
+  importedPaths?: ReadonlySet<string>;
   pdfSubtypeOverrides?: Record<string, PdfSubtype>;
 }
 
@@ -82,7 +84,7 @@ function toPosix(p: string): string {
   return p.replace(/\\/g, "/");
 }
 
-function sha256File(absPath: string): string {
+export function sha256File(absPath: string): string {
   const hash = crypto.createHash("sha256");
   const fd = fs.openSync(absPath, "r");
   const buf = Buffer.allocUnsafe(64 * 1024);
@@ -100,7 +102,7 @@ function sha256File(absPath: string): string {
   return hash.digest("hex");
 }
 
-function walkFilesSafe(rootDir: string): string[] {
+export function walkFilesSafe(rootDir: string): string[] {
   if (!fs.existsSync(rootDir)) {
     return [];
   }
@@ -304,6 +306,7 @@ export class VaultIndexer {
 
         if (
           !opts?.force &&
+          !opts?.importedPaths?.has(candidate.relPath) &&
           existing &&
           existing.category === candidate.category &&
           existing.absPath === candidate.absPath &&
@@ -446,6 +449,9 @@ export class VaultIndexer {
           }
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
+          if (opts?.importedPaths?.has(candidate.relPath)) {
+            throw new Error(`Failed to index "${candidate.relPath}": ${msg}`, { cause: err });
+          }
           warnings.push(`Failed to index "${candidate.relPath}": ${msg}`);
         }
 

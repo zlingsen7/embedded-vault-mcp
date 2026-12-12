@@ -244,6 +244,9 @@ async function extractZipSafe(
         throw new Error(`Archive exceeds maxTotalBytes limit (${limits.maxTotalBytes})`);
       }
 
+      if (cleanPathsByRaw.has(info.name)) {
+        throw new Error(`Invalid archive: duplicate file entry "${cleanRel}"`);
+      }
       cleanPathsByRaw.set(info.name, cleanRel);
       return true;
     },
@@ -281,7 +284,7 @@ async function extractZipSafe(
     const targetAbs = resolveSafePath(resolvedDest, cleanRel);
     fs.mkdirSync(path.dirname(targetAbs), { recursive: true });
     assertTargetDirInsideDest(realDest, targetAbs, cleanRel);
-    fs.writeFileSync(targetAbs, data);
+    fs.writeFileSync(targetAbs, data, { flag: "wx" });
     extractedSet.add(cleanRel);
   }
 
@@ -473,7 +476,7 @@ async function extractTarSafe(
         targetAbs = resolveSafePath(resolvedDest, cleanRel);
         fs.mkdirSync(path.dirname(targetAbs), { recursive: true });
         assertTargetDirInsideDest(realDest, targetAbs, cleanRel);
-        openFd = fs.openSync(targetAbs, "w");
+        openFd = fs.openSync(targetAbs, "wx");
         partialPath = targetAbs;
       } catch (err) {
         entry.resume();
