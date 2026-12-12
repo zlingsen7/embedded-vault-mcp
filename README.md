@@ -1,6 +1,6 @@
 # Embedded Vault MCP
 
-Local embedded firmware knowledge vault, offline maintenance web panel, and anti-bloat stdio MCP server for MCU SDKs, CMSIS-SVD register maps, example trees, board notes, and PDF path catalogs.
+Search MCU SDKs, CMSIS-SVD registers, examples, notes and PDF manuals in a local firmware library. Manage imports in the offline web panel and query the same index from a stdio MCP client.
 
 [Development roadmap / 中文开发章程](docs/roadmap/README.md) tracks import protection, PDF navigation, and related queries.
 
@@ -138,8 +138,10 @@ MCP clients receive compact results by default. Symbols retain signatures and li
 | Tool | Purpose | Budget / safety guard |
 | --- | --- | --- |
 | `vault_query` | Search by `action` | `overview` and `manual` 3,800 chars each, `related` 4,000 chars (default 5 results, max 10), `symbol` 4,800 chars (max 10), `register` 4,000 chars, `examples` 3,200 chars (L2 cards only), `code` 4,000 chars (skips files > 2 MB), `notes` 4,800 chars (private first) |
-| `vault_read` | Bounded line-numbered slice from `<packId>:<relPath>` or jump by `symbol` | 6,800 chars; max 150 lines; strips license headers |
+| `vault_read` | Bounded line-numbered slice from `<packId>:<relPath>` or jump by `symbol` | 6,800 chars, max 150 lines, strips license headers |
 | `vault_save_note` | Write or append a note in the active private project's `notes/` | 256 KB max; allowlisted text extensions; non-empty content |
+
+For `vault_read`, prefer the full reference returned by a query. A short path such as `spi.c:20-30` also works when unique in scope. Ambiguous paths return up to three alternatives. Include the pack and complete relative path to select one.
 
 ### Performance checks
 
@@ -147,7 +149,7 @@ Run `npm run benchmark` for a disposable SDK, SVD, source search and local HTTP 
 
 The panel hands indexing and imports to a dedicated worker thread. Writes run in order. Read requests can use committed data while the index builds. The original HTTP request still returns its final result. `GET /api/index/status` reports the active task and queued writes. Run `npm run stress:sdk -- "<ESP-IDF root>"` against a local ESP-IDF installation. The test binds components read-only and creates a temporary vault.
 
-Database schema 6 adds a generation identifier for cross-session results. Restart all services together after updating. Versions 4 and 5 upgrade on open. Earlier versions also need one index refresh for source references.
+Database schema 6 adds a generation identifier for cross-session results. Restart all services together after updating. Older versions upgrade on open. See [source reference backfill](#trace-a-function-register-or-example) for schema 3 and earlier.
 
 The disposable SQLite cache at `.index/vault.db.queries` holds up to 256 results (64 KiB each) for up to 24 hours. It can contain local source previews, references and short verified PDF excerpts. Stale rows are removed on subsequent writes. Indexed symbol, register, example and related queries use the active scope, query parameters and committed index generation. Verified PDF evidence requires fresh authorization and a matching file hash. Code searches and source reads still check live files. For a clean cache, stop all servers and remove only `vault.db.queries` and its SQLite side files.
 
@@ -206,9 +208,7 @@ local_assets:
     - docs/pinout.md
 ```
 
-## Pairing with `pdf-mcp`
-
-### Trace a function, register or example
+## Trace a function, register or example
 
 When upgrading from schema 3 or earlier, run `emb-vault index --vault <dir>` once or select **刷新索引** in the panel. This backfills source references even for unchanged SDK and example files.
 
@@ -235,6 +235,8 @@ Use **关联深度** in the panel or pass `depth` from 1 (direct lookup, default
 The local SQLite index links definitions, calls, SVD fields and register references. Use `vault_read` with the returned source reference including its line range. Bare register names and ambiguous packages or SDK releases produce candidates. Narrow the scope or use confirmed filters. A pointer like `hspi->Instance->CR1` leaves the instance unknown. This static scan cannot resolve runtime dispatch or expand macros.
 
 When available, one same-pack manual is checked using the local PDF-MCP connection described below. Without PDF-MCP the candidate and search terms remain available. Set `limit` to 1 for a single result without page verification. No embedded AI model or cloud service is required.
+
+## Pairing with `pdf-mcp`
 
 ### Locate a manual, section and page
 
