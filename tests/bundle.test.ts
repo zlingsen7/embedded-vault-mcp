@@ -647,11 +647,7 @@ describe("Vault bundle export, inspection, and import", () => {
     }
   });
 
-  it("runs emb-vault export and emb-vault import CLI commands end-to-end", () => {
-    if (!fs.existsSync(DIST_CLI_BIN)) {
-      execFileSync("npm", ["run", "build"], { cwd: REPO_ROOT, stdio: "pipe" });
-    }
-
+  it("runs emb-vault export and emb-vault import CLI commands end-to-end", { timeout: 20000 }, () => {
     const src = buildPopulatedSourceVault();
     src.db.close();
 

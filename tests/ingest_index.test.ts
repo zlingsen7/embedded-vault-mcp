@@ -274,12 +274,18 @@ describe("archive unpacker safety and formats", () => {
       extractArchiveSafe(totalBombZip, "total.zip", dest, { maxTotalBytes: 120 }),
     ).rejects.toThrow(/maxTotalBytes/i);
 
-    const tarSymlinkSrc = makeTempDir("tar-sym-src-");
-    fs.symlinkSync("../../outside_secret", path.join(tarSymlinkSrc, "escape-link"));
-    const evilTarPath = path.join(makeTempDir("tar-sym-out-"), "symlink.tar");
-    await tar.c({ file: evilTarPath, cwd: tarSymlinkSrc }, ["escape-link"]);
+    // Encode the link directly so this fixture needs no OS symlink privilege.
+    const link = new tar.Header({
+      path: "escape-link",
+      type: "SymbolicLink",
+      linkpath: "../../outside_secret",
+      size: 0,
+      mode: 0o777,
+    });
+    link.encode();
+    const symlinkTar = Buffer.concat([link.block!, Buffer.alloc(1024)]);
 
-    await expect(extractArchiveSafe(evilTarPath, "symlink.tar", dest)).rejects.toThrow(
+    await expect(extractArchiveSafe(symlinkTar, "symlink.tar", dest)).rejects.toThrow(
       /symlink/i,
     );
 

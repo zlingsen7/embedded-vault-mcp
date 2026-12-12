@@ -93,7 +93,7 @@ describe("domain validation and path safety", () => {
     expect(() => resolveSafePath(base, "sdk/bad\0file.h")).toThrow(/null byte/i);
 
     const symlinkPath = path.join(base, "escape-link");
-    fs.symlinkSync(outside, symlinkPath);
+    fs.symlinkSync(outside, symlinkPath, process.platform === "win32" ? "junction" : "dir");
     expect(() => resolveSafePath(base, "escape-link/secret.txt")).toThrow(/symlink/i);
   });
 });

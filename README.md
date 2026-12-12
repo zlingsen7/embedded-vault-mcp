@@ -16,7 +16,7 @@ npm install
 npm run build
 ```
 
-Run the test suite to verify SQLite FTS5 indexing, archive ingestion, stdio MCP isolation, and the panel HTTP API:
+Run the test suite to verify SQLite FTS5 indexing, archive ingestion, stdio MCP isolation, and the panel HTTP API. The pretest step rebuilds the CLI and MCP binaries before integration tests.
 
 ```sh
 npm test

@@ -709,9 +709,18 @@ describe("QueryService scope isolation and 8 tools", () => {
         fixture.vault.categoryDir("project", "drone-fc", "note"),
         "linked.md",
       );
-      fs.symlinkSync(outsideTarget, symlinkPath);
+      // Windows directory junctions work without the Create Symbolic Links privilege.
+      const isWindows = process.platform === "win32";
+      if (isWindows) {
+        fs.symlinkSync(path.dirname(outsideTarget), symlinkPath, "junction");
+      } else {
+        fs.symlinkSync(outsideTarget, symlinkPath);
+      }
       expect(() =>
-        qsDrone.saveProjectNote({ relPath: "linked.md", content: "overwrite symlink" }),
+        qsDrone.saveProjectNote({
+          relPath: isWindows ? "linked.md/outside.md" : "linked.md",
+          content: "overwrite symlink",
+        }),
       ).toThrow(/symlink/i);
       expect(fs.readFileSync(outsideTarget, "utf8")).toBe("outside");
 
@@ -1049,15 +1058,8 @@ describe("QueryService scope isolation and 8 tools", () => {
   });
 });
 
-function ensureBuiltDist(): void {
-  if (!fs.existsSync(DIST_MCP_BIN) || !fs.existsSync(DIST_CLI_BIN)) {
-    execFileSync("npm", ["run", "build"], { cwd: REPO_ROOT, stdio: "pipe" });
-  }
-}
-
 describe("CLI entrypoints and live stdio MCP server integration", () => {
-  it("runs emb-vault status, index, and panel subcommands cleanly", async () => {
-    ensureBuiltDist();
+  it("runs emb-vault status, index, and panel subcommands cleanly", { timeout: 20000 }, async () => {
     const fixture = buildRichFixtureVault({ pdfCount: 2 });
     fixture.db.close();
 
@@ -1110,26 +1112,28 @@ describe("CLI entrypoints and live stdio MCP server integration", () => {
       const overview = (await overviewRes.json()) as { vaultDir: string };
       expect(overview.vaultDir).toBe(fixture.vaultDir);
 
-      const exitCode = await new Promise<number | null>((resolve) => {
-        panelProc.once("exit", (code) => resolve(code));
+      const exit = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => {
+        panelProc.once("exit", (code, signal) => resolve({ code, signal }));
         panelProc.kill("SIGINT");
       });
-      expect(exitCode).toBe(0);
+      // On Windows child.kill terminates the process without running its SIGINT handler.
+      expect(exit).toEqual(process.platform === "win32"
+        ? { code: null, signal: "SIGINT" }
+        : { code: 0, signal: null });
     } finally {
-      if (panelProc.exitCode === null) {
+      if (panelProc.exitCode === null && panelProc.signalCode === null) {
         panelProc.kill("SIGKILL");
       }
     }
   });
 
   it("serves 3 consolidated tools over live stdio JSON-RPC with hidden pinned scope and lean token footprint", async () => {
-    ensureBuiltDist();
-    const fixture = buildRichFixtureVault({ pdfCount: 3 });
+    const fixture = buildRichFixtureVault({ pdfCount: OVERVIEW_PDF_COLLAPSE_THRESHOLD + 3 });
     fixture.db.close();
 
     const transport = new StdioClientTransport({
       command: "node",
-      args: [DIST_MCP_BIN, "--vault", fixture.vaultDir, "--project", "drone-fc"],
+      args: ["--disable-warning=ExperimentalWarning", DIST_MCP_BIN, "--vault", fixture.vaultDir, "--project", "drone-fc"],
       stderr: "pipe",
     });
     const stderrChunks: string[] = [];
@@ -1343,13 +1347,12 @@ describe("CLI entrypoints and live stdio MCP server integration", () => {
   });
 
   it("exposes project and packId on unscoped stdio server and measures unscoped token footprint", async () => {
-    ensureBuiltDist();
     const fixture = buildRichFixtureVault({ pdfCount: 2 });
     fixture.db.close();
 
     const transport = new StdioClientTransport({
       command: "node",
-      args: [DIST_MCP_BIN, "--vault", fixture.vaultDir],
+      args: ["--disable-warning=ExperimentalWarning", DIST_MCP_BIN, "--vault", fixture.vaultDir],
       stderr: "pipe",
     });
     const stderrChunks: string[] = [];
