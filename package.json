@@ -12,6 +12,7 @@
   },
   "scripts": {
     "build": "tsc",
+    "benchmark": "npm run build && node scripts/benchmark.mjs",
     "pretest": "npm run build",
     "test": "vitest run",
     "typecheck": "tsc --noEmit",
