@@ -524,7 +524,9 @@ export class QueryService {
     let related;
     try {
       if (scope.allowedPackIds.some(id => this.db.missingRefFiles(id).size)) return unavailable();
-      related = collectRelated(this.db, { packIds: scope.allowedPackIds, metadata: opts.metadata }, opts);
+      related = this.db.queryCache.compute(["related", scope, opts],
+        () => collectRelated(this.db, { packIds: scope.allowedPackIds, metadata: opts.metadata }, opts),
+        value => value.links.length > 0);
     } catch (err) {
       if (/no such table: code_ref/.test(String(err))) return unavailable();
       throw err;
@@ -616,8 +618,8 @@ export class QueryService {
         OVERVIEW_CHAR_BUDGET, scope, 0);
     }
     const command = typeof this.pdfSession !== "function" && !signal?.aborted && hints.terms.length ? localPdfCommand() : null;
-    const keys = selected.map(({ asset }) => command && JSON.stringify([
-      command, asset.packId, asset.relPath, asset.absPath, asset.contentHash, hints.terms,
+    const keys = selected.map(({ asset }) => command && this.db.queryCache.pageKey([
+      "page", scope, opts.metadata, command, asset.packId, asset.relPath, asset.absPath, asset.contentHash, hints.terms,
     ]));
     const pending: AssetRecord[] = [];
     const findings = new Map<AssetRecord, PageFinding>();
@@ -625,7 +627,8 @@ export class QueryService {
     for (const [i, { asset }] of selected.entries()) {
       const key = keys[i];
       const cached = key && this.pageCache.get(key);
-      if (cached && cached.until > now) findings.set(asset, cached.finding);
+      const saved = cached && cached.until > now ? cached.finding : key ? this.db.queryCache.read<PageFinding>(key) : undefined;
+      if (saved?.verified) findings.set(asset, saved);
       else pending.push(asset);
     }
     if (pending.length) {
@@ -647,6 +650,7 @@ export class QueryService {
         this.pageCache.delete(key);
         if (this.pageCache.size >= 128) this.pageCache.delete(this.pageCache.keys().next().value!);
         this.pageCache.set(key, { until: performance.now() + 300_000, finding });
+        this.db.queryCache.write(key, finding);
       }
       const block = [
         `Ref: ${asset.packId}:${asset.relPath}`, `Path: ${asset.absPath}`,
@@ -806,6 +810,10 @@ export class QueryService {
 
   lookupSymbol(opts: LookupSymbolOptions): QueryResult {
     const scope = this.resolveCallScope(opts);
+    return this.db.queryCache.compute(["symbol", scope, opts], () => this.findSymbol(scope, opts), r => r.meta.resultCount > 0);
+  }
+
+  private findSymbol(scope: ResolvedScope, opts: LookupSymbolOptions): QueryResult {
     const query = opts.query.trim();
     if (!query) {
       return this.buildResult(
@@ -889,6 +897,10 @@ export class QueryService {
 
   lookupRegister(opts?: LookupRegisterOptions): QueryResult {
     const scope = this.resolveCallScope(opts);
+    return this.db.queryCache.compute(["register", scope, opts], () => this.findRegister(scope, opts), r => r.meta.resultCount > 0);
+  }
+
+  private findRegister(scope: ResolvedScope, opts?: LookupRegisterOptions): QueryResult {
     const peripheral = opts?.peripheral?.trim() || undefined;
     const register = opts?.register?.trim() || undefined;
     const query = opts?.query?.trim() || undefined;
@@ -1014,6 +1026,10 @@ export class QueryService {
 
   searchExamples(opts?: SearchExamplesOptions): QueryResult {
     const scope = this.resolveCallScope(opts);
+    return this.db.queryCache.compute(["examples", scope, opts], () => this.findExamples(scope, opts), r => r.meta.resultCount > 0);
+  }
+
+  private findExamples(scope: ResolvedScope, opts?: SearchExamplesOptions): QueryResult {
     const limit = clampBounded(opts?.limit, 5, 1, 10);
     const query = opts?.query?.trim() || undefined;
     const peripheral = opts?.peripheral?.trim() || undefined;

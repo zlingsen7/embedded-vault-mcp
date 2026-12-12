@@ -87,6 +87,10 @@ describe("scoped manual search", () => {
     const good = await qs.lookupManual(request);
     expect(good.text).toContain("verified");
     expect(await qs.lookupManual(request)).toEqual(good);
+    const reopened = new VaultDb(vault.dbPath);
+    try {
+      expect(await new QueryService(vault, reopened, pinned).lookupManual(request)).toEqual(good);
+    } finally { reopened.close(); }
     expect(lookup).toHaveBeenCalledTimes(2);
     const other = path.join(pdfDir, "RM9002.pdf");
     fs.copyFileSync(sample("B"), other);

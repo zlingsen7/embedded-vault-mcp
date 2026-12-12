@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { VaultIndexer } from "../src/indexers/indexer.js";
 import { IngestionManager } from "../src/ingest/pipeline.js";
@@ -94,6 +95,54 @@ it("keeps instance evidence separate and asks for the missing peripheral or pack
   manifest.projects.demo.uses.chips = [];
   vault.writeManifest(manifest);
   expect((await ask({ query: fn })).meta.resultCount).toBe(0);
+});
+
+it("reuses persisted results on reopen and invalidates filters, scope and committed edits", async () => {
+  const symbol = qs.lookupSymbol({query:fn});
+  const related = await ask({query:fn});
+  db.close();
+  db = new VaultDb(vault.dbPath);
+  qs = new QueryService(vault, db, {project:"demo"});
+  const collect = vi.spyOn(db,"relatedEntities");
+  const find = vi.spyOn(db,"findSymbolsExact");
+  expect(await ask({query:fn})).toEqual(related);
+  expect(qs.lookupSymbol({query:fn})).toEqual(symbol);
+  expect(collect).not.toHaveBeenCalled();
+  expect(find).not.toHaveBeenCalled();
+  expect((await ask({query:fn,version:"9.9"})).meta.resultCount).toBe(0);
+  expect(collect).toHaveBeenCalled();
+  expect(() => db.runInTransaction(() => {
+    db.deletePackData("chip:f407");
+    expect(qs.lookupSymbol({query:fn}).meta.resultCount).toBe(0);
+    throw new Error("rollback");
+  })).toThrow("rollback");
+  expect(qs.lookupSymbol({query:fn})).toEqual(symbol);
+  fs.writeFileSync(path.join(vault.categoryDir("chip","f407","sdk"),"spi.c"), "void Updated(void) {}");
+  const writer = new VaultDb(vault.dbPath);
+  try { new VaultIndexer(vault,writer).indexAll(); } finally { writer.close(); }
+  expect((await ask({query:fn})).text).not.toContain("SPI1.CR1");
+  expect(qs.lookupSymbol({query:fn}).text).not.toContain("sdk/spi.c");
+  const manifest = vault.readManifest();
+  manifest.projects.demo.uses.chips = [];
+  vault.writeManifest(manifest);
+  expect((await ask({query:fn})).meta.resultCount).toBe(0);
+});
+
+it("treats expired, corrupted and locked persistent cache entries as optional", () => {
+  const expected = qs.lookupSymbol({ query: fn });
+  const cache = new DatabaseSync(vault.dbPath + ".queries");
+  const lookup = vi.spyOn(db, "findSymbolsExact");
+  try {
+    cache.exec("UPDATE hits SET created=0");
+    expect(qs.lookupSymbol({ query: fn })).toEqual(expected);
+    cache.exec("UPDATE hits SET value='invalid'");
+    cache.exec("BEGIN IMMEDIATE");
+    expect(qs.lookupSymbol({ query: fn })).toEqual(expected);
+    cache.exec("ROLLBACK");
+    expect(lookup).toHaveBeenCalledTimes(2);
+    for (let i=0; i<260; i++) db.queryCache.write(db.queryCache.key([i]), { i });
+    expect(cache.prepare("SELECT count(*) AS n FROM hits").get()?.n).toBe(256);
+  } finally { cache.close(); }
 });
 
 it("groups versions before applying limits and keeps confirmed filters on links", async () => {

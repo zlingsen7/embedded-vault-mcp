@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { QueryCache } from "./query_cache.js";
 import path from "node:path";
 import { DatabaseSync, StatementSync, type SQLInputValue, type SQLOutputValue } from "node:sqlite";
 import { z } from "zod";
@@ -50,7 +51,7 @@ export interface SourceRef extends CodeRef {
   version: string;
 }
 
-const CURRENT_SCHEMA_VERSION = 5;
+const CURRENT_SCHEMA_VERSION = 6;
 
 // LIKE prefix searches and register lookups use SQLite's ASCII case folding.
 const MIGRATION_V5_SQL = `
@@ -492,6 +493,7 @@ function packFilterClause(
 }
 
 export class VaultDb {
+  readonly queryCache: QueryCache;
   private readonly db: DatabaseSync;
   private readonly stmtCache = new Map<string, StatementSync>();
   private txDepth = 0;
@@ -513,6 +515,8 @@ export class VaultDb {
     this.db.exec("PRAGMA cache_size = -16000;");
     this.db.exec("PRAGMA temp_store = MEMORY;");
     this.migrate();
+    this.queryCache = new QueryCache(dbPath === ":memory:" ? dbPath : dbPath + ".queries", () =>
+      this.txDepth ? undefined : this.prepare("SELECT value FROM schema_meta WHERE key='generation'").get()?.value as string);
   }
 
   static sanitizeFtsQuery(raw: string): string {
@@ -529,6 +533,7 @@ export class VaultDb {
   }
 
   close(): void {
+    this.queryCache.close();
     this.stmtCache.clear();
     this.db.close();
   }
@@ -573,6 +578,7 @@ export class VaultDb {
       }
       if (currentVersion < 4) this.db.exec(MIGRATION_V4_SQL);
       if (currentVersion < 5) this.db.exec(MIGRATION_V5_SQL);
+      if (currentVersion < 6) this.db.exec("INSERT OR REPLACE INTO schema_meta VALUES ('generation', hex(randomblob(16)))");
       this.db
         .prepare(
           "INSERT INTO schema_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -593,8 +599,12 @@ export class VaultDb {
 
     this.db.exec("BEGIN IMMEDIATE");
     this.txDepth = 1;
+    const before = this.writeVersion;
     try {
       const result = fn();
+      if (this.writeVersion !== before) {
+        this.prepare("UPDATE schema_meta SET value=hex(randomblob(16)) WHERE key='generation'").run();
+      }
       this.db.exec("COMMIT");
       return result;
     } catch (err) {
@@ -610,6 +620,7 @@ export class VaultDb {
   }
 
   upsertAsset(input: UpsertAssetInput): AssetRecord {
+    if (!this.txDepth) return this.runInTransaction(() => this.upsertAsset(input));
     const packId: PackId = PackIdSchema.parse(input.packId);
     const category = AssetCategorySchema.parse(input.category);
     const pdfSubtype =
@@ -652,6 +663,7 @@ export class VaultDb {
   }
 
   syncConfirmed(packId: PackId, files: ConfirmedFiles): void {
+    if (!this.txDepth) return this.runInTransaction(() => this.syncConfirmed(packId, files));
     if (!files.size) {
       const removed = this.prepare(`DELETE FROM confirmed_metadata WHERE asset_id IN
         (SELECT id FROM assets WHERE pack_id = ?)`).run(packId);
@@ -958,6 +970,7 @@ export class VaultDb {
   }
 
   syncExampleRefs(packId: PackId, dirs: Map<string, string>): void {
+    if (!this.txDepth) return this.runInTransaction(() => this.syncExampleRefs(packId, dirs));
     const rows = this.prepare("SELECT id, abs_path FROM assets WHERE pack_id = ? AND category = 'example'").all(packId);
     const update = this.prepare("UPDATE code_ref_files SET example_dir = ? WHERE asset_id = ?");
     for (const row of rows) update.run(dirs.get(row.abs_path as string) ?? null, row.id);
@@ -1113,6 +1126,7 @@ export class VaultDb {
   }
 
   upsertExample(input: UpsertExampleInput): ExampleRecord {
+    if (!this.txDepth) return this.runInTransaction(() => this.upsertExample(input));
     const packId = PackIdSchema.parse(input.packId);
     const keyFiles = StringArraySchema.parse(input.keyFiles);
     const tags = StringArraySchema.parse(input.tags);
@@ -1146,6 +1160,7 @@ export class VaultDb {
   }
 
   deleteExamplesForPack(packId: string): number {
+    if (!this.txDepth) return this.runInTransaction(() => this.deleteExamplesForPack(packId));
     const validPackId = PackIdSchema.parse(packId);
     const res = this.prepare("DELETE FROM examples WHERE pack_id = ?").run(validPackId);
     this.writeVersion += 1;
@@ -1208,6 +1223,7 @@ export class VaultDb {
   }
 
   deleteCodeContentForAsset(assetId: number): void {
+    if (!this.txDepth) return this.runInTransaction(() => this.deleteCodeContentForAsset(assetId));
     this.prepare("DELETE FROM code_fts WHERE rowid = ?").run(assetId);
     this.writeVersion += 1;
   }
