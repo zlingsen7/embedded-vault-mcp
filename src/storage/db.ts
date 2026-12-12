@@ -625,12 +625,13 @@ export class VaultDb {
     return rows.map(({ pack_id, ...values }) => ({ packId: pack_id as PackId, values: values as ConfirmedValues }));
   }
 
-  listConfirmed(packIds: string[]) {
+  listConfirmed(packIds: string[], category?: AssetCategory) {
     const filter = packFilterClause("a.pack_id", packIds);
     if (!filter) return [];
     const rows = this.prepare(`SELECT a.pack_id, a.id, m.vendor, m.series, m.model, m.sdk, m.version
       FROM assets a JOIN confirmed_metadata m ON m.asset_id = a.id WHERE ${filter.clause}
-      ORDER BY a.pack_id, a.rel_path`).all(...filter.params);
+      ${category ? "AND a.category = ?" : ""}
+      ORDER BY a.pack_id, a.rel_path`).all(...filter.params, ...(category ? [category] : []));
     return rows.map(({ pack_id, id, ...values }) => ({
       packId: pack_id as PackId, id: id as number, values: values as ConfirmedValues,
     }));

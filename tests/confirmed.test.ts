@@ -64,25 +64,25 @@ describe("confirmed SDK metadata", () => {
     const run = (action: string, extra: object = {}) => executeVaultQuery(qs,
       VAULT_TOOL_SCHEMAS.vault_query.parse({ action, version: "1.28.2", limit: 1, ...extra }));
     expect(qs.getPlatformOverview().text).toContain("version=1.27.0");
-    const overview = run("overview");
+    const overview = await run("overview");
     expect(overview.text).toContain("version=1.28.2");
     expect(overview.text).toContain("5 assets");
     expect(overview.text).not.toContain("1.27.0");
-    expect(run("overview", { version: "1.28" }).meta.resultCount).toBe(0);
+    expect((await run("overview", { version: "1.28" })).meta.resultCount).toBe(0);
     for (const [action, args] of [
       ["overview", { query: "manual" }], ["symbol", { query: "HAL_SPI_Init" }],
       ["code", { query: "HAL_SPI_Init" }], ["code", { query: "HAL.*Init" }],
       ["notes", {}], ["notes", { query: "Wiring" }], ["examples", {}], ["examples", { query: "demo" }],
     ] as const) {
-      const result = run(action, { ...args, vendor: "st", model: "stm32f407", sdk: "stm32cubef4", series: "stm32f4" });
+      const result = await run(action, { ...args, vendor: "st", model: "stm32f407", sdk: "stm32cubef4", series: "stm32f4" });
       expect(result.text, action).toContain("V1.28.0");
       expect(result.text).not.toContain("V1.27.0");
     }
-    expect(run("register").text).toContain("SPI1");
-    expect(run("register", { query: "CR1" }).text).toContain("latest");
-    expect(run("register", { peripheral: "SPI1", register: "CR1" }).text).not.toContain("old");
-    expect(run("symbol", { query: "HAL_SPI_Init", model: "STM32F401" }).meta.resultCount).toBe(0);
-    expect(() => run("overview", { packId: "chip:outside" })).toThrow(/scope/i);
+    expect((await run("register")).text).toContain("SPI1");
+    expect((await run("register", { query: "CR1" })).text).toContain("latest");
+    expect((await run("register", { peripheral: "SPI1", register: "CR1" })).text).not.toContain("old");
+    expect((await run("symbol", { query: "HAL_SPI_Init", model: "STM32F401" })).meta.resultCount).toBe(0);
+    await expect(run("overview", { packId: "chip:outside" })).rejects.toThrow(/scope/i);
   });
 
   it("never promotes guesses and preserves, corrects or clears labels on identical imports", async () => {

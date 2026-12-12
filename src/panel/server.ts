@@ -204,10 +204,10 @@ const BundleImportSchema = z.object({
   selectedPackIds: z.array(PackIdSchema).optional(),
 });
 
-type ToolRunner = (queryService: QueryService, rawParams: unknown) => QueryResult;
+type ToolRunner = (queryService: QueryService, rawParams: unknown, signal?: AbortSignal) => QueryResult | Promise<QueryResult>;
 
 const TOOL_DISPATCH: Record<VaultToolName, ToolRunner> = {
-  vault_query: (qs, raw) => executeVaultQuery(qs, VAULT_TOOL_SCHEMAS.vault_query.parse(raw)),
+  vault_query: (qs, raw, signal) => executeVaultQuery(qs, VAULT_TOOL_SCHEMAS.vault_query.parse(raw), signal),
   vault_read: (qs, raw) => qs.readSource(VAULT_TOOL_SCHEMAS.vault_read.parse(raw)),
   vault_save_note: (qs, raw) => qs.saveProjectNote(VAULT_TOOL_SCHEMAS.vault_save_note.parse(raw)),
 };
@@ -1108,7 +1108,9 @@ export function createPanelServer(opts: PanelServerOptions): PanelServerHandle {
           `Unknown tool "${body.tool}". Available: ${Object.keys(TOOL_DISPATCH).join(", ")}`,
         );
       }
-      const result = runner(queryService, body.params ?? {});
+      const controller = new AbortController();
+      res.once("close", () => controller.abort());
+      const result = await runner(queryService, body.params ?? {}, controller.signal);
       sendJson(res, 200, result);
     }),
   ];

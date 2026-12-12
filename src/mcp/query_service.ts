@@ -18,7 +18,10 @@ import {
 import { detectPeripheral } from "../ingest/classifier.js";
 import { VaultDb } from "../storage/db.js";
 import type { MetadataFilter } from "../vault/confirmed.js";
-import { VaultManager } from "../vault/layout.js";
+import { resolveSafePath, VaultManager } from "../vault/layout.js";
+import { sha256File } from "../indexers/indexer.js";
+import { manualHints, ManualRequest, rankManuals } from "./manual.js";
+import { locatePages, PdfSession } from "./pdf_bridge.js";
 import { NoteWriteMode, writeVaultNote } from "../vault/notes_writer.js";
 import {
   OVERVIEW_PDF_COLLAPSE_THRESHOLD,
@@ -43,6 +46,7 @@ export interface QueryScopeOverride {
 }
 
 export interface QueryResultMeta {
+  manuals?: { ref: string; path: string; reason: string; revision: string; finding: string }[];
   scopeMode: ScopeMode;
   allowedPackIds: PackId[];
   estimatedTokens: number;
@@ -381,6 +385,7 @@ export class QueryService {
     private readonly vault: VaultManager,
     private readonly db: VaultDb,
     private readonly defaultScope?: QueryScopeOverride,
+    private readonly pdfSession?: PdfSession,
   ) {}
 
   private resolveCallScope(opts?: QueryScopeOverride): ResolvedScope {
@@ -498,6 +503,77 @@ export class QueryService {
     }
     const result = this.buildResult(lines.join("\n"), OVERVIEW_CHAR_BUDGET, scope, rows.length);
     result.meta.truncated ||= omitted;
+    return result;
+  }
+
+  private currentPdf(asset: AssetRecord, opts: FilteredScope, verifyContent: boolean): boolean {
+    try {
+      if (!this.resolveCallScope(opts).allowedPackIds.includes(asset.packId)) return false;
+      const current = this.db.getAssetByPath(asset.packId, asset.relPath);
+      if (current?.category !== "pdf" || current.contentHash !== asset.contentHash ||
+          current.absPath !== asset.absPath || current.origin !== asset.origin) return false;
+      const file = asset.absPath;
+      if (!path.isAbsolute(file) || /^[/\\]{2}/.test(file) || !/\.pdf$/i.test(file) || /[\r\n]/.test(file)) return false;
+      const { kind, slug } = parsePackId(asset.packId);
+      if (asset.origin === "vault") {
+        if (!asset.relPath.startsWith("pdfs/") ||
+            resolveSafePath(this.vault.packRootDir(kind, slug), asset.relPath) !== file) return false;
+      } else {
+        if (asset.origin !== "local" || kind !== "project") return false;
+        const bindings = this.vault.readManifest().projects[slug]?.localAssets.pdfs ?? [];
+        if (!bindings.some(root => {
+          const rel = path.relative(root, file);
+          return !path.isAbsolute(rel) && rel !== ".." && !rel.startsWith(".." + path.sep)
+            && resolveSafePath(root, rel) === file;
+        })) return false;
+      }
+      const stat = fs.lstatSync(file);
+      return stat.isFile() && stat.size === asset.sizeBytes && stat.mtimeMs === asset.mtimeMs &&
+        (!verifyContent || sha256File(file) === asset.contentHash);
+    } catch {
+      return false;
+    }
+  }
+
+  async lookupManual(opts: FilteredScope & ManualRequest, signal?: AbortSignal): Promise<QueryResult> {
+    const scope = this.resolveCallScope(opts);
+    const manifest = this.vault.readManifest();
+    const names = new Map(scope.allowedPackIds.map(id => {
+      const { kind, slug } = parsePackId(id);
+      const entries = kind === "chip" ? manifest.chips : kind === "component" ? manifest.components : manifest.projects;
+      return [id, entries[slug]?.name ?? ""];
+    }));
+    const pdfs = this.db.listAssets({ packIds: scope.allowedPackIds, category: "pdf", metadata: opts.metadata });
+    const labels = new Map(this.db.listConfirmed(scope.allowedPackIds, "pdf").map(r => [r.id, r.values]));
+    const hints = manualHints(opts);
+    const ranked = rankManuals(pdfs, labels, names, hints);
+    const selected = ranked.slice(0, clampBounded(opts.limit, 3, 1, 5))
+      .filter(({ asset }) => this.currentPdf(asset, opts, true));
+    if (!selected.length) {
+      return this.buildResult(ranked.length ? "手册已变化或不可读，请重新索引。" : "当前范围内没有匹配的 PDF 手册。",
+        OVERVIEW_CHAR_BUDGET, scope, 0);
+    }
+    const findings = await locatePages(selected.map(c => c.asset), hints.terms,
+      asset => this.currentPdf(asset, opts, false), this.pdfSession, signal);
+    const lines = ["候选手册 · 仅引用已核实的 PDF 页序（从 1 开始），修订信息来自文件名。"];
+    if (hints.terms.length) lines.push("建议检索词 " + hints.terms.join(" / "));
+    const manuals: NonNullable<QueryResultMeta["manuals"]> = [];
+    for (const [i, { asset, reason, revision }] of selected.entries()) {
+      if (!this.currentPdf(asset, opts, true)) continue;
+      const block = [
+        `Ref: ${asset.packId}:${asset.relPath}`, `Path: ${asset.absPath}`,
+        `修订版 ${revision} · ${reason}`, findings[i],
+      ].join("\n");
+      if (lines.join("\n").length + block.length + 90 > OVERVIEW_CHAR_BUDGET) continue;
+      lines.push("", block);
+      manuals.push({ ref: `${asset.packId}:${asset.relPath}`, path: asset.absPath, reason, revision, finding: findings[i] });
+    }
+    const count = manuals.length;
+    if (count < ranked.length) lines.push("部分候选已省略或有变更，请缩小范围或重新索引。");
+    if (!count) lines.push("无可返回的完整引用。");
+    const result = this.buildResult(lines.join("\n"), OVERVIEW_CHAR_BUDGET, this.resolveCallScope(opts), count);
+    result.meta.manuals = manuals;
+    result.meta.truncated ||= count < ranked.length;
     return result;
   }
 
