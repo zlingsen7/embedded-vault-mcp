@@ -20,7 +20,9 @@ import {
   SymbolRecord,
 } from "../domain/types.js";
 
-const CURRENT_SCHEMA_VERSION = 2;
+import { ConfirmedFiles, ConfirmedValues, fileKey, MetadataFilter, metadataKeys } from "../vault/confirmed.js";
+
+const CURRENT_SCHEMA_VERSION = 3;
 
 const MIGRATION_V1_SQL = `
 CREATE TABLE IF NOT EXISTS assets (
@@ -402,18 +404,35 @@ function clampLimit(limit?: number): number {
 function packFilterClause(
   column: string,
   packIds?: string[],
+  metadata?: MetadataFilter,
+  source: "asset" | "child" | "example" = "child",
 ): { clause: string; params: SQLInputValue[] } | null {
-  if (packIds === undefined) {
-    return { clause: "", params: [] };
+  if (packIds?.length === 0) return null;
+  const conditions = packIds ? [`${column} IN (${packIds.map(() => "?").join(", ")})`] : [];
+  const params: SQLInputValue[] = [...(packIds ?? [])];
+  const keys = metadataKeys.filter(key => metadata?.[key] !== undefined);
+  if (keys.length) {
+    const predicate = keys.map(key => `m.${key} = ? COLLATE NOCASE`).join(" AND ");
+    params.push(...keys.map(key => metadata![key]!.trim()));
+    const prefix = column.slice(0, column.lastIndexOf(".") + 1);
+    if (source === "example") {
+      // A card can summarize multiple files. Require every key file to match.
+      const ex = prefix || "examples.";
+      conditions.push(`json_array_length(${ex}key_files_json) > 0 AND NOT EXISTS (
+        SELECT 1 FROM json_each(${ex}key_files_json) k
+        WHERE NOT EXISTS (
+          SELECT 1 FROM assets a JOIN confirmed_metadata m ON m.asset_id = a.id
+          WHERE a.pack_id = ${ex}pack_id AND a.category = 'example'
+          AND a.rel_path = 'examples/' || CASE
+            WHEN ${ex}rel_dir IN ('.', k.value) THEN k.value
+            ELSE ${ex}rel_dir || '/' || k.value END AND ${predicate}
+        ))`);
+    } else {
+      const id = source === "asset" ? "id" : "asset_id";
+      conditions.push(`${prefix}${id} IN (SELECT m.asset_id FROM confirmed_metadata m WHERE ${predicate})`);
+    }
   }
-  if (packIds.length === 0) {
-    return null;
-  }
-  const placeholders = packIds.map(() => "?").join(", ");
-  return {
-    clause: `${column} IN (${placeholders})`,
-    params: packIds,
-  };
+  return { clause: conditions.join(" AND "), params };
 }
 
 export class VaultDb {
@@ -486,6 +505,13 @@ export class VaultDb {
       }
       if (currentVersion < 2) {
         this.db.exec(MIGRATION_V2_SQL);
+      }
+      if (currentVersion < 3) {
+        this.db.exec(`CREATE TABLE IF NOT EXISTS confirmed_metadata (
+          asset_id INTEGER PRIMARY KEY REFERENCES assets(id) ON DELETE CASCADE,
+          vendor TEXT NOT NULL, series TEXT NOT NULL, model TEXT NOT NULL,
+          sdk TEXT NOT NULL, version TEXT NOT NULL
+        )`);
       }
       this.db
         .prepare(
@@ -562,6 +588,52 @@ export class VaultDb {
     }
     this.writeVersion += 1;
     return decodeAssetRow(row);
+  }
+
+  syncConfirmed(packId: PackId, files: ConfirmedFiles): void {
+    if (!files.size) {
+      const removed = this.prepare(`DELETE FROM confirmed_metadata WHERE asset_id IN
+        (SELECT id FROM assets WHERE pack_id = ?)`).run(packId);
+      if (removed.changes) this.writeVersion += 1;
+      return;
+    }
+    const assets = this.prepare(`SELECT a.id, a.rel_path, a.content_hash, m.*
+      FROM assets a LEFT JOIN confirmed_metadata m ON a.id = m.asset_id
+      WHERE a.pack_id = ? AND a.origin = 'vault'`).all(packId);
+    const put = this.prepare(`INSERT OR REPLACE INTO confirmed_metadata(asset_id, vendor, series, model, sdk, version)
+      VALUES (?, ?, ?, ?, ?, ?)`);
+    const remove = this.prepare("DELETE FROM confirmed_metadata WHERE asset_id = ?");
+    for (const asset of assets) {
+      const file = files.get(fileKey(asset.rel_path as string));
+      if (file && file.sha256 === asset.content_hash) {
+        if (metadataKeys.every(key => file.values[key] === asset[key])) continue;
+        put.run(asset.id, ...metadataKeys.map(key => file.values[key]));
+      } else {
+        if (asset.asset_id === null) continue;
+        remove.run(asset.id);
+      }
+      this.writeVersion += 1;
+    }
+  }
+
+  confirmedSummary(packIds: string[], metadata?: MetadataFilter) {
+    const filter = packFilterClause("a.pack_id", packIds, metadata, "asset");
+    if (!filter) return [];
+    const rows = this.prepare(`SELECT DISTINCT a.pack_id, m.vendor, m.series, m.model, m.sdk, m.version
+      FROM assets a JOIN confirmed_metadata m ON m.asset_id = a.id WHERE ${filter.clause}
+      ORDER BY a.pack_id, m.sdk, m.version, m.series, m.model, m.vendor LIMIT 100`).all(...filter.params);
+    return rows.map(({ pack_id, ...values }) => ({ packId: pack_id as PackId, values: values as ConfirmedValues }));
+  }
+
+  listConfirmed(packIds: string[]) {
+    const filter = packFilterClause("a.pack_id", packIds);
+    if (!filter) return [];
+    const rows = this.prepare(`SELECT a.pack_id, a.id, m.vendor, m.series, m.model, m.sdk, m.version
+      FROM assets a JOIN confirmed_metadata m ON m.asset_id = a.id WHERE ${filter.clause}
+      ORDER BY a.pack_id, a.rel_path`).all(...filter.params);
+    return rows.map(({ pack_id, id, ...values }) => ({
+      packId: pack_id as PackId, id: id as number, values: values as ConfirmedValues,
+    }));
   }
 
   getChangeVersion(): string {
@@ -653,8 +725,8 @@ export class VaultDb {
     });
   }
 
-  listAssets(opts?: { packIds?: string[]; category?: AssetCategory }): AssetRecord[] {
-    const filter = packFilterClause("pack_id", opts?.packIds);
+  listAssets(opts?: { packIds?: string[]; metadata?: MetadataFilter; category?: AssetCategory }): AssetRecord[] {
+    const filter = packFilterClause("pack_id", opts?.packIds, opts?.metadata, "asset");
     if (!filter) {
       return [];
     }
@@ -678,13 +750,14 @@ export class VaultDb {
 
   countLargeCodeAssets(opts: {
     packIds?: string[];
+    metadata?: MetadataFilter;
     categories: AssetCategory[];
     minSizeExclusive: number;
   }): number {
     if (opts.categories.length === 0) {
       return 0;
     }
-    const filter = packFilterClause("pack_id", opts.packIds);
+    const filter = packFilterClause("pack_id", opts.packIds, opts.metadata, "asset");
     if (!filter) {
       return 0;
     }
@@ -972,6 +1045,7 @@ export class VaultDb {
   searchCodeCandidateAssetIds(opts: {
     ftsQuery: string;
     packIds?: string[];
+    metadata?: MetadataFilter;
     categories?: AssetCategory[];
     limit?: number;
   }): number[] {
@@ -979,7 +1053,7 @@ export class VaultDb {
     if (!ftsQuery) {
       return [];
     }
-    const filter = packFilterClause("pack_id", opts.packIds);
+    const filter = packFilterClause("pack_id", opts.packIds, opts.metadata, "child");
     if (!filter) {
       return [];
     }
@@ -1017,6 +1091,7 @@ export class VaultDb {
   searchSymbols(opts: {
     query: string;
     packIds?: string[];
+    metadata?: MetadataFilter;
     kind?: SymbolKind;
     peripheral?: string;
     limit?: number;
@@ -1025,7 +1100,7 @@ export class VaultDb {
     if (!ftsQuery) {
       return [];
     }
-    const filter = packFilterClause("s.pack_id", opts.packIds);
+    const filter = packFilterClause("s.pack_id", opts.packIds, opts.metadata, "child");
     if (!filter) {
       return [];
     }
@@ -1060,6 +1135,7 @@ export class VaultDb {
   findSymbolsExact(opts: {
     name: string;
     packIds?: string[];
+    metadata?: MetadataFilter;
     kind?: SymbolKind;
     peripheral?: string;
     limit?: number;
@@ -1068,7 +1144,7 @@ export class VaultDb {
     if (!trimmed) {
       return [];
     }
-    const filter = packFilterClause("pack_id", opts.packIds);
+    const filter = packFilterClause("pack_id", opts.packIds, opts.metadata, "child");
     if (!filter) {
       return [];
     }
@@ -1103,8 +1179,9 @@ export class VaultDb {
 
   listRegisterPeripherals(
     packIds?: string[],
+    metadata?: MetadataFilter,
   ): Array<{ packId: PackId; peripheral: string; registerCount: number }> {
-    const filter = packFilterClause("pack_id", packIds);
+    const filter = packFilterClause("pack_id", packIds, metadata);
     if (!filter) {
       return [];
     }
@@ -1127,13 +1204,14 @@ export class VaultDb {
     peripheral: string;
     registerName?: string;
     packIds?: string[];
+    metadata?: MetadataFilter;
     limit?: number;
   }): RegisterRecord[] {
     const peripheral = opts.peripheral.trim();
     if (!peripheral) {
       return [];
     }
-    const filter = packFilterClause("pack_id", opts.packIds);
+    const filter = packFilterClause("pack_id", opts.packIds, opts.metadata, "child");
     if (!filter) {
       return [];
     }
@@ -1162,10 +1240,11 @@ export class VaultDb {
 
   listExamples(opts?: {
     packIds?: string[];
+    metadata?: MetadataFilter;
     peripheral?: string;
     limit?: number;
   }): ExampleRecord[] {
-    const filter = packFilterClause("pack_id", opts?.packIds);
+    const filter = packFilterClause("pack_id", opts?.packIds, opts?.metadata, "example");
     if (!filter) {
       return [];
     }
@@ -1193,8 +1272,8 @@ export class VaultDb {
     return rows.map((row) => decodeExampleRow(row));
   }
 
-  listNoteSections(opts?: { packIds?: string[]; limit?: number }): NoteSectionRecord[] {
-    const filter = packFilterClause("pack_id", opts?.packIds);
+  listNoteSections(opts?: { packIds?: string[]; metadata?: MetadataFilter; limit?: number }): NoteSectionRecord[] {
+    const filter = packFilterClause("pack_id", opts?.packIds, opts?.metadata, "child");
     if (!filter) {
       return [];
     }
@@ -1210,21 +1289,22 @@ export class VaultDb {
     return rows.map((row) => decodeNoteSectionRow(row));
   }
 
-  listDistinctPeripherals(packIds?: string[]): string[] {
-    const filter = packFilterClause("pack_id", packIds);
-    if (!filter) {
+  listDistinctPeripherals(packIds?: string[], metadata?: MetadataFilter): string[] {
+    const filter = packFilterClause("pack_id", packIds, metadata);
+    const examples = packFilterClause("pack_id", packIds, metadata, "example");
+    if (!filter || !examples) {
       return [];
     }
 
     const andPack = filter.clause ? `AND ${filter.clause}` : "";
-    const params: SQLInputValue[] = [...filter.params, ...filter.params, ...filter.params];
+    const params: SQLInputValue[] = [...filter.params, ...filter.params, ...examples.params];
     const rows = this.prepare(
       `SELECT DISTINCT peripheral FROM (
          SELECT peripheral FROM symbols WHERE peripheral IS NOT NULL AND TRIM(peripheral) != '' ${andPack}
          UNION
          SELECT peripheral FROM registers WHERE peripheral IS NOT NULL AND TRIM(peripheral) != '' ${andPack}
          UNION
-         SELECT peripheral FROM examples WHERE peripheral IS NOT NULL AND TRIM(peripheral) != '' ${andPack}
+         SELECT peripheral FROM examples WHERE peripheral IS NOT NULL AND TRIM(peripheral) != '' ${examples.clause ? "AND " + examples.clause : ""}
        )
        ORDER BY peripheral ASC`,
     ).all(...params);
@@ -1234,6 +1314,7 @@ export class VaultDb {
   searchRegisters(opts: {
     query: string;
     packIds?: string[];
+    metadata?: MetadataFilter;
     peripheral?: string;
     limit?: number;
   }): RegisterRecord[] {
@@ -1241,7 +1322,7 @@ export class VaultDb {
     if (!ftsQuery) {
       return [];
     }
-    const filter = packFilterClause("r.pack_id", opts.packIds);
+    const filter = packFilterClause("r.pack_id", opts.packIds, opts.metadata, "child");
     if (!filter) {
       return [];
     }
@@ -1272,6 +1353,7 @@ export class VaultDb {
   searchExamples(opts: {
     query: string;
     packIds?: string[];
+    metadata?: MetadataFilter;
     peripheral?: string;
     limit?: number;
   }): ExampleRecord[] {
@@ -1279,7 +1361,7 @@ export class VaultDb {
     if (!ftsQuery) {
       return [];
     }
-    const filter = packFilterClause("e.pack_id", opts.packIds);
+    const filter = packFilterClause("e.pack_id", opts.packIds, opts.metadata, "example");
     if (!filter) {
       return [];
     }
@@ -1310,13 +1392,14 @@ export class VaultDb {
   searchNoteSections(opts: {
     query: string;
     packIds?: string[];
+    metadata?: MetadataFilter;
     limit?: number;
   }): NoteSectionRecord[] {
     const ftsQuery = sanitizeFtsQuery(opts.query);
     if (!ftsQuery) {
       return [];
     }
-    const filter = packFilterClause("n.pack_id", opts.packIds);
+    const filter = packFilterClause("n.pack_id", opts.packIds, opts.metadata, "child");
     if (!filter) {
       return [];
     }
@@ -1340,7 +1423,7 @@ export class VaultDb {
     return rows.map((row) => decodeNoteSectionRow(row));
   }
 
-  getStats(packIds?: string[]): VaultStats {
+  getStats(packIds?: string[], metadata?: MetadataFilter): VaultStats {
     const empty: VaultStats = {
       assets: 0,
       symbols: 0,
@@ -1350,12 +1433,6 @@ export class VaultDb {
       packs: {},
     };
 
-    const filter = packFilterClause("pack_id", packIds);
-    if (!filter) {
-      return empty;
-    }
-
-    const whereSql = filter.clause ? `WHERE ${filter.clause}` : "";
     const ensurePack = (packId: string): PackStats => {
       let stats = empty.packs[packId];
       if (!stats) {
@@ -1369,6 +1446,10 @@ export class VaultDb {
       table: "assets" | "symbols" | "registers" | "examples" | "note_sections",
       field: keyof PackStats,
     ): void => {
+      const source = table === "assets" ? "asset" : table === "examples" ? "example" : "child";
+      const filter = packFilterClause("pack_id", packIds, metadata, source);
+      if (!filter) return;
+      const whereSql = filter.clause ? `WHERE ${filter.clause}` : "";
       const rows = this.prepare(
         `SELECT pack_id, COUNT(*) AS cnt FROM ${table} ${whereSql} GROUP BY pack_id`,
       ).all(...filter.params);

@@ -5,6 +5,7 @@ import path from "node:path";
 import { strFromU8, strToU8, unzipSync, zipSync } from "fflate";
 import { afterEach, describe, expect, it } from "vitest";
 import { VaultIndexer } from "../src/indexers/indexer.js";
+import { IngestionManager } from "../src/ingest/pipeline.js";
 import { VaultDb } from "../src/storage/db.js";
 import {
   VAULT_BUNDLE_FORMAT,
@@ -212,6 +213,45 @@ function buildPopulatedSourceVault(): {
 }
 
 describe("Vault bundle export, inspection, and import", () => {
+  it("round-trips only confirmed, hash-matched pack files and rejects invalid references before import", async () => {
+    const src = buildPopulatedSourceVault();
+    const dst = new VaultManager(makeTempDir("confirmed-bundle-"));
+    const db = new VaultDb(dst.dbPath);
+    const packId = "chip:stm32f407";
+    try {
+      const manager = new IngestionManager(src.vault, src.db);
+      const batch = await manager.stageFiles([{ name: "v2/driver.h", content: Buffer.from(CHIP_HAL_H) }]);
+      const values = { vendor: "ST", series: "STM32F4", model: "", sdk: "CubeF4", version: "1.28.2" };
+      manager.commitBatch(batch.batchId, { packKind: "chip", packSlug: "stm32f407",
+        confirmations: [{ group: 0, values }] });
+      const { buffer } = exportVaultBundle(src.vault, { packId });
+      const raw = unzipSync(buffer);
+      const json = strFromU8(raw["bundle.json"]);
+      expect(json).not.toContain(src.vaultDir);
+      expect(json).not.toContain(".staging");
+      expect(JSON.parse(json).confirmed[packId][0].files[0].path).toBe("sdk/v2/driver.h");
+      expect((await inspectVaultBundle(buffer, dst)).isBundle).toBe(true);
+      for (const badPath of ["../other", "sdk/../other", "C:/private", "sdk/missing.h"]) {
+        const invalid = JSON.parse(json);
+        invalid.confirmed[packId][0].files[0].path = badPath;
+        const zip = Buffer.from(zipSync({ ...raw, "bundle.json": strToU8(JSON.stringify(invalid)) }));
+        await expect(importVaultBundle(zip, dst, db)).rejects.toThrow(/metadata/i);
+      }
+      const tampered = Buffer.from(zipSync({ ...raw, "shared/chips/stm32f407/sdk/v2/driver.h": strToU8("other") }));
+      await expect(inspectVaultBundle(tampered, dst)).rejects.toThrow(/metadata/i);
+      await expect(importVaultBundle(tampered, dst, db)).rejects.toThrow(/metadata/i);
+      expect(dst.readManifest().chips.stm32f407).toBeUndefined();
+      for (const conflictStrategy of ["merge", "skip", "merge", "overwrite"] as const) {
+        await importVaultBundle(buffer, dst, db, { conflictStrategy });
+        expect(db.listConfirmed([packId]).map(row => row.values)).toEqual([values]);
+        expect(db.listAssets({ metadata: { version: "1.28.2" } }).map(a => a.relPath)).toEqual(["sdk/v2/driver.h"]);
+      }
+    } finally {
+      db.close();
+      src.db.close();
+    }
+  });
+
   it("exports full vault, strips machine paths/junk/symlinks, and restores into a fresh vault with FTS integrity", async () => {
     const src = buildPopulatedSourceVault();
     try {

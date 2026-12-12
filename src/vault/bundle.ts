@@ -20,7 +20,10 @@ import {
   makePackId,
   parsePackId,
 } from "../domain/types.js";
-import { PackIndexResult, VaultIndexer } from "../indexers/indexer.js";
+import { PackIndexResult, sha256File, VaultIndexer } from "../indexers/indexer.js";
+import {
+  ConfirmedFiles, ConfirmedGroupsSchema, expandGroups, fileKey, groupFiles, readConfirmed, updateConfirmed,
+} from "./confirmed.js";
 import {
   ArchiveLimits,
   extractArchiveSafe,
@@ -72,6 +75,7 @@ export const VaultBundleManifestSchema = z
     chips: z.record(PackSlugSchema, SharedPackConfigSchema).default({}),
     components: z.record(PackSlugSchema, SharedPackConfigSchema).default({}),
     projects: z.record(PackSlugSchema, ProjectConfigSchema).default({}),
+    confirmed: z.record(PackIdSchema, ConfirmedGroupsSchema).optional(),
   })
   .superRefine((manifest, ctx) => {
     for (const [key, entry] of Object.entries(manifest.chips)) {
@@ -455,6 +459,7 @@ export function exportVaultBundle(
   }
 
   const zipFiles: Record<string, Uint8Array> = {};
+  const confirmed: NonNullable<VaultBundleManifest["confirmed"]> = {};
   let fileCount = 0;
   let totalBytes = 0;
 
@@ -473,15 +478,24 @@ export function exportVaultBundle(
 
   const addPackVaultFiles = (kind: PackKind, slug: PackSlug): void => {
     const prefix = packZipPrefix(kind, slug);
+    const existing = readConfirmed(vault.packRootDir(kind, slug));
+    const portable: ConfirmedFiles = new Map();
     for (const category of ALL_CATEGORIES) {
       const catDir = vault.categoryDir(kind, slug, category);
       const catSubdir = CATEGORY_SUBDIRS[category];
       for (const fileAbs of walkDirFilesSafe(catDir)) {
         const subRel = toPosix(path.relative(catDir, fileAbs));
         const zipPath = `${prefix}/${catSubdir}/${subRel}`;
-        addFileBytes(zipPath, fs.readFileSync(fileAbs));
+        const data = fs.readFileSync(fileAbs);
+        addFileBytes(zipPath, data);
+        const rel = `${catSubdir}/${subRel}`;
+        const entry = existing.get(fileKey(rel));
+        if (entry && entry.sha256 === crypto.createHash("sha256").update(data).digest("hex")) {
+          portable.set(fileKey(rel), { ...entry, path: rel });
+        }
       }
     }
+    if (portable.size) confirmed[makePackId(kind, slug)] = groupFiles(portable);
   };
 
   for (const slug of Object.keys(chips).sort()) {
@@ -557,9 +571,13 @@ export function exportVaultBundle(
     chips,
     components,
     projects,
+    ...(Object.keys(confirmed).length ? { confirmed } : {}),
   });
 
-  const manifestBytes = strToU8(JSON.stringify(bundleManifest, null, 2));
+  const manifestBytes = strToU8(JSON.stringify(bundleManifest));
+  if (manifestBytes.byteLength > MAX_BUNDLE_JSON_PROBE_BYTES) {
+    throw new Error("Bundle manifest too large. Export smaller packs separately.");
+  }
   if (totalBytes + manifestBytes.byteLength > maxBytes) {
     throw new Error(`Vault bundle exceeds maxBytes limit (${maxBytes} bytes)`);
   }
@@ -682,6 +700,20 @@ function parseAndValidateBundleManifest(
   }
 
   const manifest = VaultBundleManifestSchema.parse(parsedRaw);
+  const declared = new Set(buildBundlePackList(manifest).map(p => p.packId));
+  const extracted = new Set(extractedFiles);
+  for (const [id, groups] of Object.entries(manifest.confirmed ?? {})) {
+    if (!declared.has(PackIdSchema.parse(id))) throw new Error("Metadata for undeclared pack");
+    const { kind, slug } = parsePackId(id);
+    for (const group of groups ?? []) {
+      for (const file of group.files) {
+        const rel = `${packZipPrefix(kind, slug)}/${file.path}`;
+        if (!extracted.has(rel) || sha256File(resolveSafePath(stagingDir, rel)) !== file.sha256) {
+          throw new Error(`Metadata does not match bundled file "${rel}"`);
+        }
+      }
+    }
+  }
 
   for (const [slug, project] of Object.entries(manifest.projects)) {
     const hasLocalEntries =
@@ -975,7 +1007,17 @@ export async function importVaultBundle(
         filesImported += 1;
       }
 
-      const idxRes = indexer.indexPack(item.kind, item.slug, { force: true });
+      const incoming = expandGroups(bundleManifest.confirmed?.[item.packId] ?? []);
+      const root = vault.packRootDir(item.kind, item.slug);
+      const idxRes = updateConfirmed([root], files => {
+        for (const file of packFiles) {
+          const key = fileKey(`${CATEGORY_SUBDIRS[file.category]}/${file.subRel}`);
+          const entry = incoming.get(key);
+          const old = files.get(key);
+          if (entry) files.set(key, entry);
+          else if (old && old.sha256 !== sha256File(file.srcAbs)) files.delete(key);
+        }
+      }, () => indexer.indexPack(item.kind, item.slug, { force: true }));
       indexResults.push(idxRes);
       warnings.push(...idxRes.warnings);
       importedPacks.push(item.packId);

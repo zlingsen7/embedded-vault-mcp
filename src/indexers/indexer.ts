@@ -15,6 +15,7 @@ import {
 import { isJunkArchivePath } from "../ingest/archive.js";
 import { classifyPdfSubtype } from "../ingest/classifier.js";
 import { VaultDb } from "../storage/db.js";
+import { readConfirmed } from "../vault/confirmed.js";
 import { VaultManager } from "../vault/layout.js";
 import { parseCSymbols } from "./c_parser.js";
 import { scanExamples } from "./examples.js";
@@ -507,6 +508,7 @@ export class VaultIndexer {
         }
         examplesIndexed = scannedExamplesByDir.size;
       }
+      this.db.syncConfirmed(packId, readConfirmed(packRoot));
     });
 
     return {

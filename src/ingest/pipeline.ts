@@ -19,6 +19,7 @@ import { PackIndexResult, VaultIndexer } from "../indexers/indexer.js";
 import { applyImport, ImportPreview, ImportTarget, planImport, validatePlan } from "./import_plan.js";
 import { detectMetadata, MetadataGroupSchema } from "./metadata.js";
 import { VaultDb } from "../storage/db.js";
+import { ConfirmationSchema, ConfirmedValues, fileKey, updateConfirmed } from "../vault/confirmed.js";
 import { VaultManager, resolveSafePath } from "../vault/layout.js";
 import {
   ArchiveLimits,
@@ -108,6 +109,7 @@ export interface BatchItemOverride {
 }
 
 export interface CommitBatchOptions {
+  confirmations?: z.infer<typeof ConfirmationSchema>[];
   previewId?: string;
   packKind: PackKind;
   packSlug: string;
@@ -335,31 +337,38 @@ export function reclassifyVaultAsset(
 
   const indexer = new VaultIndexer(vault, db);
   try {
-    if (movedOnDisk || srcPackId !== dstPackId || existing.category !== targetCategory) {
-      db.deleteAssetById(existing.id);
-    }
+    return updateConfirmed([srcPackRoot, destPackRoot], (src, dst) => {
+      const file = src.get(fileKey(existing.relPath));
+      src.delete(fileKey(existing.relPath));
+      dst.delete(fileKey(newRelPath));
+      if (file) dst.set(fileKey(newRelPath), { ...file, path: newRelPath });
+    }, () => db.runInTransaction(() => {
+      if (movedOnDisk || srcPackId !== dstPackId || existing.category !== targetCategory) {
+        db.deleteAssetById(existing.id);
+      }
 
-    const indexResult = indexer.indexPack(dstParsed.kind, dstParsed.slug, {
-      force: Boolean(pdfSubtype),
-      ...(pdfSubtype ? { pdfSubtypeOverrides: { [newRelPath]: pdfSubtype } } : {}),
-    });
+      const indexResult = indexer.indexPack(dstParsed.kind, dstParsed.slug, {
+        force: Boolean(pdfSubtype),
+        ...(pdfSubtype ? { pdfSubtypeOverrides: { [newRelPath]: pdfSubtype } } : {}),
+      });
 
-    if (srcPackId !== dstPackId) {
-      indexer.indexPack(srcParsed.kind, srcParsed.slug);
-    }
+      if (srcPackId !== dstPackId) {
+        indexer.indexPack(srcParsed.kind, srcParsed.slug);
+      }
 
-    if (movedOnDisk) {
-      pruneEmptyParentDirs(
-        path.dirname(srcCheckedAbs),
-        vault.categoryDir(srcParsed.kind, srcParsed.slug, existing.category),
-      );
-    }
+      if (movedOnDisk) {
+        pruneEmptyParentDirs(
+          path.dirname(srcCheckedAbs),
+          vault.categoryDir(srcParsed.kind, srcParsed.slug, existing.category),
+        );
+      }
 
-    const updated = db.getAssetByPath(dstPackId, newRelPath);
-    if (!updated) {
-      throw new Error(`Reclassified asset "${newRelPath}" was not found after indexing`);
-    }
-    return { asset: updated, indexResult };
+      const updated = db.getAssetByPath(dstPackId, newRelPath);
+      if (!updated) {
+        throw new Error(`Reclassified asset "${newRelPath}" was not found after indexing`);
+      }
+      return { asset: updated, indexResult };
+    }));
   } catch (err) {
     if (movedOnDisk && fs.existsSync(destAbs) && !fs.existsSync(srcCheckedAbs)) {
       moveFileWithRollback(destAbs, srcCheckedAbs);
@@ -395,17 +404,21 @@ export function deleteVaultAsset(
   }
 
   try {
-    const deleted = db.deleteAssetById(existing.id);
-    if (existing.category === "example") {
-      new VaultIndexer(vault, db).indexPack(kind, slug);
-    }
-    if (fileExisted) {
-      pruneEmptyParentDirs(
-        path.dirname(checkedAbs),
-        vault.categoryDir(kind, slug, existing.category),
-      );
-    }
-    return { deleted };
+    return updateConfirmed([packRoot], files => {
+      files.delete(fileKey(existing.relPath));
+    }, () => db.runInTransaction(() => {
+      const deleted = db.deleteAssetById(existing.id);
+      if (existing.category === "example") {
+        new VaultIndexer(vault, db).indexPack(kind, slug);
+      }
+      if (fileExisted) {
+        pruneEmptyParentDirs(
+          path.dirname(checkedAbs),
+          vault.categoryDir(kind, slug, existing.category),
+        );
+      }
+      return { deleted };
+    }));
   } catch (err) {
     if (fileExisted && fs.existsSync(backupPath) && !fs.existsSync(checkedAbs)) {
       moveFileWithRollback(backupPath, checkedAbs);
@@ -880,7 +893,7 @@ export class IngestionManager {
       });
     }
     const plan = planImport(batchId, makePackId(kind, slug), root, targets, ignored);
-    return { plan, kind, slug, root, batchDir };
+    return { plan, kind, slug, root, batchDir, batch };
   }
 
   previewBatch(batchId: string, opts: CommitBatchOptions): ImportPreview {
@@ -888,20 +901,51 @@ export class IngestionManager {
   }
 
   commitBatch(batchId: string, opts: CommitBatchOptions): CommitImportResult {
-    const { plan, kind, slug, root, batchDir } = this.prepareBatch(batchId, opts);
+    const { plan, kind, slug, root, batchDir, batch } = this.prepareBatch(batchId, opts);
     validatePlan(plan, opts.previewId);
+    const confirmed = new Map<string, ConfirmedValues>();
+    for (const { group, values } of ConfirmationSchema.array().parse(opts.confirmations ?? [])) {
+      const source = batch.metadataGroups[group];
+      if (!source) throw new Error("Invalid metadata group");
+      for (const id of source.itemIds) {
+        if (confirmed.has(id)) throw new Error("Invalid duplicate metadata group");
+        confirmed.set(id, values);
+      }
+    }
     const pdfSubtypeOverrides: Record<string, PdfSubtype> = {};
     const importedPaths = new Set<string>();
+    const assigned = new Map<string, ConfirmedValues>();
     for (const file of plan.files) {
+      const values = confirmed.get(file.id);
+      if (values) {
+        const key = fileKey(file.target);
+        const previous = assigned.get(key);
+        if (previous && JSON.stringify(previous) !== JSON.stringify(values)) {
+          throw new Error(`Ambiguous metadata for "${file.target}". Rename one file or import separately.`);
+        }
+        assigned.set(key, values);
+      }
       if (file.row.action !== "skip") importedPaths.add(file.target);
       if (file.pdfSubtype && (file.row.action !== "skip" || file.editSubtype)) {
         pdfSubtypeOverrides[file.target] = PdfSubtypeSchema.parse(file.pdfSubtype);
       }
     }
     const indexResult = applyImport(plan, root, batchDir, () =>
-      this.db.runInTransaction(() =>
-        this.indexer.indexPack(kind, slug, { pdfSubtypeOverrides, importedPaths }),
-      ),
+      updateConfirmed([root], files => {
+        for (const { target, hash } of plan.files) {
+          const key = fileKey(target);
+          const values = assigned.get(key);
+          const old = files.get(key);
+          if (!values) {
+            if (old && old.sha256 !== hash) files.delete(key);
+            continue;
+          }
+          if (!Object.values(values).some(Boolean)) files.delete(key);
+          else if (old?.sha256 !== hash || JSON.stringify(old.values) !== JSON.stringify(values)) {
+            files.set(key, { path: target, sha256: hash, values });
+          }
+        }
+      }, () => this.indexer.indexPack(kind, slug, { pdfSubtypeOverrides, importedPaths })),
     );
     try {
       fs.rmSync(batchDir, { recursive: true, force: true });

@@ -3,6 +3,7 @@ import path from "node:path";
 import { type UnzipFileInfo, unzipSync } from "fflate";
 import { Parser, type ReadEntry } from "tar";
 import { resolveSafePath } from "../vault/layout.js";
+import { METADATA_FILE } from "../vault/confirmed.js";
 
 export interface ArchiveLimits {
   maxFiles: number;
@@ -104,6 +105,7 @@ export function isJunkArchivePath(relPath: string): boolean {
       part === "__MACOSX" ||
       part === ".git" ||
       part === ".DS_Store" ||
+      part.toLowerCase() === METADATA_FILE ||
       part.toLowerCase() === "thumbs.db" ||
       part.startsWith("._")
     ) {
