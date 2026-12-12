@@ -1253,6 +1253,11 @@ describe("CLI entrypoints and live stdio MCP server integration", () => {
       });
       expect(getSingleTextContent(versioned)).toContain("chip:stm32f407:sdk/release.h");
       expect(getSingleTextContent(versioned)).not.toContain("esp32s3");
+      const related = await client.callTool({
+        name: "vault_query", arguments: { action: "related", query: "ReleaseProbe", version: "2.1", limit: 1 },
+      });
+      expect(getSingleTextContent(related)).toContain("chip:stm32f407:sdk/release.h:1-1");
+      expect(getSingleTextContent(related)).not.toContain("esp32s3");
       const wrongVersion = await client.callTool({
         name: "vault_query", arguments: { action: "symbol", query: "ReleaseProbe", version: "2.0" },
       });

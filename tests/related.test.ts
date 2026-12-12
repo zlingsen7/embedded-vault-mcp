@@ -1,0 +1,134 @@
+import fs from "node:fs";
+import path from "node:path";
+import os from "node:os";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { VaultIndexer } from "../src/indexers/indexer.js";
+import { IngestionManager } from "../src/ingest/pipeline.js";
+import { VaultDb } from "../src/storage/db.js";
+import { VaultManager } from "../src/vault/layout.js";
+import { QueryService } from "../src/mcp/query_service.js";
+import { executeVaultQuery, type VaultQueryArgs } from "../src/mcp/server.js";
+
+let vault: VaultManager, db: VaultDb, qs: QueryService;
+const fn = "HAL_SPI_TransmitReceive_DMA";
+const ask = (opts: Omit<VaultQueryArgs, "action">) => executeVaultQuery(qs, { action: "related", ...opts });
+const svd = "<device><name>Demo</name><peripherals>" + ["SPI1", "SPI2"].map(name =>
+  `<peripheral><name>${name}</name><registers><register><name>CR1</name><addressOffset>0</addressOffset>
+  <fields><field><name>SPE</name><bitOffset>6</bitOffset><bitWidth>1</bitWidth></field></fields>
+  </register></registers></peripheral>`).join("") + "</peripherals></device>";
+
+beforeEach(() => {
+  vault = new VaultManager(fs.mkdtempSync(path.join(os.tmpdir(), "ev-related-")));
+  for (const slug of ["f407", "private-other"]) {
+    vault.createSharedPack({ kind: "chip", slug, name: slug });
+    fs.writeFileSync(path.join(vault.categoryDir("chip", slug, "svd"), "board.svd"), svd);
+    fs.writeFileSync(path.join(vault.categoryDir("chip", slug, "sdk"), "spi.c"), [
+      "void " + fn + "(void) {", "  SPI1->CR1 |= 1;", "}",
+      "void Generic(void) { hspi->Instance->CR1 |= 1; }",
+      "void Another(void) { SPI2->CR1 = 0; }",
+    ].join("\n"));
+    const folder = path.join(vault.categoryDir("chip", slug, "example"), "SPI_DMA");
+    fs.mkdirSync(folder);
+    fs.writeFileSync(path.join(folder, "main.c"), [
+      "void " + fn + "(void);", "int main(void) {", "// " + fn + "();", 'puts("' + fn + '();");',
+      ...Array.from({ length: 12 }, (_, i) => "HAL_SPI_Test" + i + "();"),
+      fn + "();", "}",
+    ].join("\n"));
+  }
+  vault.createProject({ slug: "demo", name: "Demo", uses: { chips: ["f407"], components: [] } });
+  db = new VaultDb(vault.dbPath);
+  new VaultIndexer(vault, db).indexAll();
+  qs = new QueryService(vault, db, { project: "demo" });
+});
+afterEach(() => {
+  vi.restoreAllMocks();
+  db.close();
+  fs.rmSync(vault.vaultDir, { recursive: true, force: true });
+});
+
+it("links the 13th driver call to its definition and SVD, with exact readable lines", async () => {
+  const result = await ask({ query: fn });
+  expect(result.text).toContain("函数定义");
+  expect(result.text).toContain("示例 SPI_DMA");
+  expect(result.text).toContain("SVD 寄存器 SPI1.CR1");
+  expect(result.text).toContain("chip:f407:examples/SPI_DMA/main.c:17-17");
+  expect(result.text).not.toContain("private-other");
+  expect(result.text).not.toContain("SPI2");
+  const refs = result.text.match(/chip:f407:[^\s]+:\d+-\d+/g)!;
+  expect(refs).toHaveLength(4);
+  for (const ref of refs) {
+    const content = qs.readSource({ ref });
+    expect(content.meta.resultCount).toBe(1);
+    expect(content.text).toMatch(/HAL_SPI_TransmitReceive_DMA|SPI1->CR1/);
+  }
+  expect((await ask({ query: "HAL_SPI_Transmit" })).meta.resultCount).toBe(0);
+  const entries = await ask({ query: "examples/SPI_DMA", limit: 100 });
+  expect(entries.text).toContain("示例目录 SPI_DMA");
+  expect(entries.meta.resultCount).toBe(10);
+  expect(entries.meta.truncated).toBe(true);
+  expect(entries.text.length).toBeLessThanOrEqual(4000);
+});
+
+it("keeps instance evidence separate and asks for the missing peripheral or pack", async () => {
+  const result = await ask({ peripheral: "SPI1", register: "CR1" });
+  expect(result.text).toContain("SPE[6]");
+  expect(result.text).toContain(fn + " 直接引用 SPI1.CR1");
+  expect(result.text).toContain("Generic 引用 CR1 · SPI 实例未确定");
+  expect(result.text).toContain("示例 SPI_DMA");
+  expect(result.text).not.toContain("Another");
+  expect((await ask({ query: "SPI1.CR1" })).text).toBe(result.text);
+  const bare = await ask({ query: "CR1" });
+  expect(bare.text).toContain("请指定");
+  expect(bare.text).toContain("SPI2.CR1");
+  expect(bare.text).not.toContain("直接引用");
+  await expect(ask({ query: fn, packId: "chip:private-other" })).rejects.toThrow(/scope/i);
+  const manifest = vault.readManifest();
+  manifest.projects.demo.uses.chips.push("private-other");
+  vault.writeManifest(manifest);
+  for (const opts of [{ query: fn }, { register: "CR1", peripheral: "SPI1" }]) {
+    const ambiguous = await ask(opts);
+    expect(ambiguous.text).toContain("请指定");
+    expect(ambiguous.text).toContain("chip:private-other");
+    expect(ambiguous.text).not.toContain("直接引用");
+  }
+  manifest.projects.demo.uses.chips = [];
+  vault.writeManifest(manifest);
+  expect((await ask({ query: fn })).meta.resultCount).toBe(0);
+});
+
+it("groups versions before applying limits and keeps confirmed filters on links", async () => {
+  const manager = new IngestionManager(vault, db);
+  for (const version of ["1.27.0", "1.28.2"]) {
+    const staged = await manager.stageFiles([
+      { name: version + "/lib.c", content: Buffer.from("void SameName(void) {}") },
+      { name: version + "/test.c", content: Buffer.from("void test(void) { SameName(); }") },
+    ]);
+    manager.commitBatch(staged.batchId, { packKind: "chip", packSlug: "f407",
+      confirmations: [{ group: 0, values: { vendor: "ST", sdk: "Cube", series: "", model: "", version } }] });
+  }
+  const both = await ask({ query: "SameName" });
+  expect(both.text).toContain("请指定");
+  expect(both.text).toContain("1.27.0");
+  expect(both.text).toContain("1.28.2");
+  const only = await ask({ query: "SameName", version: "1.28.2" });
+  expect(only.text).toContain("1.28.2/test.c");
+  expect(only.text).not.toContain("1.27.0");
+  expect((await ask({ query: "SameName", version: "1.28" })).meta.resultCount).toBe(0);
+});
+
+it("returns stable results after reindex and avoids reading source files on hot queries", async () => {
+  const start = performance.now();
+  const first = await ask({ query: fn });
+  const cold = performance.now() - start;
+  const read = vi.spyOn(fs, "readFileSync");
+  const hot = performance.now();
+  for (let i = 0; i < 10; i++) expect((await ask({ query: fn })).text).toBe(first.text);
+  console.info(`[related] first=${cold.toFixed(2)}ms warm(mean)=${((performance.now() - hot) / 10).toFixed(2)}ms`);
+  expect(read.mock.calls.filter(([p]) => /\.(c|h|svd)$/i.test(String(p)))).toHaveLength(0);
+  read.mockRestore();
+  new VaultIndexer(vault, db).indexAll({ force: true });
+  expect((await ask({ query: fn })).text).toBe(first.text);
+  vi.spyOn(db, "missingRefFiles").mockReturnValueOnce(new Set([1]));
+  expect((await ask({ query: fn })).text).toContain("关联索引暂不可用");
+  expect(qs.lookupSymbol({ query: fn }).text).toContain(fn);
+});

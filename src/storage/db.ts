@@ -28,6 +28,19 @@ export interface RefScope {
   metadata?: MetadataFilter;
 }
 
+export interface RelatedEntity {
+  kind: "definition" | "declaration" | "svd" | "example";
+  packId: PackId;
+  assetId: number;
+  relPath: string;
+  name: string;
+  line: number;
+  peripheral: string;
+  sdk: string;
+  version: string;
+  detail: string;
+}
+
 export interface SourceRef extends CodeRef {
   packId: PackId;
   assetId: number;
@@ -926,6 +939,51 @@ export class VaultDb {
     const rows = this.prepare("SELECT id, abs_path FROM assets WHERE pack_id = ? AND category = 'example'").all(packId);
     const update = this.prepare("UPDATE code_ref_files SET example_dir = ? WHERE asset_id = ?");
     for (const row of rows) update.run(dirs.get(row.abs_path as string) ?? null, row.id);
+  }
+
+  relatedEntities(scope: RefScope, type: "function" | "register" | "example", name: string, peripheral?: string): RelatedEntity[] {
+    const filter = packFilterClause("a.pack_id", scope.packIds, scope.metadata, "asset");
+    if (!filter) return [];
+    const params = filter.params;
+    let source: string, columns: string, predicate: string;
+    if (type === "function") {
+      source = "symbols s";
+      columns = `CASE WHEN s.body_preview IS NULL THEN 'declaration' ELSE 'definition' END AS kind,
+        s.name, s.start_line AS line, s.peripheral, s.signature AS detail`;
+      predicate = "s.kind = 'function' AND s.name = ?";
+      params.push(name);
+    } else if (type === "register") {
+      source = "registers s";
+      columns = `'svd' AS kind, s.register_name AS name, 0 AS line, s.peripheral,
+        s.address_offset AS detail, s.fields_json`;
+      predicate = "s.register_name = ? COLLATE NOCASE";
+      params.push(name);
+      if (peripheral) {
+        predicate += " AND s.peripheral = ? COLLATE NOCASE";
+        params.push(peripheral);
+      }
+    } else {
+      source = "code_ref_files s";
+      columns = "'example' AS kind, s.example_dir AS name, 0 AS line, '' AS peripheral, '' AS detail";
+      predicate = "s.example_dir = ?";
+      params.push(name);
+    }
+    const rows = this.prepare(`SELECT a.id, a.pack_id, a.rel_path, m.sdk, m.version, ${columns}
+      FROM ${source} JOIN assets a ON s.asset_id = a.id
+      LEFT JOIN confirmed_metadata m ON m.asset_id = a.id
+      WHERE ${filter.clause} AND ${predicate}
+      ORDER BY ${type === "function" ? "s.body_preview IS NULL," : ""} a.pack_id, m.sdk, m.version, a.rel_path, line, peripheral LIMIT 100`).all(...params);
+    return rows.map(row => {
+      const fields = row.fields_json ? JSON.parse(row.fields_json as string) as RegisterField[] : [];
+      const bits = fields.slice(0, 6).map(f => f.name + "[" +
+        (f.bitWidth > 1 ? f.bitOffset + f.bitWidth - 1 + ":" : "") + f.bitOffset + "]").join(", ");
+      return {
+        packId: row.pack_id as PackId, assetId: row.id as number, relPath: row.rel_path as string,
+        kind: row.kind as RelatedEntity["kind"], name: row.name as string, line: row.line as number,
+        peripheral: (row.peripheral as string) ?? "", sdk: (row.sdk as string) ?? "", version: (row.version as string) ?? "",
+        detail: (row.detail as string) + (bits ? " · " + bits : ""),
+      };
+    });
   }
 
   findCodeRefs(scope: RefScope, match: {

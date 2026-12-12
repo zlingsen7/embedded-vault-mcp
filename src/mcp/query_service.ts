@@ -22,6 +22,7 @@ import { resolveSafePath, VaultManager } from "../vault/layout.js";
 import { sha256File } from "../indexers/indexer.js";
 import { manualHints, ManualRequest, rankManuals } from "./manual.js";
 import { locatePages, PdfSession } from "./pdf_bridge.js";
+import { collectRelated } from "./related.js";
 import { NoteWriteMode, writeVaultNote } from "../vault/notes_writer.js";
 import {
   OVERVIEW_PDF_COLLAPSE_THRESHOLD,
@@ -503,6 +504,37 @@ export class QueryService {
     }
     const result = this.buildResult(lines.join("\n"), OVERVIEW_CHAR_BUDGET, scope, rows.length);
     result.meta.truncated ||= omitted;
+    return result;
+  }
+
+  async lookupRelated(opts: FilteredScope & ManualRequest, signal?: AbortSignal): Promise<QueryResult> {
+    const scope = this.resolveCallScope(opts);
+    const limit = clampBounded(opts.limit, 5, 1, 10);
+    const budget = 4000;
+    const unavailable = () => this.buildResult(
+      "关联索引暂不可用，请重新建立索引。可先用 symbol、register、examples 或 code 查询。",
+      budget, scope, 0);
+    let related;
+    try {
+      if (scope.allowedPackIds.some(id => this.db.missingRefFiles(id).size)) return unavailable();
+      related = collectRelated(this.db, { packIds: scope.allowedPackIds, metadata: opts.metadata }, opts);
+    } catch (err) {
+      if (/no such table: code_ref/.test(String(err))) return unavailable();
+      throw err;
+    }
+    const lines = ["关联查询 · " + truncateText(related.subject, 260)];
+    let count = 0;
+    for (const link of related.links) {
+      if (count >= limit) break;
+      const block = "- " + link.reason + "\n  " + link.ref;
+      if (lines.join("\n").length + block.length + 85 > budget) continue;
+      lines.push(block);
+      count++;
+    }
+    if (count < related.links.length) lines.push("部分结果已省略，可缩小范围或提高 limit（最多 10 条）。");
+    if (!related.links.length) lines.push("未找到可核实的关联。");
+    const result = this.buildResult(lines.join("\n"), budget, scope, count);
+    result.meta.truncated ||= count < related.links.length;
     return result;
   }
 
