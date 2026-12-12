@@ -1122,7 +1122,7 @@ describe("CLI entrypoints and live stdio MCP server integration", () => {
     }
   });
 
-  it("serves all 8 tools over live stdio JSON-RPC with lean schema footprint and strict scope", async () => {
+  it("serves 3 consolidated tools over live stdio JSON-RPC with hidden pinned scope and lean token footprint", async () => {
     ensureBuiltDist();
     const fixture = buildRichFixtureVault({ pdfCount: 3 });
     fixture.db.close();
@@ -1145,23 +1145,25 @@ describe("CLI entrypoints and live stdio MCP server integration", () => {
       const instructions = client.getInstructions() ?? "";
       expect(instructions).toBe(MCP_SERVER_INSTRUCTIONS);
       const instructionsTokens = estimateTokens(instructions);
-      expect(instructionsTokens).toBeLessThanOrEqual(250);
+      expect(instructionsTokens).toBeLessThanOrEqual(100);
 
       const listed = await client.listTools();
-      expect(listed.tools).toHaveLength(8);
+      expect(listed.tools).toHaveLength(3);
       const toolNames = listed.tools.map((t) => t.name).sort();
-      expect(toolNames).toEqual([
-        "get_board_notes",
-        "get_platform_overview",
-        "lookup_register",
-        "lookup_symbol",
-        "read_source",
-        "save_project_note",
-        "search_code",
-        "search_examples",
-      ]);
+      expect(toolNames).toEqual(["vault_query", "vault_read", "vault_save_note"]);
 
-      const saveToolMeta = listed.tools.find((t) => t.name === "save_project_note");
+      for (const tool of listed.tools) {
+        const props =
+          (tool.inputSchema as { properties?: Record<string, unknown> }).properties ?? {};
+        expect(props).not.toHaveProperty("project");
+        expect(props).not.toHaveProperty("packId");
+      }
+
+      const queryToolMeta = listed.tools.find((t) => t.name === "vault_query");
+      const readToolMeta = listed.tools.find((t) => t.name === "vault_read");
+      const saveToolMeta = listed.tools.find((t) => t.name === "vault_save_note");
+      expect(queryToolMeta?.annotations).toMatchObject({ readOnlyHint: true });
+      expect(readToolMeta?.annotations).toMatchObject({ readOnlyHint: true });
       expect(saveToolMeta?.annotations).toMatchObject({
         readOnlyHint: false,
         destructiveHint: false,
@@ -1170,59 +1172,101 @@ describe("CLI entrypoints and live stdio MCP server integration", () => {
 
       const serializedToolsJson = JSON.stringify(listed.tools);
       const schemaTokenCount = estimateTokens(serializedToolsJson);
-      expect(schemaTokenCount).toBeLessThan(1500);
-      expect(schemaTokenCount).toBeLessThan(1450);
+      const totalTokenCount = schemaTokenCount + instructionsTokens;
+      expect(totalTokenCount).toBeLessThan(600);
 
       console.info(
-        `[mcp-metrics] tools=${listed.tools.length} schemaChars=${serializedToolsJson.length} schemaTokens=${schemaTokenCount} instructionTokens=${instructionsTokens}`,
+        `[mcp-metrics:pinned] tools=${listed.tools.length} schemaChars=${serializedToolsJson.length} schemaTokens=${schemaTokenCount} instructionChars=${instructions.length} instructionTokens=${instructionsTokens} totalTokens=${totalTokenCount}`,
       );
 
       const overviewRes = await client.callTool({
-        name: "get_platform_overview",
-        arguments: {},
+        name: "vault_query",
+        arguments: { action: "overview" },
       });
+      expect(overviewRes.isError).not.toBe(true);
       const overviewText = getSingleTextContent(overviewRes);
       expect(overviewText).toContain("Drone Flight Controller");
       expect(overviewText).toContain("chip:stm32f407");
       expect(overviewText).not.toContain("ble-tag");
 
       const symbolRes = await client.callTool({
-        name: "lookup_symbol",
-        arguments: { query: "HAL_SPI_TransmitReceive_DMA" },
+        name: "vault_query",
+        arguments: { action: "symbol", query: "HAL_SPI_TransmitReceive_DMA" },
       });
+      expect(symbolRes.isError).not.toBe(true);
       const symbolText = getSingleTextContent(symbolRes);
       expect(symbolText).toContain("HAL_SPI_TransmitReceive_DMA");
       expect(symbolText).toContain("chip:stm32f407:sdk/stm32f4xx_hal_spi.h:");
 
-      const regRes = await client.callTool({
-        name: "lookup_register",
-        arguments: { peripheral: "SPI1", register: "CR1" },
+      const missingSymQueryRes = await client.callTool({
+        name: "vault_query",
+        arguments: { action: "symbol" },
       });
+      expect(missingSymQueryRes.isError).toBe(true);
+      expect(getSingleTextContent(missingSymQueryRes)).toMatch(/query.*required/i);
+
+      const regRes = await client.callTool({
+        name: "vault_query",
+        arguments: { action: "register", peripheral: "SPI1", register: "CR1" },
+      });
+      expect(regRes.isError).not.toBe(true);
       const regText = getSingleTextContent(regRes);
       expect(regText).toContain("SPI1.CR1");
       expect(regText).toContain("[5:3]");
       expect(regText).toContain("SPE");
 
+      const examplesRes = await client.callTool({
+        name: "vault_query",
+        arguments: { action: "examples", query: "SPI_DMA" },
+      });
+      expect(examplesRes.isError).not.toBe(true);
+      const examplesText = getSingleTextContent(examplesRes);
+      expect(examplesText).toContain("SPI/SPI_DMA");
+      expect(examplesText).toContain("HAL_SPI_TransmitReceive_DMA");
+      expect(examplesText).not.toContain("EXAMPLE_BODY_ONLY_MARKER_XYZ");
+
+      const codeRes = await client.callTool({
+        name: "vault_query",
+        arguments: { action: "code", query: "HAL_SPI_\\w+_DMA", scope: "sdk" },
+      });
+      expect(codeRes.isError).not.toBe(true);
+      expect(getSingleTextContent(codeRes)).toContain("stm32f4xx_hal_spi.h");
+
+      const emptyCodeQueryRes = await client.callTool({
+        name: "vault_query",
+        arguments: { action: "code", query: "   " },
+      });
+      expect(emptyCodeQueryRes.isError).toBe(true);
+      expect(getSingleTextContent(emptyCodeQueryRes)).toMatch(/query.*required/i);
+
+      const notesTocRes = await client.callTool({
+        name: "vault_query",
+        arguments: { action: "notes" },
+      });
+      expect(notesTocRes.isError).not.toBe(true);
+      expect(getSingleTextContent(notesTocRes)).toContain("project:drone-fc:notes/board_bringup.md");
+
       const readRes = await client.callTool({
-        name: "read_source",
+        name: "vault_read",
         arguments: {
           ref: "chip:stm32f407:sdk/stm32f4xx_hal_spi.h",
           symbol: "HAL_SPI_TransmitReceive_DMA",
         },
       });
+      expect(readRes.isError).not.toBe(true);
       const readText = getSingleTextContent(readRes);
       expect(readText).toContain("Source: chip:stm32f407:sdk/stm32f4xx_hal_spi.h");
       expect(readText).toContain("return status;");
 
       const deniedRes = await client.callTool({
-        name: "read_source",
+        name: "vault_read",
         arguments: { ref: "project:ble-tag:notes/ble_keys.md" },
       });
       expect(deniedRes.isError).toBe(true);
       expect(getSingleTextContent(deniedRes)).toMatch(/access denied|outside active scope/i);
 
       const saveOverwriteRes = await client.callTool({
-        name: "save_project_note",
+        name: "vault_save_note",
         arguments: {
           relPath: "live_bringup.md",
           content: "# Live Bringup\n\nInitial 3.3V rail verified.\n",
@@ -1235,7 +1279,7 @@ describe("CLI entrypoints and live stdio MCP server integration", () => {
       );
 
       const saveAppendRes = await client.callTool({
-        name: "save_project_note",
+        name: "vault_save_note",
         arguments: {
           relPath: "live_bringup.md",
           content: "PA5 SCK, PA6 MISO, PA7 MOSI.",
@@ -1247,8 +1291,8 @@ describe("CLI entrypoints and live stdio MCP server integration", () => {
       expect(getSingleTextContent(saveAppendRes)).toContain("Mode: append");
 
       const liveNotesRes = await client.callTool({
-        name: "get_board_notes",
-        arguments: { topic: "SPI1 Wiring" },
+        name: "vault_query",
+        arguments: { action: "notes", query: "SPI1 Wiring" },
       });
       expect(liveNotesRes.isError).not.toBe(true);
       const liveNotesText = getSingleTextContent(liveNotesRes);
@@ -1256,7 +1300,7 @@ describe("CLI entrypoints and live stdio MCP server integration", () => {
       expect(liveNotesText).toContain("PA5 SCK, PA6 MISO, PA7 MOSI.");
 
       const crossProjectWriteRes = await client.callTool({
-        name: "save_project_note",
+        name: "vault_save_note",
         arguments: {
           project: "ble-tag",
           relPath: "pwn.md",
@@ -1264,17 +1308,15 @@ describe("CLI entrypoints and live stdio MCP server integration", () => {
         },
       });
       expect(crossProjectWriteRes.isError).toBe(true);
-      expect(getSingleTextContent(crossProjectWriteRes)).toMatch(/Scope violation/i);
 
       const crossProjectReadRes = await client.callTool({
-        name: "get_platform_overview",
-        arguments: { project: "ble-tag" },
+        name: "vault_query",
+        arguments: { action: "overview", project: "ble-tag" },
       });
       expect(crossProjectReadRes.isError).toBe(true);
-      expect(getSingleTextContent(crossProjectReadRes)).toMatch(/Scope violation/i);
 
       const traversalWriteRes = await client.callTool({
-        name: "save_project_note",
+        name: "vault_save_note",
         arguments: {
           relPath: "../../shared/chips/stm32f407/notes/x.md",
           content: "escape",
@@ -1284,7 +1326,7 @@ describe("CLI entrypoints and live stdio MCP server integration", () => {
       expect(getSingleTextContent(traversalWriteRes)).toMatch(/traversal/i);
 
       const badExtWriteRes = await client.callTool({
-        name: "save_project_note",
+        name: "vault_save_note",
         arguments: {
           relPath: "driver.c",
           content: "int x;",
@@ -1292,6 +1334,84 @@ describe("CLI entrypoints and live stdio MCP server integration", () => {
       });
       expect(badExtWriteRes.isError).toBe(true);
       expect(getSingleTextContent(badExtWriteRes)).toMatch(/extension/i);
+
+      expect(stderrChunks.join("")).toBe("");
+    } finally {
+      await client.close();
+      await transport.close();
+    }
+  });
+
+  it("exposes project and packId on unscoped stdio server and measures unscoped token footprint", async () => {
+    ensureBuiltDist();
+    const fixture = buildRichFixtureVault({ pdfCount: 2 });
+    fixture.db.close();
+
+    const transport = new StdioClientTransport({
+      command: "node",
+      args: [DIST_MCP_BIN, "--vault", fixture.vaultDir],
+      stderr: "pipe",
+    });
+    const stderrChunks: string[] = [];
+    transport.stderr?.on("data", (chunk: Buffer) => {
+      stderrChunks.push(chunk.toString("utf8"));
+    });
+
+    const client = new Client({ name: "mcp-unscoped-test", version: "1.0.0" });
+
+    try {
+      await client.connect(transport);
+
+      const instructions = client.getInstructions() ?? "";
+      const instructionsTokens = estimateTokens(instructions);
+      const listed = await client.listTools();
+      expect(listed.tools).toHaveLength(3);
+
+      const queryProps =
+        (listed.tools.find((t) => t.name === "vault_query")?.inputSchema as {
+          properties?: Record<string, unknown>;
+        })?.properties ?? {};
+      const readProps =
+        (listed.tools.find((t) => t.name === "vault_read")?.inputSchema as {
+          properties?: Record<string, unknown>;
+        })?.properties ?? {};
+      const saveProps =
+        (listed.tools.find((t) => t.name === "vault_save_note")?.inputSchema as {
+          properties?: Record<string, unknown>;
+        })?.properties ?? {};
+
+      expect(queryProps).toHaveProperty("project");
+      expect(queryProps).toHaveProperty("packId");
+      expect(readProps).toHaveProperty("project");
+      expect(readProps).toHaveProperty("packId");
+      expect(saveProps).toHaveProperty("project");
+      expect(saveProps).not.toHaveProperty("packId");
+
+      const serializedToolsJson = JSON.stringify(listed.tools);
+      const schemaTokenCount = estimateTokens(serializedToolsJson);
+      const totalTokenCount = schemaTokenCount + instructionsTokens;
+      expect(totalTokenCount).toBeLessThan(650);
+
+      console.info(
+        `[mcp-metrics:unscoped] tools=${listed.tools.length} schemaChars=${serializedToolsJson.length} schemaTokens=${schemaTokenCount} instructionChars=${instructions.length} instructionTokens=${instructionsTokens} totalTokens=${totalTokenCount}`,
+      );
+
+      const bleOverview = await client.callTool({
+        name: "vault_query",
+        arguments: { action: "overview", project: "ble-tag" },
+      });
+      expect(bleOverview.isError).not.toBe(true);
+      const bleText = getSingleTextContent(bleOverview);
+      expect(bleText).toContain("BLE Asset Tag");
+      expect(bleText).toContain("chip:nrf52840");
+      expect(bleText).not.toContain("stm32f407");
+
+      const unscopedWriteWithoutProject = await client.callTool({
+        name: "vault_save_note",
+        arguments: { relPath: "orphan.md", content: "should fail" },
+      });
+      expect(unscopedWriteWithoutProject.isError).toBe(true);
+      expect(getSingleTextContent(unscopedWriteWithoutProject)).toMatch(/Write denied/i);
 
       expect(stderrChunks.join("")).toBe("");
     } finally {

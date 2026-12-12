@@ -4,17 +4,13 @@ import { z } from "zod";
 import { SymbolKindSchema } from "../domain/types.js";
 import { VaultDb } from "../storage/db.js";
 import { VaultManager } from "../vault/layout.js";
-import { QueryScopeOverride, QueryService } from "./query_service.js";
+import { QueryResult, QueryScopeOverride, QueryService } from "./query_service.js";
 
 export const MCP_SERVER_INSTRUCTIONS = [
-  "Embedded Knowledge Vault MCP (scoped & anti-bloat).",
-  "1. Call get_platform_overview first for active scope, mounted packs, peripherals, note headings, and PDF paths.",
-  "2. Use lookup_symbol for C/C++ functions, structs, enums, and macros (returns line refs, not full files).",
-  "3. Use lookup_register for CMSIS-SVD peripherals, register offsets, and bit fields.",
-  "4. Use search_examples for L2 example cards (no code) and get_board_notes for pinout/errata notes.",
-  "5. Use search_code for regex/literal matches, then read_source (<packId>:<relPath> or symbol) for bounded line-numbered slices.",
-  "6. For PDFs (datasheets, manuals, schematics, errata), pass absPath from get_platform_overview to pdf-mcp.",
-  "7. Shared packs are read-only; use save_project_note for pinouts/pitfalls in the active private project's notes/.",
+  "Embedded Vault MCP (scoped, anti-bloat).",
+  "1. Call vault_query(action='overview') first for packs, peripherals, notes, and PDF absPaths (pass absPath to pdf-mcp).",
+  "2. Use vault_query(symbol|register|examples|code|notes) and vault_read for bounded slices.",
+  "3. Shared packs are read-only; vault_save_note writes/appends notes in active private project.",
 ].join("\n");
 
 export interface EmbeddedMcpServerOptions {
@@ -39,6 +35,124 @@ const WRITE_NOTE_ANNOTATIONS = {
   openWorldHint: false,
 } as const;
 
+export const VaultQueryActionSchema = z.enum([
+  "overview",
+  "symbol",
+  "register",
+  "examples",
+  "code",
+  "notes",
+]);
+export type VaultQueryAction = z.infer<typeof VaultQueryActionSchema>;
+
+export const VAULT_TOOL_SCHEMAS = {
+  vault_query: z
+    .object({
+      action: VaultQueryActionSchema,
+      query: z.string().optional(),
+      peripheral: z.string().optional(),
+      register: z.string().optional(),
+      kind: SymbolKindSchema.optional(),
+      scope: z.enum(["sdk", "example", "all"]).optional(),
+      limit: z.number().int().optional(),
+      project: z.string().optional(),
+      packId: z.string().optional(),
+    })
+    .strict(),
+  vault_read: z
+    .object({
+      ref: z.string(),
+      symbol: z.string().optional(),
+      startLine: z.number().int().optional(),
+      endLine: z.number().int().optional(),
+      maxLines: z.number().int().optional(),
+      stripLicense: z.boolean().optional(),
+      project: z.string().optional(),
+      packId: z.string().optional(),
+    })
+    .strict(),
+  vault_save_note: z
+    .object({
+      relPath: z.string(),
+      content: z.string(),
+      mode: z.enum(["overwrite", "append"]).optional(),
+      heading: z.string().optional(),
+      project: z.string().optional(),
+    })
+    .strict(),
+};
+
+export type VaultToolName = keyof typeof VAULT_TOOL_SCHEMAS;
+export type VaultQueryArgs = z.infer<typeof VAULT_TOOL_SCHEMAS.vault_query>;
+export type VaultReadArgs = z.infer<typeof VAULT_TOOL_SCHEMAS.vault_read>;
+export type VaultSaveNoteArgs = z.infer<typeof VAULT_TOOL_SCHEMAS.vault_save_note>;
+
+function pickScope(args: QueryScopeOverride): QueryScopeOverride {
+  return {
+    ...(args.project !== undefined ? { project: args.project } : {}),
+    ...(args.packId !== undefined ? { packId: args.packId } : {}),
+  };
+}
+
+function requireQueryText(args: VaultQueryArgs, action: "symbol" | "code"): string {
+  const query = args.query?.trim();
+  if (!query) {
+    throw new Error(`Invalid query: "query" is required for action="${action}".`);
+  }
+  return query;
+}
+
+type QueryActionRunner = (qs: QueryService, args: VaultQueryArgs) => QueryResult;
+
+export const QUERY_DISPATCH: Record<VaultQueryAction, QueryActionRunner> = {
+  overview: (qs, args) =>
+    qs.getPlatformOverview({
+      ...pickScope(args),
+      ...(args.query !== undefined ? { pdfQuery: args.query } : {}),
+    }),
+  symbol: (qs, args) =>
+    qs.lookupSymbol({
+      ...pickScope(args),
+      query: requireQueryText(args, "symbol"),
+      ...(args.kind !== undefined ? { kind: args.kind } : {}),
+      ...(args.peripheral !== undefined ? { peripheral: args.peripheral } : {}),
+      ...(args.limit !== undefined ? { limit: args.limit } : {}),
+    }),
+  register: (qs, args) =>
+    qs.lookupRegister({
+      ...pickScope(args),
+      ...(args.peripheral !== undefined ? { peripheral: args.peripheral } : {}),
+      ...(args.register !== undefined ? { register: args.register } : {}),
+      ...(args.query !== undefined ? { query: args.query } : {}),
+      ...(args.limit !== undefined ? { limit: args.limit } : {}),
+    }),
+  examples: (qs, args) =>
+    qs.searchExamples({
+      ...pickScope(args),
+      ...(args.query !== undefined ? { query: args.query } : {}),
+      ...(args.peripheral !== undefined ? { peripheral: args.peripheral } : {}),
+      ...(args.limit !== undefined ? { limit: args.limit } : {}),
+    }),
+  code: (qs, args) =>
+    qs.searchCode({
+      ...pickScope(args),
+      pattern: requireQueryText(args, "code"),
+      ...(args.scope !== undefined ? { scope: args.scope } : {}),
+      ...(args.peripheral !== undefined ? { peripheral: args.peripheral } : {}),
+      ...(args.limit !== undefined ? { limit: args.limit } : {}),
+    }),
+  notes: (qs, args) =>
+    qs.getBoardNotes({
+      ...pickScope(args),
+      ...(args.query !== undefined ? { topic: args.query } : {}),
+      ...(args.limit !== undefined ? { limit: args.limit } : {}),
+    }),
+};
+
+export function executeVaultQuery(qs: QueryService, args: VaultQueryArgs): QueryResult {
+  return QUERY_DISPATCH[args.action](qs, args);
+}
+
 export function createEmbeddedMcpServer(opts: EmbeddedMcpServerOptions): McpServer {
   const server = new McpServer(
     { name: "embedded-vault-mcp", version: "0.1.0" },
@@ -46,161 +160,56 @@ export function createEmbeddedMcpServer(opts: EmbeddedMcpServerOptions): McpServ
   );
 
   const queryService = new QueryService(opts.vault, opts.db, opts.defaultScope);
+  const isPinned = Boolean(
+    opts.defaultScope?.project?.trim() ||
+      opts.defaultScope?.workspaceDir?.trim() ||
+      opts.defaultScope?.packId?.trim(),
+  );
+
+  const querySchema = isPinned
+    ? VAULT_TOOL_SCHEMAS.vault_query.omit({ project: true, packId: true }).strict()
+    : VAULT_TOOL_SCHEMAS.vault_query;
+  const readSchema = isPinned
+    ? VAULT_TOOL_SCHEMAS.vault_read.omit({ project: true, packId: true }).strict()
+    : VAULT_TOOL_SCHEMAS.vault_read;
+  const saveNoteSchema = isPinned
+    ? VAULT_TOOL_SCHEMAS.vault_save_note.omit({ project: true }).strict()
+    : VAULT_TOOL_SCHEMAS.vault_save_note;
 
   server.registerTool(
-    "get_platform_overview",
+    "vault_query",
     {
-      description:
-        "Mounted packs, counts, peripherals, note outline, and PDF absPaths for pdf-mcp.",
-      inputSchema: {
-        project: z.string().optional(),
-        packId: z.string().optional(),
-        workspaceDir: z.string().optional(),
-        pdfQuery: z.string().optional().describe("Filter PDFs when >15"),
-      },
+      description: "Query embedded vault: overview, symbol, register, examples, code, or notes.",
+      inputSchema: querySchema,
       annotations: READ_ONLY_ANNOTATIONS,
     },
-    async (args) => {
-      const res = queryService.getPlatformOverview(args);
+    async (args: VaultQueryArgs) => {
+      const res = executeVaultQuery(queryService, args);
       return { content: [{ type: "text", text: res.text }] };
     },
   );
 
   server.registerTool(
-    "lookup_symbol",
+    "vault_read",
     {
-      description: "Find C/C++ symbols (exact + FTS5) with line refs and concise previews.",
-      inputSchema: {
-        query: z.string().min(1),
-        kind: SymbolKindSchema.optional(),
-        peripheral: z.string().optional(),
-        project: z.string().optional(),
-        packId: z.string().optional(),
-        limit: z.number().int().min(1).max(10).optional(),
-      },
+      description: "Read bounded line-numbered slice from <packId>:<relPath> or jump by symbol.",
+      inputSchema: readSchema,
       annotations: READ_ONLY_ANNOTATIONS,
     },
-    async (args) => {
-      const res = queryService.lookupSymbol(args);
-      return { content: [{ type: "text", text: res.text }] };
-    },
-  );
-
-  server.registerTool(
-    "lookup_register",
-    {
-      description: "Query SVD peripherals, register tables, or exact bit-field tables.",
-      inputSchema: {
-        peripheral: z.string().optional(),
-        register: z.string().optional().describe("Exact register name"),
-        query: z.string().optional().describe("FTS5 register/field query"),
-        project: z.string().optional(),
-        packId: z.string().optional(),
-        limit: z.number().int().min(1).max(100).optional(),
-      },
-      annotations: READ_ONLY_ANNOTATIONS,
-    },
-    async (args) => {
-      const res = queryService.lookupRegister(args);
-      return { content: [{ type: "text", text: res.text }] };
-    },
-  );
-
-  server.registerTool(
-    "search_examples",
-    {
-      description: "Search examples as L2 summary cards only (no full source code).",
-      inputSchema: {
-        query: z.string().optional(),
-        peripheral: z.string().optional(),
-        project: z.string().optional(),
-        packId: z.string().optional(),
-        limit: z.number().int().min(1).max(10).optional(),
-      },
-      annotations: READ_ONLY_ANNOTATIONS,
-    },
-    async (args) => {
-      const res = queryService.searchExamples(args);
-      return { content: [{ type: "text", text: res.text }] };
-    },
-  );
-
-  server.registerTool(
-    "read_source",
-    {
-      description:
-        "Read bounded, line-numbered lines from an in-scope ref (<packId>:<relPath> or symbol).",
-      inputSchema: {
-        ref: z.string().min(1).describe("<packId>:<relPath> or unique relPath"),
-        symbol: z.string().optional().describe("Jump to symbol lines"),
-        startLine: z.number().int().min(1).optional(),
-        endLine: z.number().int().min(1).optional(),
-        maxLines: z.number().int().min(1).max(150).optional(),
-        stripLicense: z.boolean().optional(),
-        project: z.string().optional(),
-        packId: z.string().optional(),
-      },
-      annotations: READ_ONLY_ANNOTATIONS,
-    },
-    async (args) => {
+    async (args: VaultReadArgs) => {
       const res = queryService.readSource(args);
       return { content: [{ type: "text", text: res.text }] };
     },
   );
 
   server.registerTool(
-    "search_code",
+    "vault_save_note",
     {
-      description: "Search indexed SDK/example files by regex or literal match with 1-line context.",
-      inputSchema: {
-        pattern: z.string().min(1),
-        scope: z.enum(["sdk", "example", "all"]).optional(),
-        peripheral: z.string().optional(),
-        project: z.string().optional(),
-        packId: z.string().optional(),
-        limit: z.number().int().min(1).max(30).optional(),
-      },
-      annotations: READ_ONLY_ANNOTATIONS,
-    },
-    async (args) => {
-      const res = queryService.searchCode(args);
-      return { content: [{ type: "text", text: res.text }] };
-    },
-  );
-
-  server.registerTool(
-    "get_board_notes",
-    {
-      description: "Search board/pack notes by topic (private first) or omit topic for TOC.",
-      inputSchema: {
-        topic: z.string().optional(),
-        project: z.string().optional(),
-        packId: z.string().optional(),
-        limit: z.number().int().min(1).max(20).optional(),
-      },
-      annotations: READ_ONLY_ANNOTATIONS,
-    },
-    async (args) => {
-      const res = queryService.getBoardNotes(args);
-      return { content: [{ type: "text", text: res.text }] };
-    },
-  );
-
-  server.registerTool(
-    "save_project_note",
-    {
-      description:
-        "Save or append a Markdown/CSV/TXT note inside the active private project's notes/ only (shared packs are read-only).",
-      inputSchema: {
-        relPath: z.string().min(1).describe("Path under notes/"),
-        content: z.string().min(1),
-        mode: z.enum(["overwrite", "append"]).optional(),
-        heading: z.string().optional(),
-        project: z.string().optional(),
-      },
+      description: "Save/append Markdown/CSV/TXT note in active private project notes/ only.",
+      inputSchema: saveNoteSchema,
       annotations: WRITE_NOTE_ANNOTATIONS,
     },
-    async (args) => {
+    async (args: VaultSaveNoteArgs) => {
       const res = queryService.saveProjectNote(args);
       return { content: [{ type: "text", text: res.text }] };
     },

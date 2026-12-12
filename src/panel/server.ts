@@ -19,7 +19,6 @@ import {
   PdfSubtypeSchema,
   ProjectUsesSchema,
   SharedPackKindSchema,
-  SymbolKindSchema,
   makePackId,
   parsePackId,
 } from "../domain/types.js";
@@ -31,7 +30,13 @@ import {
 } from "../ingest/pipeline.js";
 import { estimateTokens } from "../mcp/anti_bloat.js";
 import { QueryResult, QueryService } from "../mcp/query_service.js";
-import { MCP_SERVER_INSTRUCTIONS, createEmbeddedMcpServer } from "../mcp/server.js";
+import {
+  MCP_SERVER_INSTRUCTIONS,
+  VAULT_TOOL_SCHEMAS,
+  VaultToolName,
+  createEmbeddedMcpServer,
+  executeVaultQuery,
+} from "../mcp/server.js";
 import { VaultDb } from "../storage/db.js";
 import {
   ConflictStrategySchema,
@@ -193,107 +198,12 @@ const BundleImportSchema = z.object({
   selectedPackIds: z.array(PackIdSchema).optional(),
 });
 
-const ScopeOverrideFields = {
-  project: z.string().trim().min(1).optional(),
-  packId: z.string().trim().min(1).optional(),
-  workspaceDir: z.string().trim().min(1).optional(),
-};
-
 type ToolRunner = (queryService: QueryService, rawParams: unknown) => QueryResult;
 
-const TOOL_DISPATCH: Record<string, ToolRunner> = {
-  get_platform_overview: (qs, raw) => {
-    const params = z
-      .object({
-        ...ScopeOverrideFields,
-        pdfQuery: z.string().optional(),
-      })
-      .parse(raw);
-    return qs.getPlatformOverview(params);
-  },
-  lookup_symbol: (qs, raw) => {
-    const params = z
-      .object({
-        ...ScopeOverrideFields,
-        query: z.string().min(1),
-        kind: SymbolKindSchema.optional(),
-        peripheral: z.string().optional(),
-        limit: z.number().int().min(1).max(10).optional(),
-      })
-      .parse(raw);
-    return qs.lookupSymbol(params);
-  },
-  lookup_register: (qs, raw) => {
-    const params = z
-      .object({
-        ...ScopeOverrideFields,
-        peripheral: z.string().optional(),
-        register: z.string().optional(),
-        query: z.string().optional(),
-        limit: z.number().int().min(1).max(100).optional(),
-      })
-      .parse(raw);
-    return qs.lookupRegister(params);
-  },
-  search_examples: (qs, raw) => {
-    const params = z
-      .object({
-        ...ScopeOverrideFields,
-        query: z.string().optional(),
-        peripheral: z.string().optional(),
-        limit: z.number().int().min(1).max(10).optional(),
-      })
-      .parse(raw);
-    return qs.searchExamples(params);
-  },
-  read_source: (qs, raw) => {
-    const params = z
-      .object({
-        ...ScopeOverrideFields,
-        ref: z.string().min(1),
-        symbol: z.string().optional(),
-        startLine: z.number().int().min(1).optional(),
-        endLine: z.number().int().min(1).optional(),
-        maxLines: z.number().int().min(1).max(150).optional(),
-        stripLicense: z.boolean().optional(),
-      })
-      .parse(raw);
-    return qs.readSource(params);
-  },
-  search_code: (qs, raw) => {
-    const params = z
-      .object({
-        ...ScopeOverrideFields,
-        pattern: z.string().min(1),
-        scope: z.enum(["sdk", "example", "all"]).optional(),
-        peripheral: z.string().optional(),
-        limit: z.number().int().min(1).max(30).optional(),
-      })
-      .parse(raw);
-    return qs.searchCode(params);
-  },
-  get_board_notes: (qs, raw) => {
-    const params = z
-      .object({
-        ...ScopeOverrideFields,
-        topic: z.string().optional(),
-        limit: z.number().int().min(1).max(20).optional(),
-      })
-      .parse(raw);
-    return qs.getBoardNotes(params);
-  },
-  save_project_note: (qs, raw) => {
-    const params = z
-      .object({
-        relPath: z.string().min(1),
-        content: z.string().min(1),
-        mode: z.enum(["overwrite", "append"]).optional(),
-        heading: z.string().optional(),
-        project: z.string().trim().min(1).optional(),
-      })
-      .parse(raw);
-    return qs.saveProjectNote(params);
-  },
+const TOOL_DISPATCH: Record<VaultToolName, ToolRunner> = {
+  vault_query: (qs, raw) => executeVaultQuery(qs, VAULT_TOOL_SCHEMAS.vault_query.parse(raw)),
+  vault_read: (qs, raw) => qs.readSource(VAULT_TOOL_SCHEMAS.vault_read.parse(raw)),
+  vault_save_note: (qs, raw) => qs.saveProjectNote(VAULT_TOOL_SCHEMAS.vault_save_note.parse(raw)),
 };
 
 const QueryBodySchema = z.object({
@@ -1172,7 +1082,9 @@ export function createPanelServer(opts: PanelServerOptions): PanelServerHandle {
 
     compileRoute("POST", "/api/query", async ({ req, res }) => {
       const body = QueryBodySchema.parse(await readJsonBody(req));
-      const runner = TOOL_DISPATCH[body.tool];
+      const runner = Object.hasOwn(TOOL_DISPATCH, body.tool)
+        ? TOOL_DISPATCH[body.tool as VaultToolName]
+        : undefined;
       if (!runner) {
         throw new HttpError(
           400,

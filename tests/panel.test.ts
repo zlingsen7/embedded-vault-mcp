@@ -199,7 +199,7 @@ describe("Panel HTTP server and REST API integration", () => {
     expect(overview.data.stats.assets).toBe(0);
     expect(overview.data.dbSizeBytes).toBeGreaterThan(0);
     expect(overview.data.schemaTokenEstimate).toBeGreaterThan(200);
-    expect(overview.data.schemaTokenEstimate).toBeLessThan(1500);
+    expect(overview.data.schemaTokenEstimate).toBeLessThan(700);
   });
 
   it("executes the full CRUD, multipart zip ingestion, note editing, reclassification, MCP query isolation, config sync, and cleanup lifecycle", async () => {
@@ -468,7 +468,10 @@ describe("Panel HTTP server and REST API integration", () => {
     }>(`${baseUrl}/api/query`, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ tool: "get_platform_overview", params: { project: "drone-fc" } }),
+      body: JSON.stringify({
+        tool: "vault_query",
+        params: { action: "overview", project: "drone-fc" },
+      }),
     });
     expect(qOverview.status).toBe(200);
     expect(qOverview.data.meta.scopeMode).toBe("project");
@@ -486,8 +489,8 @@ describe("Panel HTTP server and REST API integration", () => {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
-        tool: "lookup_symbol",
-        params: { project: "drone-fc", query: "HAL_SPI_Init" },
+        tool: "vault_query",
+        params: { action: "symbol", project: "drone-fc", query: "HAL_SPI_Init" },
       }),
     });
     expect(qSym.status).toBe(200);
@@ -498,8 +501,8 @@ describe("Panel HTTP server and REST API integration", () => {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
-        tool: "lookup_register",
-        params: { project: "drone-fc", peripheral: "SPI1", register: "CR1" },
+        tool: "vault_query",
+        params: { action: "register", project: "drone-fc", peripheral: "SPI1", register: "CR1" },
       }),
     });
     expect(qReg.status).toBe(200);
@@ -513,7 +516,7 @@ describe("Panel HTTP server and REST API integration", () => {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
-        tool: "read_source",
+        tool: "vault_read",
         params: {
           project: "drone-fc",
           ref: `chip:stm32f407:${halAsset!.relPath}`,
@@ -528,11 +531,46 @@ describe("Panel HTTP server and REST API integration", () => {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
-        tool: "read_source",
+        tool: "vault_read",
         params: { project: "drone-fc", ref: "project:ble-tag:notes/ble_secret.md" },
       }),
     });
     expect(deniedRead.status).toBe(403);
+
+    const legacyToolRes = await fetchJson<{ error: string }>(`${baseUrl}/api/query`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        tool: "get_platform_overview",
+        params: { project: "drone-fc" },
+      }),
+    });
+    expect(legacyToolRes.status).toBe(400);
+
+    const missingQueryRes = await fetchJson<{ error: string }>(`${baseUrl}/api/query`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        tool: "vault_query",
+        params: { action: "symbol", project: "drone-fc" },
+      }),
+    });
+    expect(missingQueryRes.status).toBe(400);
+
+    const qSaveNote = await fetchJson<{ text: string }>(`${baseUrl}/api/query`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        tool: "vault_save_note",
+        params: {
+          project: "drone-fc",
+          relPath: "api_check.md",
+          content: "# API Check\n\nSaved via /api/query.\n",
+        },
+      }),
+    });
+    expect(qSaveNote.status).toBe(200);
+    expect(qSaveNote.data.text).toContain("project:drone-fc:notes/api_check.md");
 
     const cfgRes = await fetchJson<{
       mcpConfigJson: string;

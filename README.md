@@ -44,7 +44,7 @@ All knowledge lives in one local vault directory (default `~/.embedded-vault`, o
 
 - **Shared packs (`chip:<slug>`, `component:<slug>`)** store reusable chip HAL headers, CMSIS-SVD files, vendor examples, silicon errata, and external component drivers.
 - **Private projects (`project:<slug>`)** store board-specific pinouts, schematics, and firmware code. Each project mounts only the shared chips and components listed in its `uses` block.
-- **Scope isolation & lock.** When the MCP server starts with `--project <slug>`, `--workspace <dir>` (with `.embedded-mcp.yaml`), or `--pack <packId>`, scope is pinned: queries see only in-scope packs, and per-call arguments cannot switch projects, switch workspaces, or access unmounted packs (narrowing to an already-mounted `packId` remains allowed).
+- **Scope isolation & lock.** When the MCP server starts with `--project <slug>`, `--workspace <dir>` (with `.embedded-mcp.yaml`), or `--pack <packId>`, scope is pinned: scope-override parameters (`project`, `packId`) are hidden from tool schemas, queries see only in-scope packs, and cross-project, cross-workspace, or out-of-scope overrides are rejected.
 
 ## Web maintenance panel
 
@@ -88,24 +88,22 @@ emb-vault-mcp     [--vault <dir>] [--project <slug>] [--workspace <dir>] [--pack
 
 ## MCP tools and token budgets
 
-The server exposes 8 tools (7 read-only tools and 1 guarded private note writer) with a measured `tools/list` schema footprint of 1,207 tokens (1,418 tokens including server instructions):
+The server exposes 3 consolidated tools (2 read-only tools and 1 guarded private note writer), down from 8 tools (`1,418` tokens total). When pinned with `--project`, `--workspace`, or `--pack`, scope-override parameters (`project`, `packId`) are dynamically omitted from tool schemas:
+
+- **Pinned (`--project` / `--workspace` / `--pack`):** `457` schema tokens (`1,735` chars) + `92` instruction tokens (`346` chars) = **`549` tokens total** (`-61.3%`).
+- **Unscoped (`--vault` only):** `493` schema tokens (`1,873` chars) + `92` instruction tokens (`346` chars) = **`585` tokens total** (`-58.7%`).
 
 | Tool | Purpose | Budget / safety guard |
 | --- | --- | --- |
-| `get_platform_overview` | Mounted packs, peripherals, note outline, PDF paths | 3,800 chars; collapses PDFs when count > 15 |
-| `lookup_symbol` | Exact and FTS5 C/C++ function, struct, enum, macro search | 4,800 chars; max 10 results with line refs |
-| `lookup_register` | CMSIS-SVD peripherals, register offsets, bit-field tables | 4,000 chars; table or bit-field view |
-| `search_examples` | L2 example cards with summary, tags, and `keyFiles` refs | 3,200 chars; never dumps raw example source |
-| `read_source` | Bounded line-numbered source or note slice | 6,800 chars; max 150 lines; strips license headers |
-| `search_code` | Regex or literal line search across SDK and example files | 4,000 chars; skips files > 2 MB; 1-line context |
-| `get_board_notes` | Note section search or full TOC | 4,800 chars; private project notes rank first |
-| `save_project_note` | Write or append a note in the active private project's `notes/` | 256 KB max; allowlisted text extensions; non-empty content |
+| `vault_query` | Unified read query via `action`: `overview`, `symbol`, `register`, `examples`, `code`, or `notes` | `overview` 3,800 chars (collapses PDFs > 15); `symbol` 4,800 chars (max 10); `register` 4,000 chars; `examples` 3,200 chars (L2 cards only); `code` 4,000 chars (skips files > 2 MB); `notes` 4,800 chars (private first) |
+| `vault_read` | Bounded line-numbered slice from `<packId>:<relPath>` or jump by `symbol` | 6,800 chars; max 150 lines; strips license headers |
+| `vault_save_note` | Write or append a note in the active private project's `notes/` | 256 KB max; allowlisted text extensions; non-empty content |
 
 ### MCP security red lines
 
-- **Pinned scope lock.** Servers pinned via `--project`, `--workspace`, or `--pack` reject cross-project, cross-workspace, and out-of-scope `packId` overrides on both read and write tools.
-- **Read-only shared packs.** Shared `chip:*` and `component:*` packs cannot be modified via MCP; `save_project_note` writes only to existing private `project:*` packs and never auto-creates projects.
-- **Strict `notes/` jail.** `save_project_note` rejects `..` traversal, symlinks, absolute paths, and null bytes, restricts extensions to `.md`, `.markdown`, `.txt`, `.csv`, `.tsv`, `.yaml`, and `.yml`, forbids empty content, and caps files at 256 KB.
+- **Pinned scope lock.** Servers pinned via `--project`, `--workspace`, or `--pack` hide `project` and `packId` schema fields and reject cross-project, cross-workspace, or out-of-scope overrides on both read and write tools.
+- **Read-only shared packs.** Shared `chip:*` and `component:*` packs cannot be modified via MCP; `vault_save_note` writes only to existing private `project:*` packs and never auto-creates projects.
+- **Strict `notes/` jail.** `vault_save_note` rejects `..` traversal, symlinks, absolute paths, and null bytes, restricts extensions to `.md`, `.markdown`, `.txt`, `.csv`, `.tsv`, `.yaml`, and `.yml`, forbids empty content, and caps files at 256 KB.
 - **No agent deletion.** MCP tools cannot delete vault files, packs, or notes.
 
 ## MCP client configuration
@@ -148,4 +146,4 @@ local_assets:
 
 ## Pairing with `pdf-mcp`
 
-`embedded-vault-mcp` does not extract or stream raw PDF text into tool responses. Instead, it classifies PDFs (`datasheet`, `reference_manual`, `schematic`, `errata`, `app_note`, `general`) and prints their exact filesystem `absPath` in `get_platform_overview`. When an agent needs electrical tables, timing diagrams, or schematic pages, it reads the `absPath` from `get_platform_overview` and passes that path directly to `pdf-mcp`.
+`embedded-vault-mcp` does not extract or stream raw PDF text into tool responses. Instead, it classifies PDFs (`datasheet`, `reference_manual`, `schematic`, `errata`, `app_note`, `general`) and prints their exact filesystem `absPath` in `vault_query(action='overview')`. When an agent needs electrical tables, timing diagrams, or schematic pages, it reads the `absPath` from `vault_query(action='overview')` and passes that path directly to `pdf-mcp`.
