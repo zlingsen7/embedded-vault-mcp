@@ -47,6 +47,17 @@ afterEach(() => {
   fs.rmSync(vault.vaultDir, { recursive: true, force: true });
 });
 
+it("keeps cached scope bindings isolated from callers", () => {
+  for (const opts of [{ project: "demo" }, { packId: "project:demo" }]) {
+    const scope = vault.resolveScope(opts);
+    scope.localAssets.sdk.push("untrusted");
+    scope.allowedPackIds.push("chip:private-other");
+    const fresh = vault.resolveScope(opts);
+    expect(fresh.localAssets.sdk).toEqual([]);
+    expect(fresh.allowedPackIds).not.toContain("chip:private-other");
+  }
+});
+
 it("resolves partial source paths in SQL without loading the vault or crossing scope", () => {
   const listing = vi.spyOn(db, "listAssets");
   const short = qs.readSource({ ref: "spi.c:2-2" });

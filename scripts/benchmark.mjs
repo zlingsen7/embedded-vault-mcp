@@ -101,6 +101,11 @@ try {
       assert.ok(text.includes("命中 "+query),text);
     },3);
   }
+  await timed("source-short", i => {
+    const result = qs.readSource({ ref: "hal_" + i + ".c:3-3" });
+    assert.ok(result.text.includes("Driver_" + i + "_2("));
+    assert.ok(!result.text.includes("Driver_" + i + "_3("));
+  }, 25);
 } finally {
   await panel?.close();
   db.close();

@@ -613,15 +613,6 @@ export class QueryService {
     }
   }
 
-  private packNames(packIds: PackId[]) {
-    const manifest = this.vault.readManifest();
-    return new Map(packIds.map(id => {
-      const { kind, slug } = parsePackId(id);
-      const entries = kind === "chip" ? manifest.chips : kind === "component" ? manifest.components : manifest.projects;
-      return [id, entries[slug]?.name ?? ""];
-    }));
-  }
-
   async lookupManual(opts: FilteredScope & ManualRequest, signal?: AbortSignal, restrict?: PackId[]): Promise<QueryResult> {
     const scope = this.resolveCallScope(opts);
     const packIds = restrict ? scope.allowedPackIds.filter(id => restrict.includes(id)) : scope.allowedPackIds;
@@ -634,7 +625,7 @@ export class QueryService {
   ): Promise<QueryResult> {
     if (!pdfs.length) return this.buildResult("当前范围内没有匹配的 PDF 手册。", OVERVIEW_CHAR_BUDGET, scope, 0);
     const packIds = [...new Set(pdfs.map(asset => asset.packId))];
-    const names = this.packNames(packIds);
+    const names = this.vault.packNames(packIds);
     const labels = new Map(this.db.listConfirmed(packIds, "pdf").map(r => [r.id, r.values]));
     const hints = manualHints(opts);
     const ranked = rankManuals(pdfs, labels, names, hints);
@@ -699,7 +690,7 @@ export class QueryService {
   getPlatformOverview(opts?: GetPlatformOverviewOptions): QueryResult {
     const scope = this.resolveCallScope(opts);
     const pdfQuery = opts?.pdfQuery?.trim();
-    const names = pdfQuery ? new Map<PackId, string>() : this.packNames(scope.allowedPackIds);
+    const names = pdfQuery ? new Map<PackId, string>() : this.vault.packNames(scope.allowedPackIds);
     const key = pdfQuery ? "" : JSON.stringify([
       this.db.getChangeVersion(), scope, opts?.metadata, [...names.values()],
     ]);

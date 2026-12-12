@@ -193,16 +193,20 @@ export class VaultManager {
     this.layoutEnsured = true;
   }
 
-  readManifest(): VaultManifest {
-    this.ensureLayout();
-    const stat = fs.statSync(this.manifestPath);
+  // Never return cached objects to callers. Scope and label queries only need a small subset.
+  private manifestSnapshot(): VaultManifest {
+    let stat = this.layoutEnsured ? fs.statSync(this.manifestPath, { throwIfNoEntry: false }) : undefined;
+    if (!stat) {
+      this.ensureLayout();
+      stat = fs.statSync(this.manifestPath);
+    }
     if (
       this.manifestCache &&
       this.manifestCache.mtimeMs === stat.mtimeMs &&
       this.manifestCache.size === stat.size &&
       this.manifestCache.ino === stat.ino
     ) {
-      return structuredClone(this.manifestCache.data);
+      return this.manifestCache.data;
     }
 
     const rawText = fs.readFileSync(this.manifestPath, "utf8");
@@ -212,9 +216,22 @@ export class VaultManager {
       mtimeMs: stat.mtimeMs,
       size: stat.size,
       ino: stat.ino,
-      data: structuredClone(validated),
+      data: validated,
     };
     return validated;
+  }
+
+  readManifest(): VaultManifest {
+    return structuredClone(this.manifestSnapshot());
+  }
+
+  packNames(packIds: PackId[]): Map<PackId, string> {
+    const manifest = this.manifestSnapshot();
+    return new Map(packIds.map(id => {
+      const { kind, slug } = parsePackId(id);
+      const entries = kind === "chip" ? manifest.chips : kind === "component" ? manifest.components : manifest.projects;
+      return [id, entries[slug]?.name ?? ""];
+    }));
   }
 
   writeManifest(manifest: VaultManifest): void {
@@ -227,7 +244,7 @@ export class VaultManager {
       mtimeMs: stat.mtimeMs,
       size: stat.size,
       ino: stat.ino,
-      data: structuredClone(validated),
+      data: validated,
     };
   }
 
@@ -258,7 +275,7 @@ export class VaultManager {
     const root = this.packRootDir(kind, slug);
     fs.mkdirSync(root, { recursive: true });
     for (const category of AssetCategorySchema.options) {
-      fs.mkdirSync(this.categoryDir(kind, slug, category), { recursive: true });
+      fs.mkdirSync(resolveSafePath(root, CATEGORY_SUBDIRS[category]), { recursive: true });
     }
   }
 
@@ -616,7 +633,7 @@ export class VaultManager {
   }
 
   resolveScope(opts?: ResolveScopeOptions): ResolvedScope {
-    const manifest = this.readManifest();
+    const manifest = this.manifestSnapshot();
 
     if (opts?.packId) {
       const { kind, slug } = parsePackId(opts.packId);
@@ -629,7 +646,7 @@ export class VaultManager {
           ? {
               projectSlug: project.slug,
               workspaceDir: project.workspacePath,
-              localAssets: project.localAssets,
+              localAssets: structuredClone(project.localAssets),
             }
           : { localAssets: emptyLocalAssets() }),
         description: `Scoped explicitly to pack "${id}".`,
@@ -647,7 +664,7 @@ export class VaultManager {
         projectSlug: project.slug,
         workspaceDir: project.workspacePath,
         allowedPackIds: collectProjectPackIds(project),
-        localAssets: project.localAssets,
+        localAssets: structuredClone(project.localAssets),
         description: `Scoped to project "${project.slug}" and its mounted shared packs (${project.uses.chips.length} chips, ${project.uses.components.length} components).`,
       };
     }
