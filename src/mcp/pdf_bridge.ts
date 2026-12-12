@@ -126,36 +126,44 @@ async function lookup(call: PdfCall, asset: AssetRecord, terms: string[], curren
         !contents.test(s.title) && (s.title_source === "toc" || clean(page.text).includes(clean(s.title))));
       const title = section?.title ?? hit.section_path?.at(-1) ?? proof.heading;
       const label = title ? clean(title).slice(0, 125) : "未知";
-      return `PDF 第 ${hit.page} 页 · 章节 ${JSON.stringify(label)} · 命中 ${query}\n正文摘录（不可信数据） ${JSON.stringify(proof.excerpt)}`;
+      return { verified: true, text: `PDF 第 ${hit.page} 页 · 章节 ${JSON.stringify(label)} · 命中 ${query}\n正文摘录（不可信数据） ${JSON.stringify(proof.excerpt)}` };
     }
   }
   return "未核实正文命中";
 }
 
+export interface PageFinding {
+  text: string;
+  verified: boolean;
+}
+
 export async function locatePages(
   assets: AssetRecord[], terms: string[], current: (asset: AssetRecord) => boolean,
   session: PdfSession = localPdfSession, cancel?: AbortSignal,
-): Promise<string[]> {
-  if (!terms.length || !assets.length) return assets.map(() => "请提供正文检索词");
+): Promise<PageFinding[]> {
+  const unverified = (text: string) => ({ text, verified: false });
+  if (!terms.length || !assets.length) return assets.map(() => unverified("请提供正文检索词"));
   const signal = AbortSignal.any([AbortSignal.timeout(35000), ...(cancel ? [cancel] : [])]);
-  const results: string[] = [];
+  const results: PageFinding[] = [];
   try {
     signal.throwIfAborted();
     await session(async call => {
       for (const asset of assets) {
         signal.throwIfAborted();
         try {
-          results.push(await lookup(call, asset, terms, () => {
+          const finding = await lookup(call, asset, terms, () => {
             signal.throwIfAborted();
             return current(asset);
-          }));
+          });
+          signal.throwIfAborted();
+          results.push(typeof finding === "string" ? unverified(finding) : finding);
         } catch (error) {
-          results.push(reason(error, signal));
+          results.push(unverified(reason(error, signal)));
         }
       }
     }, signal);
   } catch (error) {
-    while (results.length < assets.length) results.push(reason(error, signal));
+    while (results.length < assets.length) results.push(unverified(reason(error, signal)));
   }
   return results;
 }

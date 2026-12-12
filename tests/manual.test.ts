@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { VaultIndexer } from "../src/indexers/indexer.js";
 import { IngestionManager } from "../src/ingest/pipeline.js";
 import { manualHints } from "../src/mcp/manual.js";
+import * as bridge from "../src/mcp/pdf_bridge.js";
 import { localPdfCommand, type PdfCall, type PdfSession } from "../src/mcp/pdf_bridge.js";
 import { QueryService } from "../src/mcp/query_service.js";
 import { executeVaultQuery, VAULT_TOOL_SCHEMAS } from "../src/mcp/server.js";
@@ -40,11 +41,46 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllEnvs();
   db.close();
   fs.rmSync(vault.vaultDir, { recursive: true, force: true });
 });
 
 describe("scoped manual search", () => {
+  it("reuses only verified evidence, checks scope, cancellation, command and hashes on every hit", async () => {
+    vi.stubEnv("EMB_PDF_MCP", "uvx");
+    const lookup = vi.spyOn(bridge, "locatePages").mockResolvedValueOnce([{ text: "超时", verified: false }])
+      .mockImplementation(async assets => assets.map(a => ({ text: "verified " + a.relPath, verified: true })));
+    const qs = new QueryService(vault, db, pinned);
+    expect((await qs.lookupManual(request)).text).toContain("超时");
+    const good = await qs.lookupManual(request);
+    expect(good.text).toContain("verified");
+    expect(await qs.lookupManual(request)).toEqual(good);
+    expect(lookup).toHaveBeenCalledTimes(2);
+    const other = path.join(pdfDir, "RM9002.pdf");
+    fs.copyFileSync(sample("B"), other);
+    indexer.indexAll();
+    const mixed = await qs.lookupManual(request);
+    expect(mixed.meta.manuals?.map(m => m.finding)).toEqual(["verified pdfs/RM9001_RevA.pdf", "verified pdfs/RM9002.pdf"]);
+    expect(lookup.mock.calls.at(-1)?.[0].map(a => a.absPath)).toEqual([other]);
+    await qs.lookupManual({ ...request, register: "CR2" });
+    expect(lookup.mock.calls.at(-1)?.[0]).toHaveLength(2);
+    lookup.mockRestore();
+    expect((await qs.lookupManual(request, AbortSignal.abort())).text).toContain("已取消");
+    vi.stubEnv("EMB_PDF_MCP", "off");
+    expect((await qs.lookupManual(request)).text).not.toContain("verified");
+    vi.stubEnv("EMB_PDF_MCP", "uvx");
+    const changed = fs.readFileSync(original);
+    changed[0] ^= 1;
+    fs.writeFileSync(original, changed);
+    expect((await qs.lookupManual(request)).text).not.toContain("RM9001");
+    const manifest = vault.readManifest();
+    manifest.projects.demo.uses.chips = [];
+    vault.writeManifest(manifest);
+    expect((await qs.lookupManual(request)).meta.resultCount).toBe(0);
+  });
+
   it("uses query for catalog choice and derives register terms independently", async () => {
     expect(manualHints(request).terms).toEqual(["SPI_CR1", "SPI1_CR1", "SPI control register"]);
     expect(manualHints({ query: "STM32F407 的 SPI1_CR1 在哪一节？" }).terms[0]).toBe("SPI_CR1");

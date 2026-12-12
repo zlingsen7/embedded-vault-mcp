@@ -21,7 +21,7 @@ import type { MetadataFilter } from "../vault/confirmed.js";
 import { resolveSafePath, VaultManager } from "../vault/layout.js";
 import { sha256File } from "../indexers/indexer.js";
 import { manualHints, ManualRequest, rankManuals } from "./manual.js";
-import { locatePages, PdfSession } from "./pdf_bridge.js";
+import { localPdfCommand, locatePages, type PageFinding, type PdfSession } from "./pdf_bridge.js";
 import { collectRelated, type Link } from "./related.js";
 import { NoteWriteMode, writeVaultNote } from "../vault/notes_writer.js";
 import {
@@ -383,6 +383,9 @@ export function extractRequiredCodeTokens(pattern: string): string[] | null {
 }
 
 export class QueryService {
+  // Only verified short excerpts are retained. Authorization and the file digest are checked on every request.
+  private readonly pageCache = new Map<string, { until: number; finding: PageFinding }>();
+
   constructor(
     private readonly vault: VaultManager,
     private readonly db: VaultDb,
@@ -610,20 +613,45 @@ export class QueryService {
       return this.buildResult(ranked.length ? "手册已变化或不可读，请重新索引。" : "当前范围内没有匹配的 PDF 手册。",
         OVERVIEW_CHAR_BUDGET, scope, 0);
     }
-    const findings = await locatePages(selected.map(c => c.asset), hints.terms,
-      asset => this.currentPdf(asset, opts, false), this.pdfSession, signal);
+    const command = !this.pdfSession && !signal?.aborted && hints.terms.length ? localPdfCommand() : null;
+    const keys = selected.map(({ asset }) => command && JSON.stringify([
+      command, asset.packId, asset.absPath, asset.contentHash, hints.terms,
+    ]));
+    const pending: AssetRecord[] = [];
+    const findings = new Map<AssetRecord, PageFinding>();
+    const now = performance.now();
+    for (const [i, { asset }] of selected.entries()) {
+      const key = keys[i];
+      const cached = key && this.pageCache.get(key);
+      if (cached && cached.until > now) findings.set(asset, cached.finding);
+      else pending.push(asset);
+    }
+    if (pending.length) {
+      const fresh = await locatePages(pending, hints.terms,
+        asset => this.currentPdf(asset, opts, false), this.pdfSession, signal);
+      for (const [i, asset] of pending.entries()) findings.set(asset, fresh[i]);
+    }
     const lines = ["候选手册 · 仅引用已核实的 PDF 页序（从 1 开始），修订信息来自文件名。"];
     if (hints.terms.length) lines.push("建议检索词 " + hints.terms.join(" / "));
     const manuals: NonNullable<QueryResultMeta["manuals"]> = [];
     for (const [i, { asset, reason, revision }] of selected.entries()) {
-      if (!this.currentPdf(asset, opts, true)) continue;
+      // A fully cached lookup is synchronous and has already hashed each selected file above.
+      if (pending.length && !this.currentPdf(asset, opts, true)) continue;
+      const finding = findings.get(asset);
+      if (!finding) continue;
+      const key = keys[i];
+      if (key && finding.verified && pending.includes(asset) && !signal?.aborted) {
+        this.pageCache.delete(key);
+        if (this.pageCache.size >= 128) this.pageCache.delete(this.pageCache.keys().next().value!);
+        this.pageCache.set(key, { until: performance.now() + 300_000, finding });
+      }
       const block = [
         `Ref: ${asset.packId}:${asset.relPath}`, `Path: ${asset.absPath}`,
-        `修订版 ${revision} · ${reason}`, findings[i],
+        `修订版 ${revision} · ${reason}`, finding.text,
       ].join("\n");
       if (lines.join("\n").length + block.length + 90 > OVERVIEW_CHAR_BUDGET) continue;
       lines.push("", block);
-      manuals.push({ ref: `${asset.packId}:${asset.relPath}`, path: asset.absPath, reason, revision, finding: findings[i] });
+      manuals.push({ ref: `${asset.packId}:${asset.relPath}`, path: asset.absPath, reason, revision, finding: finding.text });
     }
     const count = manuals.length;
     if (count < ranked.length) lines.push("部分候选已省略或有变更，请缩小范围或重新索引。");
