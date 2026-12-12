@@ -30,6 +30,18 @@ afterEach(() => {
 });
 
 describe("import planning", () => {
+  it("preserves duplicate upload names and sizes while sharing one staging directory", async () => {
+    const batch = await manager.stageFiles([file("nested/a.md", "one"), file("nested/a.md", "second")]);
+    const [first, second] = batch.items;
+    expect(first.relPath).toBe(second.relPath);
+    expect(first.sizeBytes).toBe(3);
+    expect(second.sizeBytes).toBe(6);
+    expect(path.dirname(first.stagedAbsPath)).toBe(path.dirname(second.stagedAbsPath));
+    expect(fs.readFileSync(first.stagedAbsPath, "utf8")).toBe("one");
+    expect(fs.readFileSync(second.stagedAbsPath, "utf8")).toBe("second");
+    expect(manager.previewBatch(batch.batchId, pack).items.map(i => i.status)).toEqual(["batch-conflict", "batch-conflict"]);
+  });
+
   it("skips identical content at the same destination but preserves distinct paths", async () => {
     const batch = await manager.stageFiles([
       file("a.md", "same"), file("notes/a.md", "same"), file("nested/a.md", "same"),

@@ -151,6 +151,8 @@ interface StagedEntry {
   relPath: string;
   stagedAbsPath: string;
   sourceName: string;
+  snippet?: string;
+  sizeBytes: number;
 }
 
 interface StagingContext {
@@ -175,13 +177,14 @@ function joinPosix(prefix: string, rel: string): string {
   return prefix ? `${prefix}/${rel}` : rel;
 }
 
-function readTextSnippet(absPath: string): string | undefined {
-  const ext = path.extname(absPath).toLowerCase();
+function readTextSnippet(relPath: string, source: string | Buffer): string | undefined {
+  const ext = path.extname(relPath).toLowerCase();
   if (!TEXT_SNIPPET_EXTENSIONS.has(ext) && ext !== ".ioc" &&
-      !/^(?:sdkconfig(?:\.defaults(?:\.[\w-]+)?)?|version\.cmake)$/i.test(path.basename(absPath))) {
+      !/^(?:sdkconfig(?:\.defaults(?:\.[\w-]+)?)?|version\.cmake)$/i.test(path.basename(relPath))) {
     return undefined;
   }
-  const fd = fs.openSync(absPath, "r");
+  if (Buffer.isBuffer(source)) return source.subarray(0, SNIPPET_BYTES).toString("utf8");
+  const fd = fs.openSync(source, "r");
   const buf = Buffer.allocUnsafe(SNIPPET_BYTES);
   try {
     const bytesRead = fs.readSync(fd, buf, 0, buf.length, 0);
@@ -261,17 +264,14 @@ function assertPackExists(vault: VaultManager, kind: PackKind, slug: string): vo
 
 function buildStagedItem(
   index: number,
-  relPath: string,
-  stagedAbsPath: string,
-  sourceName: string,
+  { relPath, stagedAbsPath, sourceName, sizeBytes }: StagedEntry,
   cls: ClassificationResult,
 ): StagedItem {
-  const stat = fs.statSync(stagedAbsPath);
   return {
     id: `item-${index}`,
     relPath,
     stagedAbsPath,
-    sizeBytes: stat.size,
+    sizeBytes,
     sourceName,
     category: cls.category,
     ...(cls.pdfSubtype ? { pdfSubtype: cls.pdfSubtype } : {}),
@@ -577,6 +577,7 @@ export class IngestionManager {
     sizeBytes: number,
     stagedAbsPath: string,
     sourceName: string,
+    content?: Buffer,
   ): void {
     const safeRel = validateArchiveEntryPath(relPath);
     if (!safeRel) {
@@ -597,6 +598,8 @@ export class IngestionManager {
       relPath: safeRel,
       stagedAbsPath,
       sourceName,
+      sizeBytes,
+      snippet: content && readTextSnippet(safeRel, content),
     });
   }
 
@@ -678,7 +681,6 @@ export class IngestionManager {
       relPath: string;
       archivePrefix: string;
       sourceName: string;
-      copyTargetSubdir: string;
     },
   ): Promise<void> {
     if (isUnsupportedArchive(entry.relPath)) {
@@ -701,19 +703,21 @@ export class IngestionManager {
     const sizeBytes = Buffer.isBuffer(entry.source)
       ? entry.source.length
       : fs.statSync(entry.source).size;
-    const stagedAbs = resolveSafePath(path.join(ctx.batchDir, entry.copyTargetSubdir), entry.relPath);
-    this.recordRegularFile(ctx, entry.relPath, sizeBytes, stagedAbs, entry.sourceName);
-    fs.mkdirSync(path.dirname(stagedAbs), { recursive: true });
+    // The manifest preserves logical paths. Numbered payloads avoid per-file directory trees and collisions.
+    const stagedAbs = path.join(ctx.batchDir, "payload-" + ctx.stagedEntries.length);
+    this.recordRegularFile(ctx, entry.relPath, sizeBytes, stagedAbs, entry.sourceName,
+      Buffer.isBuffer(entry.source) ? entry.source : undefined);
     if (Buffer.isBuffer(entry.source)) {
-      fs.writeFileSync(stagedAbs, entry.source);
+      fs.writeFileSync(stagedAbs, entry.source, { flag: "wx" });
     } else {
-      fs.copyFileSync(entry.source, stagedAbs);
+      fs.copyFileSync(entry.source, stagedAbs, fs.constants.COPYFILE_EXCL);
+      if (fs.statSync(stagedAbs).size !== sizeBytes) throw new Error("Source size changed while staging");
     }
   }
 
   async stageFiles(inputs: Array<{ name: string; content: Buffer }>): Promise<StagedBatch> {
     return this.runStagedBatch(async (ctx) => {
-      for (const [idx, input] of inputs.entries()) {
+      for (const input of inputs) {
         const cleanInputName = validateArchiveEntryPath(input.name);
         if (!cleanInputName) {
           throw new Error("Staged file name cannot be empty");
@@ -726,7 +730,6 @@ export class IngestionManager {
           relPath: cleanInputName,
           archivePrefix: "",
           sourceName: cleanInputName,
-          copyTargetSubdir: path.join("files", String(idx)),
         });
       }
     });
@@ -756,7 +759,6 @@ export class IngestionManager {
           relPath: fileName,
           archivePrefix: "",
           sourceName: fileName,
-          copyTargetSubdir: "files",
         });
         return;
       }
@@ -802,7 +804,6 @@ export class IngestionManager {
               relPath: rel,
               archivePrefix: stripArchiveExtension(rel),
               sourceName: resolvedSource,
-              copyTargetSubdir: "tree",
             });
           }
         }
@@ -813,7 +814,7 @@ export class IngestionManager {
   private finalizeStagedBatch(
     batchId: string,
     batchDir: string,
-    stagedEntries: ReadonlyArray<{ relPath: string; stagedAbsPath: string; sourceName: string }>,
+    stagedEntries: readonly StagedEntry[],
     warnings: string[],
     archiveCount: number,
   ): StagedBatch {
@@ -822,13 +823,13 @@ export class IngestionManager {
 
     const batchInputs: BatchClassifyInput[] = stagedEntries.map((entry) => ({
       relPath: entry.relPath,
-      snippet: readTextSnippet(entry.stagedAbsPath),
+      snippet: entry.snippet ?? readTextSnippet(entry.relPath, entry.stagedAbsPath),
     }));
     const classifications = classifyBatch(batchInputs);
 
     for (const [idx, entry] of stagedEntries.entries()) {
       const cls = classifications.get(entry.relPath) ?? classifyFile(entry.relPath);
-      const item = buildStagedItem(idx, entry.relPath, entry.stagedAbsPath, entry.sourceName, cls);
+      const item = buildStagedItem(idx, entry, cls);
       if (item.category === "ignore") {
         ignoredItems.push(item);
       } else {
