@@ -145,6 +145,63 @@ it("keeps code and a same-pack candidate without PDF-MCP and discards stale asyn
   expect(JSON.stringify(stale)).not.toContain("f407");
 });
 
+it("invalidates overview and reference readiness on other connections, pack renames and rollbacks", () => {
+  const first = qs.getPlatformOverview();
+  first.meta.allowedPackIds.length = 0;
+  expect(qs.getPlatformOverview().meta.allowedPackIds).toContain("chip:f407");
+  const manifest = vault.readManifest();
+  manifest.chips.f407.name = "Renamed chip";
+  vault.writeManifest(manifest);
+  expect(qs.getPlatformOverview().text).toContain("Renamed chip");
+  const before = qs.getPlatformOverview();
+  expect(db.missingRefFiles("chip:f407").size).toBe(0);
+  expect(() => db.runInTransaction(() => {
+    db.deletePackData("chip:f407");
+    expect(qs.getPlatformOverview().text).not.toEqual(before.text);
+    throw new Error("rollback");
+  })).toThrow("rollback");
+  expect(qs.getPlatformOverview()).toEqual(before);
+  const other = new VaultDb(vault.dbPath);
+  try {
+    const asset = other.getAssetByPath("chip:f407", "sdk/spi.c")!;
+    other.upsertAsset({ ...asset, relPath: "sdk/extra.c" });
+    expect(db.missingRefFiles("chip:f407").size).toBe(1);
+    expect(qs.getPlatformOverview().text).not.toEqual(before.text);
+  } finally {
+    other.close();
+  }
+});
+
+it("paginates FTS candidates in path order, re-reads content and honors changes to scope and index", () => {
+  const dir = vault.categoryDir("chip", "f407", "sdk");
+  for (let i = 24; i >= 0; i--) {
+    fs.writeFileSync(path.join(dir, "sdk_" + String(i).padStart(2, "0") + ".c"),
+      "void Filter_" + i + "(void) { SharedProbe(" + i + "); }");
+  }
+  const other = new VaultDb(vault.dbPath);
+  try {
+    const indexer = new VaultIndexer(vault, other);
+    indexer.indexAll();
+    const lookup = vi.spyOn(db, "searchCodeCandidateAssetIds");
+    const search = () => qs.searchCode({ pattern: "SharedProbe\\(\\d+\\)", limit: 1 });
+    expect(search().text).toContain("sdk_00.c");
+    expect(qs.searchCode({pattern:"SharedProbe\\([2][4]\\)"}).text).toContain("sdk_24.c");
+    fs.writeFileSync(path.join(dir,"sdk_00.c"), "void Filter_0(void) { SharedProbe(123); }");
+    expect(search().text).toContain("SharedProbe(123)");
+    expect(lookup).toHaveBeenCalledTimes(1);
+    fs.writeFileSync(path.join(dir,"first.c"), "void New(void) { SharedProbe(42); }");
+    indexer.indexAll();
+    expect(search().text).toContain("first.c");
+    expect(lookup).toHaveBeenCalledTimes(2);
+    const manifest = vault.readManifest();
+    manifest.projects.demo.uses.chips = [];
+    vault.writeManifest(manifest);
+    expect(search().meta.resultCount).toBe(0);
+  } finally {
+    other.close();
+  }
+});
+
 it("returns stable results after reindex and avoids reading source files on hot queries", async () => {
   const start = performance.now();
   const first = await ask({ query: fn });

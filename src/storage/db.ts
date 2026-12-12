@@ -50,7 +50,14 @@ export interface SourceRef extends CodeRef {
   version: string;
 }
 
-const CURRENT_SCHEMA_VERSION = 4;
+const CURRENT_SCHEMA_VERSION = 5;
+
+// LIKE prefix searches and register lookups use SQLite's ASCII case folding.
+const MIGRATION_V5_SQL = `
+CREATE INDEX IF NOT EXISTS idx_symbol_prefix ON symbols(pack_id, name COLLATE NOCASE);
+CREATE INDEX IF NOT EXISTS idx_register_lookup ON registers(pack_id, register_name COLLATE NOCASE, peripheral COLLATE NOCASE);
+CREATE INDEX IF NOT EXISTS idx_asset_size ON assets(pack_id, category, size_bytes);
+`;
 
 const MIGRATION_V4_SQL = `
 CREATE TABLE IF NOT EXISTS code_ref_files (
@@ -489,6 +496,8 @@ export class VaultDb {
   private readonly stmtCache = new Map<string, StatementSync>();
   private txDepth = 0;
   private writeVersion = 0;
+  private readonly completeRefPacks = new Set<PackId>();
+  private refVersion = "";
 
   constructor(dbPath: string) {
     if (dbPath !== ":memory:") {
@@ -563,6 +572,7 @@ export class VaultDb {
         )`);
       }
       if (currentVersion < 4) this.db.exec(MIGRATION_V4_SQL);
+      if (currentVersion < 5) this.db.exec(MIGRATION_V5_SQL);
       this.db
         .prepare(
           "INSERT INTO schema_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -590,6 +600,7 @@ export class VaultDb {
     } catch (err) {
       try {
         this.db.exec("ROLLBACK");
+        this.writeVersion++;
       } catch {
       }
       throw err;
@@ -920,8 +931,18 @@ export class VaultDb {
 
   // Files with no references still get a marker, so an incremental index only backfills once.
   missingRefFiles(packId: PackId): Set<number> {
+    // A transaction can roll back. Only remember committed completeness, never pending file IDs.
+    if (!this.txDepth) {
+      const version = this.getChangeVersion();
+      if (version !== this.refVersion) {
+        this.completeRefPacks.clear();
+        this.refVersion = version;
+      }
+      if (this.completeRefPacks.has(packId)) return new Set();
+    }
     const rows = this.prepare(`SELECT a.id FROM assets a LEFT JOIN code_ref_files f ON f.asset_id = a.id
       WHERE a.pack_id = ? AND a.category IN ('sdk','example') AND f.asset_id IS NULL`).all(packId);
+    if (!rows.length && !this.txDepth) this.completeRefPacks.add(packId);
     return new Set(rows.map(row => row.id as number));
   }
 
@@ -932,6 +953,7 @@ export class VaultDb {
       const put = this.prepare(`INSERT OR IGNORE INTO code_refs(asset_id, pack_id, line, kind, target, peripheral, owner)
         VALUES (?, ?, ?, ?, ?, ?, ?)`);
       for (const ref of refs) put.run(assetId, packId, ref.line, ref.kind, ref.target, ref.peripheral, ref.owner);
+      this.writeVersion++;
     });
   }
 
@@ -939,10 +961,13 @@ export class VaultDb {
     const rows = this.prepare("SELECT id, abs_path FROM assets WHERE pack_id = ? AND category = 'example'").all(packId);
     const update = this.prepare("UPDATE code_ref_files SET example_dir = ? WHERE asset_id = ?");
     for (const row of rows) update.run(dirs.get(row.abs_path as string) ?? null, row.id);
+    if (rows.length) this.writeVersion++;
   }
 
   relatedEntities(scope: RefScope, type: "function" | "register" | "example", name: string, peripheral?: string): RelatedEntity[] {
-    const filter = packFilterClause("a.pack_id", scope.packIds, scope.metadata, "asset");
+    const filter = type === "example"
+      ? packFilterClause("a.pack_id", scope.packIds, scope.metadata, "asset")
+      : packFilterClause("s.pack_id", scope.packIds, scope.metadata);
     if (!filter) return [];
     const params = filter.params;
     let source: string, columns: string, predicate: string;
@@ -969,7 +994,7 @@ export class VaultDb {
       params.push(name);
     }
     const rows = this.prepare(`SELECT a.id, a.pack_id, a.rel_path, m.sdk, m.version, ${columns}
-      FROM ${source} JOIN assets a ON s.asset_id = a.id
+      FROM ${source} JOIN assets a ON s.asset_id = a.id ${type === "example" ? "" : "AND s.pack_id = a.pack_id"}
       LEFT JOIN confirmed_metadata m ON m.asset_id = a.id
       WHERE ${filter.clause} AND ${predicate}
       ORDER BY ${type === "function" ? "s.body_preview IS NULL," : ""} a.pack_id, m.sdk, m.version, a.rel_path, line, peripheral LIMIT 100`).all(...params);
@@ -1210,7 +1235,7 @@ export class VaultDb {
     if (!ftsQuery) {
       return [];
     }
-    const filter = packFilterClause("pack_id", opts.packIds, opts.metadata, "child");
+    const filter = packFilterClause("a.pack_id", opts.packIds, opts.metadata, "asset");
     if (!filter) {
       return [];
     }
@@ -1227,7 +1252,7 @@ export class VaultDb {
         return [];
       }
       const placeholders = opts.categories.map(() => "?").join(", ");
-      conditions.push(`category IN (${placeholders})`);
+      conditions.push(`a.category IN (${placeholders})`);
       for (const cat of opts.categories) {
         params.push(AssetCategorySchema.parse(cat));
       }
@@ -1240,9 +1265,22 @@ export class VaultDb {
     }
 
     const rows = this.prepare(
-      `SELECT asset_id FROM code_fts WHERE ${conditions.join(" AND ")}${limitSql}`,
+      `SELECT a.id AS asset_id FROM code_fts CROSS JOIN assets a ON a.id = code_fts.rowid
+       WHERE ${conditions.join(" AND ")} ORDER BY a.pack_id, a.rel_path${limitSql}`,
     ).all(...params);
     return rows.map((row) => row.asset_id as number);
+  }
+
+  // Candidates are already in source order. Stop materializing records once the caller has enough lines.
+  *codeCandidates(ids: number[], scope: RefScope): Generator<AssetRecord> {
+    const filter = packFilterClause("pack_id", scope.packIds, scope.metadata, "asset");
+    if (!filter) return;
+    for (let i = 0; i < ids.length; i += 16) {
+      const batch = ids.slice(i, i + 16);
+      const rows = this.prepare(`SELECT * FROM assets WHERE id IN (${batch.map(() => "?").join(",")})
+        AND category IN ('sdk','example') AND ${filter.clause} ORDER BY pack_id, rel_path`).all(...batch, ...filter.params);
+      for (const row of rows) yield decodeAssetRow(row);
+    }
   }
 
   searchSymbols(opts: {
@@ -1308,8 +1346,8 @@ export class VaultDb {
 
     const lower = trimmed.toLowerCase();
     const prefixPattern = escapeSqlLikePrefix(lower);
-    const conditions = ["(LOWER(name) = ? OR LOWER(name) LIKE ? ESCAPE '\\')"];
-    const params: SQLInputValue[] = [lower, prefixPattern];
+    const conditions = ["name LIKE ? ESCAPE '\\'"];
+    const params: SQLInputValue[] = [prefixPattern];
 
     if (filter.clause) {
       conditions.push(filter.clause);
@@ -1373,7 +1411,7 @@ export class VaultDb {
       return [];
     }
 
-    const conditions = ["LOWER(peripheral) = LOWER(?)"];
+    const conditions = ["peripheral = ? COLLATE NOCASE"];
     const params: SQLInputValue[] = [peripheral];
 
     if (filter.clause) {
@@ -1381,7 +1419,7 @@ export class VaultDb {
       params.push(...filter.params);
     }
     if (opts.registerName?.trim()) {
-      conditions.push("LOWER(register_name) = LOWER(?)");
+      conditions.push("register_name = ? COLLATE NOCASE");
       params.push(opts.registerName.trim());
     }
 

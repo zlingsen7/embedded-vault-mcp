@@ -385,6 +385,8 @@ export function extractRequiredCodeTokens(pattern: string): string[] | null {
 export class QueryService {
   // Only verified short excerpts are retained. Authorization and the file digest are checked on every request.
   private readonly pageCache = new Map<string, { until: number; finding: PageFinding }>();
+  private lastOverview?: { key: string; value: QueryResult };
+  private lastCodeSearch?: { key: string; ids: number[]; skipped: number };
 
   constructor(
     private readonly vault: VaultManager,
@@ -664,17 +666,26 @@ export class QueryService {
 
   getPlatformOverview(opts?: GetPlatformOverviewOptions): QueryResult {
     const scope = this.resolveCallScope(opts);
+    const pdfQuery = opts?.pdfQuery?.trim();
+    const manifest = this.vault.readManifest();
+    const key = pdfQuery ? "" : JSON.stringify([
+      this.db.getChangeVersion(), scope, opts?.metadata,
+      scope.allowedPackIds.map(id => {
+        const { kind, slug } = parsePackId(id);
+        const entries = kind === "chip" ? manifest.chips : kind === "component" ? manifest.components : manifest.projects;
+        return entries[slug]?.name;
+      }),
+    ]);
+    if (key && this.lastOverview?.key === key) return structuredClone(this.lastOverview.value);
     const pdfAssets = this.db.listAssets({
       packIds: scope.allowedPackIds, metadata: opts?.metadata,
       category: "pdf",
     });
-    const pdfQuery = opts?.pdfQuery?.trim();
     if (pdfQuery) {
       // A long notes outline must not displace an explicitly requested PDF path.
       return this.searchPdfCatalog(scope, pdfAssets, pdfQuery, opts?.limit);
     }
 
-    const manifest = this.vault.readManifest();
     const stats = this.db.getStats(scope.allowedPackIds, opts?.metadata);
     if (opts?.metadata && !stats.assets) {
       return this.buildResult("No files match the confirmed metadata in scope.", OVERVIEW_CHAR_BUDGET, scope, 0);
@@ -782,12 +793,14 @@ export class QueryService {
       }
     }
 
-    return this.buildResult(
+    const result = this.buildResult(
       lines.join("\n"),
       OVERVIEW_CHAR_BUDGET,
       scope,
       privateLabels.length + sharedLabels.length,
     );
+    this.lastOverview = { key, value: structuredClone(result) };
+    return result;
   }
 
   lookupSymbol(opts: LookupSymbolOptions): QueryResult {
@@ -1163,53 +1176,31 @@ export class QueryService {
             .filter((asset) => asset.category === "sdk" || asset.category === "example")
         : this.db.listAssets({ packIds: scope.allowedPackIds, metadata: opts?.metadata, category: codeScope });
 
-    let assets: AssetRecord[];
-    let skippedLarge = 0;
-    let usedFtsPrefilter = false;
-
+    const searchScope = { packIds: scope.allowedPackIds, metadata: opts?.metadata };
     const requiredTokens = extractRequiredCodeTokens(pattern);
-    if (requiredTokens && requiredTokens.length > 0) {
-      const smallPackIds = this.db.listPackIdsWithCodeAssetsMaxSize({
-        packIds: scope.allowedPackIds,
-        categories,
-        maxSizeInclusive: MAX_CODE_SEARCH_FILE_BYTES,
-      });
-
-      if (smallPackIds.length === 0) {
-        assets = [];
-        skippedLarge = this.db.countLargeCodeAssets({
-          packIds: scope.allowedPackIds, metadata: opts?.metadata,
-          categories,
-          minSizeExclusive: MAX_CODE_SEARCH_FILE_BYTES,
-        });
-        usedFtsPrefilter = true;
+    let candidates: typeof this.lastCodeSearch;
+    if (requiredTokens?.length) {
+      const ftsQuery = requiredTokens.map(t => `"${t}"`).join(" ");
+      const key = JSON.stringify([this.db.getChangeVersion(), searchScope, categories, ftsQuery]);
+      if (key === this.lastCodeSearch?.key) {
+        candidates = this.lastCodeSearch;
       } else {
-        const canUseCodeFts =
-          smallPackIds.length === 1
-            ? this.db.hasAnyCodeFts(smallPackIds)
-            : smallPackIds.every((pid) => this.db.hasAnyCodeFts([pid]));
-
-        if (canUseCodeFts) {
-          const ftsQuery = requiredTokens.map((t) => `"${t}"`).join(" ");
-          const candidateIds = this.db.searchCodeCandidateAssetIds({
-            ftsQuery,
-            packIds: scope.allowedPackIds, metadata: opts?.metadata,
-            categories,
+        const packs = this.db.listPackIdsWithCodeAssetsMaxSize({
+          packIds: scope.allowedPackIds, categories, maxSizeInclusive: MAX_CODE_SEARCH_FILE_BYTES,
+        });
+        if (packs.every(pid => this.db.hasAnyCodeFts([pid]))) {
+          const ids = packs.length ? this.db.searchCodeCandidateAssetIds({ ...searchScope, categories, ftsQuery }) : [];
+          const skipped = this.db.countLargeCodeAssets({
+            ...searchScope, categories, minSizeExclusive: MAX_CODE_SEARCH_FILE_BYTES,
           });
-          assets = this.db.getAssetsByIds(candidateIds);
-          skippedLarge = this.db.countLargeCodeAssets({
-            packIds: scope.allowedPackIds, metadata: opts?.metadata,
-            categories,
-            minSizeExclusive: MAX_CODE_SEARCH_FILE_BYTES,
-          });
-          usedFtsPrefilter = true;
-        } else {
-          assets = loadScopedCodeAssets();
+          candidates = { key, ids, skipped };
+          // Cache only a bounded list of candidate IDs. Source text is always read from disk.
+          if (ids.length <= 8192 && key.length <= 8192) this.lastCodeSearch = candidates;
         }
       }
-    } else {
-      assets = loadScopedCodeAssets();
     }
+    const assets = candidates ? this.db.codeCandidates(candidates.ids, searchScope) : loadScopedCodeAssets();
+    let skippedLarge = candidates?.skipped ?? 0;
 
     interface CodeMatch {
       packId: PackId;
@@ -1225,7 +1216,7 @@ export class QueryService {
 
     for (const asset of assets) {
       if (asset.sizeBytes > MAX_CODE_SEARCH_FILE_BYTES) {
-        if (!usedFtsPrefilter) {
+        if (!candidates) {
           skippedLarge += 1;
         }
         continue;
