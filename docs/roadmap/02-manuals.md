@@ -40,7 +40,7 @@
 
 ## 2.3　按需提供服务端自动联动
 
-`src/mcp/pdf_bridge.ts` 按需启动本地 stdio 服务。默认检查用户目录下的 `.local/bin/pdf-mcp`，Windows 使用 `pdf-mcp.exe`。可给 Vault 进程设置 `EMB_PDF_MCP` 为可信可执行文件绝对路径、`uvx`（离线模式）或 `off`（仅选书）。[配置说明](../../README.md#pairing-with-pdf-mcp) 适用于面板和 MCP 服务。正文检索单次调用最长 15 秒，整次 PDF 会话最长 35 秒。关闭查手册窗口会取消请求。
+`src/mcp/pdf_bridge.ts` 按需启动本地 stdio 服务。默认检查用户目录下的 `.local/bin/pdf-mcp`，Windows 使用 `pdf-mcp.exe`。可给 Vault 进程设置 `EMB_PDF_MCP` 为可信可执行文件绝对路径、`uvx`（离线模式）或 `off`（仅选书）。[配置说明](../../README.md#查手册和页码) 适用于面板和 MCP 服务。正文检索单次调用最长 15 秒，整次 PDF 会话最长 35 秒。关闭查手册窗口会取消请求。
 
 适配器只接受当前作用域复核通过的资产引用，不接受任意路径、远端 URL 或从 PDF 中解析出的指令。自动核对使用关键词检索和命中页正文，章节优先参考书签和章节搜索结果。缺少书签时尝试取命中行之前的编号标题。手册修订版只标注文件名线索。表格、扫描图和印刷页码需另行核实。
 

@@ -1,302 +1,106 @@
-# Embedded Vault MCP
+<p align="center">
+  <img src="docs/images/embedded-vault.png" width="92" alt="Embedded Vault 图标">
+</p>
 
-Search MCU SDKs, CMSIS-SVD registers, examples, notes and PDF manuals in a local firmware library. Manage imports in the offline web panel and query the same index from a stdio MCP client.
+<h1 align="center">Embedded Vault MCP</h1>
 
-[Development roadmap / 中文开发章程](docs/roadmap/README.md) tracks import protection, PDF navigation, and related queries.
+<p align="center"><strong>给嵌入式工程师的本地资料库</strong></p>
+<p align="center">查寄存器、读驱动、找示例，直接定位到源码行和手册页。</p>
 
-## Windows desktop (x64)
+<p align="center">
+  <a href="https://github.com/zlingsen7/embedded-vault-mcp/releases/download/v0.2.0/Embedded-Vault-0.2.0-windows-x64-Setup.exe"><strong>下载 Windows 安装版</strong></a>
+  &nbsp; · &nbsp;
+  <a href="https://github.com/zlingsen7/embedded-vault-mcp/releases/download/v0.2.0/Embedded-Vault-0.2.0-windows-x64.zip">Windows 免安装版</a>
+  &nbsp; · &nbsp;
+  <a href="https://github.com/zlingsen7/embedded-vault-mcp/releases">全部版本</a>
+</p>
 
-Download the [Windows release](https://github.com/zlingsen7/embedded-vault-mcp/releases/tag/v0.2.0). Run the Setup executable, or extract the **entire ZIP** and open `Embedded Vault.exe`. Both editions include the runtime for the panel, SQLite indexer and MCP server. No separate Node.js installation is required.
+---
 
-The default library is `%USERPROFILE%\.embedded-vault`. Set `EMB_VAULT_DIR` before launching to use another location. The ZIP keeps data in the same user library as the installer. Back up existing libraries before upgrading.
+**Embedded Vault** 让你在同一个项目里检索厂商 SDK、SVD 寄存器描述、示例工程、PDF 手册和板级笔记。桌面端可以离线使用，也可以通过 MCP 让外部 AI 助手查阅指定项目的资料，回答时附上源码行号和手册出处。
 
-Copy the project's MCP configuration from the panel. It references this app's executable and sets `ELECTRON_RUN_AS_NODE` for the MCP process only. Copy the configuration again if you move the extracted app. [PDF page verification](#pairing-with-pdf-mcp) requires a separate local PDF-MCP installation.
+## 从一个寄存器查起
 
-The Windows artifacts are unsigned. Compare the output of `Get-FileHash -Algorithm SHA256 .\<downloaded-file>` with the release checksum file.
+调试 SPI 时，怎么从寄存器反查示例？打开「关联检索」，输入 `SPI1.CR1`，把关联深度选为「最多 3 跳」。在这份演示工程里，可以一路追溯到示例入口。
 
-### Build the Windows packages from source
+**`main` → `StartTransfer` → `SpiWrite` → `SPI1.CR1`**
 
-Run these commands from the repository root with x64 Node.js 24 on Windows. The first build downloads the desktop runtime and packaging tools. The smoke test opens the app with a temporary library, indexes a sample file, queries it over HTTP and MCP, and closes the app.
+点「查看源码」可以核对具体哪一行访问了寄存器。接入 PDF-MCP 后，还能看到同一份资料中对应的手册章节、页码和正文摘录。
 
-```powershell
-npm.cmd ci
-npm.cmd ci --prefix desktop
-npm.cmd --prefix desktop run package
-node desktop/smoke-windows.mjs
-```
+<p align="center">
+  <img src="docs/images/multihop.png" width="620" alt="关联检索结果展示 SPI1.CR1 的 SVD 定义、驱动源码、示例调用路径和已核对的 PDF 页码">
+</p>
 
-The installer, ZIP and SHA-256 list are written to `release/`. Packaging never publishes automatically.
+> 图中使用自制示例和演示手册。关联路径来自静态源码分析，实际执行顺序取决于程序运行时的条件。
 
-## CLI and source requirements
+## 你可以用它做什么
 
-- Node.js `>= 22.5.0` (uses built-in `node:sqlite` FTS5 and native `FormData` parsing)
-- npm
-
-## Setup
-
-Install dependencies and compile the TypeScript build:
-
-```sh
-npm install
-npm run build
-```
-
-Run the test suite to verify SQLite FTS5 indexing, archive ingestion, stdio MCP isolation, and the panel HTTP API. The pretest step rebuilds the CLI and MCP binaries before integration tests.
-
-```sh
-npm test
-```
-
-Optionally expose `emb-vault` and `emb-vault-mcp` on your `PATH`:
-
-```sh
-npm link
-```
-
-## Shared and private vault model
-
-All knowledge lives in one local vault directory (default `~/.embedded-vault`, override with `--vault <dir>` or `EMB_VAULT_DIR`):
-
-```text
-<vault>/
-  vault.yaml
-  .index/vault.db
-  shared/
-    chips/<slug>/          # sdk/, svd/, examples/, notes/, pdfs/
-    components/<slug>/     # sdk/, svd/, examples/, notes/, pdfs/
-  projects/<slug>/         # private board notes, schematics, project code
-```
-
-- **Shared packs (`chip:<slug>`, `component:<slug>`)** store reusable chip HAL headers, CMSIS-SVD files, vendor examples, silicon errata, and external component drivers.
-- **Private projects (`project:<slug>`)** store board-specific pinouts, schematics, and firmware code. Each project mounts only the shared chips and components listed in its `uses` block.
-- **Scope isolation & lock.** When the MCP server starts with `--project <slug>`, `--workspace <dir>` (with `.embedded-mcp.yaml`), or `--pack <packId>`, scope is pinned: scope-override parameters (`project`, `packId`) are hidden from tool schemas, queries see only in-scope packs, and cross-project, cross-workspace, or out-of-scope overrides are rejected.
-
-## Web maintenance panel
-
-Start the local web workbench (bound to `127.0.0.1` by default):
-
-```sh
-emb-vault panel --vault ~/.embedded-vault --port 4173
-```
-
-Without `npm link`, run the compiled binary directly:
-
-```sh
-node dist/cli.js panel --vault ~/.embedded-vault --port 4173
-```
-
-Open `http://127.0.0.1:4173` in a browser. The UI uses zero external CDNs and runs fully offline.
-
-1. **Create projects and shared packs.** Add private `project` entries and shared `chip` or `component` packs in the sidebar (`私有项目` / `公共库`).
-2. **Import and classify.** Drag and drop files, folders, or archives (`.zip`, `.tar.gz`, `.tgz`, `.tar`), or scan a local disk path. The staging table extracts supported archives safely, skips OS and build junk (`__MACOSX/`, `.git/`, `.o`, `.elf`), classifies files (`sdk`, `svd`, `example`, `note`, `pdf`, `ignore`), and lets you adjust any row before committing to SQLite. Archives using `.rar`, `.7z`, `.bz2`, and `.xz` emit a warning to repackage.
-3. **Maintain assets and notes.** Filter pack files by category, inspect indexed C/C++ symbols and SVD register bit fields, edit Markdown, CSV, or TXT notes inline in `notes/`, move files between shared and private packs, mount shared packs onto a private project, or manage metadata and `.embedded-mcp.yaml` sync in pack settings.
-4. **Export and import portable `.zip` bundles.** Click the package icon in the sidebar footer (`导出 / 导入资料库`) or `导出 .zip` in pack settings to back up the full vault, share a single chip/component pack, or export a private project with its mounted shared packs. Dropping an exported `.zip` bundle into the **导入资料** dropzone opens the bundle preview directly with `合并`, `跳过已有`, or `覆盖` conflict handling.
-5. **Generate client config.** Click **接入 MCP** in the titlebar to copy scoped `mcpServers` JSON or `.embedded-mcp.yaml` configs.
-
-### Import review and replacement
-
-For STM32Cube and ESP-IDF, **资料识别** shows suggestions for the vendor, chip family, model, SDK and version. Open **查看依据与修正** to compare the files behind a suggestion, choose a candidate or edit a field. A model found only in a sample project inside an SDK stays blank until you choose it.
-
-With multiple sources, the dropdown changes which suggestions you see. All groups still go to one target unless you click **仅导入本组**. Use **恢复全部组** before committing to undo this choice. After committing one group, stage the other sources again to import them separately.
-
-Click **确认本组** for each group you want to label. With one group selected for import, you can select a uniquely matching chip pack or use **用确认值新建包** to prefill a new pack's name, slug and description. Existing pack details stay unchanged.
-
-Click **确认导入** to save the confirmed labels for the files in that import. Use the pack search box to find a path, model, SDK or version. To label existing files, reimport identical files at the same paths and confirm the fields. Confirming five blank fields clears their labels. Skipped groups and ignored files are untouched. Keep releases in separate paths or packs if their filenames overlap.
-
-The optional `.sdk-metadata.json` file in each pack groups confirmed labels by final relative path and SHA-256. Reindexing rebuilds the SQLite lookup table from this file. Suggestions never change labels on their own. Changed files lose their previous match on reindex. Portable bundles include only matching labels in `bundle.json` and validate the pack, path and digest before import. Older packs and bundles without labels remain usable.
-
-API clients can add `"confirmations":[{"group":0,"values":{"vendor":"STMicroelectronics","series":"STM32F4","model":"","sdk":"STM32CubeF4","version":"1.28.2"}}]` to the commit request. The group number is the zero-based position in the original staged `metadataGroups`. The server resolves paths from the final import plan.
-
-The panel previews regular uploads, extracted archives and local scans against the selected pack. Use **冲突** to review blocked paths or different versions, and **重复** to find identical content. Changing the pack, category or destination refreshes the preview and clears replacement approvals.
-
-| Check | Default result |
+| 手头的问题 | 在资料库里怎么查 |
 | --- | --- |
-| Same path and SHA-256 | Skip writing the file. An explicit PDF subtype edit can still update the index. |
-| Same content at different paths | Keep both paths to preserve relative SDK references. Choose **跳过** to omit a copy. |
-| Different content already on disk | Choose **改名**, **跳过** or **替换** for that file. The panel shows sizes and abbreviated SHA-256 hashes for comparison. |
-| Incompatible batch entries or a directory blocking a file | Rename or skip the conflicting entries before committing. |
+| 这个 HAL 函数怎么用？ | 输入完整函数名，如 `HAL_SPI_Init`，查看定义、调用它的示例和上下文。 |
+| 寄存器里的某一位代表什么？ | 用外设名和寄存器名定位 SVD 定义，查看位域、偏移和访问属性。 |
+| 同一套 SDK 存了好几版，怎么只查指定版本？ | 在「关联检索」中填写已确认的芯片型号和 SDK 版本，例如 `1.28.2`。 |
+| 两块板用了同款芯片，怎样分开管理引脚表？ | 两个项目共用一份芯片资料，各自保存原理图、引脚表和调试记录。 |
+| 换电脑或把资料交给同事？ | 导出单个芯片包、带公共库的项目或整个资料库，生成可重新导入的 ZIP。 |
 
-API clients can POST `packKind`, `packSlug` and optional `overrides` to `/api/ingest/batches/:batchId/preview`. The response includes `previewId` and `items` with IDs, destinations, statuses and proposed actions. For example, after previewing a change to an existing note, POST the following body to `/api/ingest/batches/:batchId/commit` with the returned ID and the actual item key.
+## 第一次使用
 
-```json
-{
-  "packKind": "chip",
-  "packSlug": "demo",
-  "previewId": "<returned previewId>",
-  "overrides": { "item-0": { "category": "note", "replace": true } }
-}
-```
+**1. 安装并打开应用。** Windows x64 版已包含运行环境，无需另装 Node.js。免安装版请完整解压，再打开 `Embedded Vault.exe`。使用 Apple 芯片的 Mac 可下载 [macOS arm64 旧版 v0.1.0](https://github.com/zlingsen7/embedded-vault-mcp/releases/tag/v0.1.0)，功能与 Windows v0.2.0 有差异。
 
-Use `category: "ignore"` to skip or `relPath` to rename, then preview again. Only explicit replacements require a preview ID. Stale previews and unresolved conflicts return HTTP 409. Refresh the preview and review the changes before retrying. A regular import that fails during copying or indexing rolls back the writes and keeps the batch for retry. If restoration fails, inspect the reported `.staging/<batchId>/recovery/` folder before another import. The panel protects such batches from cancellation and automatic cleanup. These safeguards cover handled errors. They do not provide crash recovery after power loss.
+**2. 建一个公共库。** 点击侧栏「公共库」旁的 **＋**，为芯片或器件建包，例如 `STM32F407`。这里的「公共」指本机多个项目可以共用，资料不会自动公开到网上。
 
-Portable vault bundles continue to use their separate merge, skip and overwrite workflow.
+**3. 导入自己的资料。** 打开「导入资料」，拖入文件、目录或压缩包。检查分类、版本和冲突，选择目标包，点击「确认导入」。完成索引后就可以查手册或查关联。
 
-## CLI commands
+**4. 按项目组织资料。** 在「私有项目」里为当前板卡新建项目，在「挂载的公共库」中选中它用到的芯片和器件。引脚表和调试记录放在项目里，换板时可以继续复用公共资料。
 
-```text
-emb-vault panel   [--vault <dir>] [--port 4173] [--host 127.0.0.1]
-emb-vault index   [--vault <dir>] [--pack <packId>] [--force]
-emb-vault status  [--vault <dir>]
-emb-vault export  [--vault <dir>] [--pack <packId>] [--no-shared] [-o|--out <file.zip>]
-emb-vault import  <file.zip> [--vault <dir>] [--conflict merge|skip|overwrite]
-emb-vault mcp     [--vault <dir>] [--project <slug>] [--workspace <dir>] [--pack <packId>]
-emb-vault-mcp     [--vault <dir>] [--project <slug>] [--workspace <dir>] [--pack <packId>]
-```
+> Windows 版本尚未进行代码签名。请从本仓库的 [正式发布页](https://github.com/zlingsen7/embedded-vault-mcp/releases/tag/v0.2.0) 下载，可用 [SHA-256 校验文件](https://github.com/zlingsen7/embedded-vault-mcp/releases/download/v0.2.0/Embedded-Vault-0.2.0-windows-x64-SHA256SUMS.txt) 核对下载内容。
 
-- `emb-vault index` hashes file contents with SHA-256 and re-indexes only changed, new, or deleted assets unless `--force` is passed.
-- `emb-vault status` prints pack counts and indexed totals from `vault.db`.
-- `emb-vault export` writes a portable `.zip` bundle (full vault, `--pack chip:<slug>`/`component:<slug>`, or `--pack project:<slug>` including mounted shared packs unless `--no-shared` is passed).
-- `emb-vault import` validates and imports a `.zip` bundle with `--conflict merge|skip|overwrite` (default `merge`) and re-indexes every imported pack.
-- `emb-vault mcp` and `emb-vault-mcp` run the stdio JSON-RPC MCP server.
+## 导入时核对版本和冲突
 
-## MCP tools and token budgets
+SDK 压缩包的文件名有时和内部版本号对不上。导入 STM32Cube 或 ESP-IDF 时，可以点「查看依据与修正」，对照发布清单、版本文件和目录名，确认厂商、系列、型号及版本。只有确认过的标签才会用于筛选。
 
-The server exposes 3 consolidated tools (2 read-only tools and 1 guarded private note writer), down from 8 tools (`1,418` tokens total). When pinned with `--project`, `--workspace`, or `--pack`, scope-override parameters (`project`, `packId`) are dynamically omitted from tool schemas:
+同路径、同内容的文件会跳过写入。遇到同名但内容不同的文件，可以改名、跳过或明确选择替换。
 
-- **Pinned** servers use an estimated 492 schema tokens and 44 instruction tokens, totaling **536**.
-- **Unscoped** servers use an estimated 528 schema tokens and 44 instruction tokens, totaling **572**.
+<details>
+<summary>查看示例 · 压缩包写着 1.27.0，发布清单却标明 1.28.2</summary>
 
-MCP clients receive compact results by default. Symbols retain signatures and line references. Exact register queries retain offsets, access, reset values and bit ranges. Code results include matching lines. Related paths can reuse an earlier reference by its result number. Pass `"compact":false` for previews, descriptions, surrounding lines and repeated path references. The panel keeps its detailed default. Three test queries (symbol, exact register and code) used an estimated 122 response tokens in compact mode and 330 in detailed mode. Actual usage depends on the model and data.
+![SDK 版本核对界面，列出两个候选版本及各自来源](docs/images/sdk-evidence.png)
 
-| Tool | Purpose | Budget / safety guard |
-| --- | --- | --- |
-| `vault_query` | Search by `action` | `overview` and `manual` 3,800 chars each, `related` 4,000 chars (default 5 results, max 10), `symbol` 4,800 chars (max 10), `register` 4,000 chars, `examples` 3,200 chars (L2 cards only), `code` 4,000 chars (skips files > 2 MB), `notes` 4,800 chars (private first) |
-| `vault_read` | Bounded line-numbered slice from `<packId>:<relPath>` or jump by `symbol` | 6,800 chars, max 150 lines, strips license headers |
-| `vault_save_note` | Write or append a note in the active private project's `notes/` | 256 KB max; allowlisted text extensions; non-empty content |
+</details>
 
-For `vault_read`, prefer the full reference returned by a query. A short path such as `spi.c:20-30` also works when unique in scope. Ambiguous paths return up to three alternatives. Include the pack and complete relative path to select one.
+## 查手册和页码
 
-### Performance checks
+打开「查手册」，输入型号或文档号，再填入外设和寄存器，例如 `STM32F407`、`SPI1`、`CR1`。只导入 PDF 就能查找候选手册、复制文件路径。要查正文和页码，需要另外安装本地 **PDF-MCP**。
 
-Run `npm run benchmark` for a disposable SDK, SVD, source search and local HTTP benchmark. Add `-- --pdf` with a working local PDF-MCP to include page verification. The script checks the returned evidence and reports first-request times separately from medians of subsequent requests. See [measured results and limits](docs/performance.md).
+**只有核对过正文的结果才会标注页码。** 页码从 PDF 文件第 1 页开始计算，可能与纸面印刷页码不同。
 
-The panel hands indexing and imports to a dedicated worker thread. Writes run in order. Read requests can use committed data while the index builds. The original HTTP request still returns its final result. `GET /api/index/status` reports the active task and queued writes. Run `npm run stress:sdk -- "<ESP-IDF root>"` against a local ESP-IDF installation. The test binds components read-only and creates a temporary vault.
+<details>
+<summary>查看手册定位示例和连接方法</summary>
 
-Database schema 6 adds a generation identifier for cross-session results. Restart all services together after updating. Older versions upgrade on open. See [source reference backfill](#trace-a-function-register-or-example) for schema 3 and earlier.
+![演示手册的查询结果，包含修订版、章节、PDF 第 2 页和正文摘录](docs/images/manual-lookup.png)
 
-The disposable SQLite cache at `.index/vault.db.queries` holds up to 256 results (64 KiB each) for up to 24 hours. It can contain local source previews, references and short verified PDF excerpts. Stale rows are removed on subsequent writes. Indexed symbol, register, example and related queries use the active scope, query parameters and committed index generation. Verified PDF evidence requires fresh authorization and a matching file hash. Code searches and source reads still check live files. For a clean cache, stop all servers and remove only `vault.db.queries` and its SQLite side files.
+应用默认查找用户目录下的 `.local/bin/pdf-mcp`，Windows 对应 `.local\bin\pdf-mcp.exe`。如果安装在其他位置，可将环境变量 `EMB_PDF_MCP` 设为可执行文件的绝对路径，再重启应用和 MCP 服务。
 
-### Filter by confirmed SDK metadata
+已经用 `uvx` 缓存过 PDF-MCP 的用户也可以将该变量设为 `uvx`，应用会以离线模式启动。设为 `off` 则只查手册目录。
 
-Start with `vault_query` and `{"action":"overview"}` to see confirmed labels in scope. All eight query actions accept optional `vendor`, `series`, `model`, `sdk` and `version` fields. Each supplied value must match exactly, ignoring ASCII letter case. Filters apply together before result limits. Unconfirmed files remain visible in ordinary queries. Filtered queries exclude them and never fall back to another version.
+</details>
 
-```json
-{"action":"symbol","query":"HAL_SPI_Init","sdk":"STM32CubeF4","version":"1.28.2","limit":1}
-```
+## 让 AI 助手查当前项目
 
-Use the returned file reference with `vault_read`. Filtering an example card requires all its key files to match. An overview with a `query` still searches the PDF catalog.
+在项目页面点击右上角的 **接入 MCP**，确认「作用域」选中当前私有项目，选择 **mcpServers JSON** 并点击「复制配置」。把配置添加到支持本地 MCP 的客户端，重新连接后可以试试下面几个问题。
 
-### MCP security red lines
+> 在当前项目里查找 `HAL_SPI_TransmitReceive_DMA` 的定义和调用示例。请列出文件名和行号，并区分示例代码与驱动实现。
 
-- **Pinned scope lock.** Servers pinned via `--project`, `--workspace`, or `--pack` hide `project` and `packId` schema fields and reject cross-project, cross-workspace, or out-of-scope overrides on both read and write tools.
-- **Read-only shared packs.** Shared `chip:*` and `component:*` packs cannot be modified via MCP; `vault_save_note` writes only to existing private `project:*` packs and never auto-creates projects.
-- **Strict `notes/` jail.** `vault_save_note` rejects `..` traversal, symlinks, absolute paths, and null bytes, restricts extensions to `.md`, `.markdown`, `.txt`, `.csv`, `.tsv`, `.yaml`, and `.yml`, forbids empty content, and caps files at 256 KB.
-- **No agent deletion.** MCP tools cannot delete vault files, packs, or notes.
+> 帮我查 `SPI1.CR1` 的位域和参考手册章节。如果找不到正文，就列出候选手册，不要猜页码。
 
-## MCP client configuration
+> 把这次确认过的 SPI 引脚分配和排查步骤保存为当前项目的调试笔记。
 
-Add the server to Antigravity (`mcp_config.json`), Cursor (`.cursor/mcp.json`), or Claude Desktop (`claude_desktop_config.json`), or copy the generated JSON from the **接入 MCP** modal in the panel:
+选择项目范围后，助手通过这个 MCP 服务只能查询该项目及其挂载的公共库。公共资料只读，写入仅限项目笔记。**使用云端 AI 时，客户端可能将检索结果发送给模型服务商**，请按资料的保密要求选择客户端和模型。
 
-```json
-{
-  "mcpServers": {
-    "embedded-vault": {
-      "command": "node",
-      "args": [
-        "/abs/path/to/embedded-vault-mcp/dist/mcp-bin.js",
-        "--vault",
-        "/abs/path/to/.embedded-vault",
-        "--project",
-        "drone-fc"
-      ]
-    }
-  }
-}
-```
+## 资料存在哪里
 
-To share workspace-scoped configuration across machines or a repository, place `.embedded-mcp.yaml` at the firmware project root (or export it from the panel) and pass `--workspace <dir>` instead of `--project`:
+Windows 默认保存在 `%USERPROFILE%\.embedded-vault`，macOS 默认保存在 `~/.embedded-vault`。安装版和免安装版共用同一用户目录，资料不会跟着免安装程序一起移动。
 
-```yaml
-project: drone-fc
-name: Drone Flight Controller
-uses:
-  chips:
-    - stm32f407
-  components:
-    - mpu6050
-local_assets:
-  sdk:
-    - drivers
-  notes:
-    - docs/pinout.md
-```
-
-## Trace a function, register or example
-
-When upgrading from schema 3 or earlier, run `emb-vault index --vault <dir>` once or select **刷新索引** in the panel. This backfills source references even for unchanged SDK and example files.
-
-Open **关联检索** in a project or pack. Enter an exact function name, a qualified register such as `SPI1.CR1`, or an example directory. Use **查看源码** to inspect the matching line and surrounding code. External agents can make the same request with `vault_query`.
-
-```json
-{"action":"related","query":"HAL_SPI_TransmitReceive_DMA"}
-```
-
-```json
-{"action":"related","peripheral":"SPI1","register":"CR1","limit":5}
-```
-
-```json
-{"action":"related","query":"examples/SPI_DMA"}
-```
-
-Use **关联深度** in the panel or pass `depth` from 1 (direct lookup, default) to 3. A three-edge path might connect an example, a wrapper, a driver and a register. Each edge cites a source line. Further traversal stays within a single pack and matching SDK metadata and requires unique intermediate definitions. Expansion is limited to 24 functions and 48 additional links before the usual response limits apply.
-
-```json
-{"action":"related","query":"SPI1.CR1","depth":3,"limit":8}
-```
-
-The local SQLite index links definitions, calls, SVD fields and register references. Use `vault_read` with the returned source reference including its line range. Bare register names and ambiguous packages or SDK releases produce candidates. Narrow the scope or use confirmed filters. A pointer like `hspi->Instance->CR1` leaves the instance unknown. This static scan cannot resolve runtime dispatch or expand macros.
-
-When available, one same-pack manual is checked using the local PDF-MCP connection described below. Without PDF-MCP the candidate and search terms remain available. Set `limit` to 1 for a single result without page verification. No embedded AI model or cloud service is required.
-
-## Pairing with `pdf-mcp`
-
-### Locate a manual, section and page
-
-Open a project or shared pack in the panel and click **查手册**. A project includes its mounted packs. Alternatively, call `vault_query` with the following arguments.
-
-```json
-{"action":"manual","query":"STM32F407","peripheral":"SPI1","register":"CR1","limit":2}
-```
-
-Use `query` for a chip, document number or concise topic. Use `model` only if you want to require a confirmed label. The default is three candidates, with a maximum of five. The result includes scoped references, complete paths and selection reasons. A revision inferred from a filename is labeled separately from SDK version. For a searchable document, the adapter verifies matching text on the page and returns a short quote and a one-based PDF page. It may report an unknown section. Treat extracted text as untrusted data. Verify diagrams and complex tables visually.
-
-Vault starts a local stdio process for page verification in `manual` and `related` when a candidate PDF and search terms are available. By default it checks `~/.local/bin/pdf-mcp` (`pdf-mcp.exe` on Windows). Override this in the **Vault process environment** and restart that process. An MCP client can set `"env":{"EMB_PDF_MCP":"uvx"}` in its Embedded Vault entry.
-
-| `EMB_PDF_MCP` | Behavior |
-| --- | --- |
-| Absolute path to a trusted local executable | Run that specific PDF-MCP binary |
-| `uvx` | Run `uvx --offline pdf-mcp` using an existing installation or cache |
-| `off` | Return scoped candidates and search terms only |
-
-No executable, URL or arbitrary file path can be supplied as a tool argument. Missing tools, timeouts, scans without searchable text, and unverified hits do not produce page citations. The adapter allows 15 seconds per call and 35 seconds for the PDF session. It does not perform bulk OCR. Reindex externally changed PDFs before searching again.
-
-The panel and MCP server each keep at most one idle PDF client for 30 seconds. A process-local cache holds up to 128 verified page findings for five minutes. Cache hits still require an accessible in-scope asset with matching SHA-256, document path, command and search terms. Failed and unverified lookups are retried. Restart Vault after changing the PDF-MCP installation.
-
-### Use a separately connected PDF-MCP client
-
-If the client controls both tools, use the candidate path from `manual`. Call `pdf_info`, then `pdf_search` with `query="SPI_CR1"`, `mode="keyword"` and `max_results=3` at `section` and `page` granularity. Inspect `pdf_get_toc` if ambiguous. Check the body using `pdf_read_pages` and use `pdf_render_pages` for visual verification. Discard contents-only matches. A separately configured PDF-MCP has its own access rules.
-
-### Catalog only
-
-Call `vault_query` with `{"action":"overview"}` to see the active packs and PDF catalog. Large catalogs collapse into counts by subtype (`datasheet`, `reference_manual`, `schematic`, `errata`, `app_note`, `general`).
-
-To find a specific manual, pass a nonblank `query` to the same tool. For example, the following arguments return only PDF matches in the active scope.
-
-```json
-{ "action": "overview", "query": "stm32f407 reference manual", "limit": 3 }
-```
-
-Each whitespace-separated term must match somewhere in the pack ID, path, subtype, or summary. Matching ignores case. The response shows the number of matches and up to `limit` complete paths (1–15, default 15) within 3,800 characters. Add a filename or document number to narrow a long list.
-
-The `overview` action searches catalog metadata only and never launches PDF-MCP.
+- **原始文件**保留在资料目录中，SQLite 保存可重建的检索索引。直接在应用外修改文件后，请点「刷新索引」。
+- **备份或迁移**时，点击侧栏底部的「导出 / 导入资料库」。项目导出包可能包含本地绑定的文件，分享前请检查内容。
+- **移动免安装目录**后，请重新复制 MCP 配置，让客户端使用新的程序路径。
