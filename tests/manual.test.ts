@@ -158,6 +158,14 @@ describe("scoped manual search", () => {
 if (process.env.EMB_TEST_PDF_MCP) {
   it("checks real PDF-MCP through the live pinned Vault stdio server", async () => {
     fs.copyFileSync(sample("scan"), path.join(pdfDir, "RM9002.pdf"));
+    fs.writeFileSync(path.join(vault.categoryDir("chip", "stm32f407", "sdk"), "spi.c"),
+      "void HAL_SPI_Transfer(void) { SPI1->CR1 = 1; }");
+    const dir = path.join(vault.categoryDir("chip", "stm32f407", "example"), "SPI_Demo");
+    fs.mkdirSync(dir);
+    fs.writeFileSync(path.join(dir, "main.c"), "int main(void) { HAL_SPI_Transfer(); }");
+    fs.writeFileSync(path.join(vault.categoryDir("chip", "stm32f407", "svd"), "board.svd"),
+      "<device><name>Demo</name><peripherals><peripheral><name>SPI1</name><registers><register>" +
+      "<name>CR1</name><addressOffset>0</addressOffset></register></registers></peripheral></peripherals></device>");
     indexer.indexAll();
     const transport = new StdioClientTransport({
       command: "node", args: [path.resolve("dist/mcp-bin.js"), "--vault", vault.vaultDir, "--project", "demo"],
@@ -166,6 +174,14 @@ if (process.env.EMB_TEST_PDF_MCP) {
     const client = new Client({ name: "manual-integration", version: "1" });
     try {
       await client.connect(transport);
+      const related = await client.callTool({ name: "vault_query",
+        arguments: { action: "related", peripheral: "SPI1", register: "CR1" } });
+      if (!Array.isArray(related.content)) throw new Error("Missing related response");
+      const combined = String(related.content[0].text);
+      expect(related.isError).not.toBe(true);
+      for (const expected of ["board.svd", "spi.c:1-1", "SPI_Demo/main.c:1-1", "HAL_SPI_Transfer",
+        "RM9001_RevA.pdf", "PDF 第 2 页", "4.2 SPI control register"]) expect(combined).toContain(expected);
+      expect(combined).not.toContain("outside");
       async function ask(query: string) {
         const res = await client.callTool({ name: "vault_query",
           arguments: { action: "manual", query, peripheral: "SPI1", register: "CR1", limit: 1 } });

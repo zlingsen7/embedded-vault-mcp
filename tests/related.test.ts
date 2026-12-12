@@ -116,6 +116,35 @@ it("groups versions before applying limits and keeps confirmed filters on links"
   expect((await ask({ query: "SameName", version: "1.28" })).meta.resultCount).toBe(0);
 });
 
+it("keeps code and a same-pack candidate without PDF-MCP and discards stale async results", async () => {
+  for (const slug of ["f407", "private-other"]) {
+    fs.copyFileSync(path.join(import.meta.dirname, "fixtures/manuals/RM9001_RevA.pdf"),
+      path.join(vault.categoryDir("chip", slug, "pdf"), "RM9001.pdf"));
+  }
+  new VaultIndexer(vault, db).indexAll();
+  const off = vi.fn(async () => { throw new Error("unavailable"); });
+  qs = new QueryService(vault, db, { project: "demo" }, off);
+  await ask({ query: fn, limit: 1 });
+  expect(off).not.toHaveBeenCalled();
+  const result = await ask({ query: fn });
+  expect(result.text).toContain("chip:f407:pdfs/RM9001.pdf");
+  expect(result.text).toContain("SPI_CR1");
+  expect(result.text).toContain("PDF-MCP");
+  expect(result.text).not.toContain("PDF 第");
+  expect(result.text).toContain("示例 SPI_DMA");
+  expect(result.text).not.toContain("private-other");
+  expect(result.meta.related?.links).toHaveLength(5);
+  qs = new QueryService(vault, db, { project: "demo" }, async () => {
+    const manifest = vault.readManifest();
+    manifest.projects.demo.uses.chips = [];
+    vault.writeManifest(manifest);
+    throw new Error("unmounted");
+  });
+  const stale = await ask({ query: fn });
+  expect(stale.text).toContain("重新查询");
+  expect(JSON.stringify(stale)).not.toContain("f407");
+});
+
 it("returns stable results after reindex and avoids reading source files on hot queries", async () => {
   const start = performance.now();
   const first = await ask({ query: fn });

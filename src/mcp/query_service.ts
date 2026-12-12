@@ -22,7 +22,7 @@ import { resolveSafePath, VaultManager } from "../vault/layout.js";
 import { sha256File } from "../indexers/indexer.js";
 import { manualHints, ManualRequest, rankManuals } from "./manual.js";
 import { locatePages, PdfSession } from "./pdf_bridge.js";
-import { collectRelated } from "./related.js";
+import { collectRelated, type Link } from "./related.js";
 import { NoteWriteMode, writeVaultNote } from "../vault/notes_writer.js";
 import {
   OVERVIEW_PDF_COLLAPSE_THRESHOLD,
@@ -47,6 +47,7 @@ export interface QueryScopeOverride {
 }
 
 export interface QueryResultMeta {
+  related?: { subject: string; links: Omit<Link, "rank">[] };
   manuals?: { ref: string; path: string; reason: string; revision: string; finding: string }[];
   scopeMode: ScopeMode;
   allowedPackIds: PackId[];
@@ -514,6 +515,7 @@ export class QueryService {
     const unavailable = () => this.buildResult(
       "关联索引暂不可用，请重新建立索引。可先用 symbol、register、examples 或 code 查询。",
       budget, scope, 0);
+    const indexVersion = this.db.getChangeVersion();
     let related;
     try {
       if (scope.allowedPackIds.some(id => this.db.missingRefFiles(id).size)) return unavailable();
@@ -522,18 +524,40 @@ export class QueryService {
       if (/no such table: code_ref/.test(String(err))) return unavailable();
       throw err;
     }
-    const lines = ["关联查询 · " + truncateText(related.subject, 260)];
-    let count = 0;
+    const request = related.manual;
+    if (request && limit > 1) {
+      const result = await this.lookupManual({ ...opts, query: undefined, peripheral: request.peripheral,
+        register: request.register, limit: 1 }, signal, request.packIds);
+      const latest = this.resolveCallScope(opts);
+      if (indexVersion !== this.db.getChangeVersion() ||
+          JSON.stringify(latest.allowedPackIds) !== JSON.stringify(scope.allowedPackIds)) {
+        return this.buildResult("查询期间范围或索引已变更，请重新查询。", budget, latest, 0);
+      }
+      const item = result.meta.manuals?.[0];
+      if (item) {
+        const terms = manualHints(request).terms.join(" / ");
+        const manual = { ref: item.ref, reason: "同包手册候选 · " + item.reason + " · 检索词 " + terms,
+          rank: 25, finding: item.finding };
+        // Reserve one slot for a manual at the default limit, after the strongest source evidence.
+        const position = related.links.filter(link => link.rank < manual.rank).length;
+        related.links.splice(limit >= 5 ? Math.min(position, limit - 1) : position, 0, manual);
+      }
+    }
+    const subject = truncateText(related.subject, 260);
+    const lines = ["关联查询 · " + subject];
+    const links: Omit<Link, "rank">[] = [];
     for (const link of related.links) {
-      if (count >= limit) break;
-      const block = "- " + link.reason + "\n  " + link.ref;
+      if (links.length >= limit) break;
+      const block = "- " + link.reason + "\n  " + link.ref + (link.finding ? "\n  " + link.finding : "");
       if (lines.join("\n").length + block.length + 85 > budget) continue;
       lines.push(block);
-      count++;
+      links.push({ ref: link.ref, reason: link.reason, line: link.line, finding: link.finding });
     }
+    const count = links.length;
     if (count < related.links.length) lines.push("部分结果已省略，可缩小范围或提高 limit（最多 10 条）。");
     if (!related.links.length) lines.push("未找到可核实的关联。");
     const result = this.buildResult(lines.join("\n"), budget, scope, count);
+    result.meta.related = { subject, links };
     result.meta.truncated ||= count < related.links.length;
     return result;
   }
@@ -567,16 +591,17 @@ export class QueryService {
     }
   }
 
-  async lookupManual(opts: FilteredScope & ManualRequest, signal?: AbortSignal): Promise<QueryResult> {
+  async lookupManual(opts: FilteredScope & ManualRequest, signal?: AbortSignal, restrict?: PackId[]): Promise<QueryResult> {
     const scope = this.resolveCallScope(opts);
+    const packIds = scope.allowedPackIds.filter(id => !restrict || restrict.includes(id));
     const manifest = this.vault.readManifest();
-    const names = new Map(scope.allowedPackIds.map(id => {
+    const names = new Map(packIds.map(id => {
       const { kind, slug } = parsePackId(id);
       const entries = kind === "chip" ? manifest.chips : kind === "component" ? manifest.components : manifest.projects;
       return [id, entries[slug]?.name ?? ""];
     }));
-    const pdfs = this.db.listAssets({ packIds: scope.allowedPackIds, category: "pdf", metadata: opts.metadata });
-    const labels = new Map(this.db.listConfirmed(scope.allowedPackIds, "pdf").map(r => [r.id, r.values]));
+    const pdfs = this.db.listAssets({ packIds, category: "pdf", metadata: opts.metadata });
+    const labels = new Map(this.db.listConfirmed(packIds, "pdf").map(r => [r.id, r.values]));
     const hints = manualHints(opts);
     const ranked = rankManuals(pdfs, labels, names, hints);
     const selected = ranked.slice(0, clampBounded(opts.limit, 3, 1, 5))

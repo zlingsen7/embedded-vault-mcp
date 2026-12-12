@@ -7,6 +7,8 @@ export interface Link {
   reason: string;
   ref: string;
   rank: number;
+  line?: number;
+  finding?: string;
 }
 export interface RelatedSet {
   subject: string;
@@ -45,7 +47,7 @@ function ambiguous(items: RelatedEntity[], subject: string): RelatedSet {
     subject: subject + " · 请指定外设、资料包或已确认的 SDK 版本后再查",
     links: [...groups.values()].map(item => ({
       reason: "候选 " + describe(item) + " · " + (version(item) || "版本未知"),
-      rank: 0, ref: source(item),
+      rank: 0, ref: source(item), line: item.line || undefined,
     })),
   };
 }
@@ -93,7 +95,8 @@ export function collectRelated(db: VaultDb, scope: RefScope, opts: ManualRequest
     const suffix = label ? " · " + label : root?.version ? " · 版本未知" : "";
     links.push({
       reason: (mismatch ? "跨包同名候选 · " : "") + reason + suffix,
-      ref: source(item), rank: rank * 10 + (mismatch ? 2 : 0) + (root?.version && !item.version ? 1 : 0),
+      ref: source(item), line: item.line || undefined,
+      rank: rank * 10 + (mismatch ? 2 : 0) + (root?.version && !item.version ? 1 : 0),
     });
   };
   for (const entity of isExample ? entities.slice(0, 1) : entities) {
@@ -108,8 +111,10 @@ export function collectRelated(db: VaultDb, scope: RefScope, opts: ManualRequest
     else add(row, rank, `${row.owner} 引用 ${row.target} · ${row.peripheral} 实例未确定`);
   };
   const localScope = anchor ? { ...scope, packIds: [anchor] } : scope;
+  let manualPack = anchor;
   if (register) {
     const direct = db.findCodeRefs(scope, { kind: "register", target: register, peripheral }).filter(compatible);
+    if (!anchor && new Set(direct.map(group)).size === 1) manualPack = direct[0].packId;
     const family = peripheral.replace(/\d+$/, "");
     const indirect = db.findCodeRefs(scope, { kind: "indirect", target: register, peripheral: family });
     for (const row of direct) access(row, 1);
@@ -175,8 +180,8 @@ export function collectRelated(db: VaultDb, scope: RefScope, opts: ManualRequest
   const title = subject + (!root ? " · 未找到精确定义" : "");
   return {
     subject: title, links: [...unique.values()],
-    manual: anchor && (register || peripheral) ? {
-      packIds: [anchor], peripheral, register,
+    manual: manualPack && (register || peripheral) ? {
+      packIds: [manualPack], peripheral, register,
     } : undefined,
   };
 }
