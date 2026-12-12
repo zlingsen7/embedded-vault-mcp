@@ -9,10 +9,12 @@ export interface Link {
   rank: number;
   line?: number;
   finding?: string;
+  via?: string[];
 }
 export interface RelatedSet {
   subject: string;
   links: Link[];
+  limited?: boolean;
   manual?: ManualRequest & { packIds: RefScope["packIds"] };
 }
 
@@ -52,7 +54,58 @@ function ambiguous(items: RelatedEntity[], subject: string): RelatedSet {
   };
 }
 
-export function collectRelated(db: VaultDb, scope: RefScope, opts: ManualRequest): RelatedSet {
+interface Trail {
+  reverse: boolean;
+  edges: SourceRef[];
+}
+
+// Breadth first within one package and one confirmed SDK release. Every edge has a source line.
+function extendTrails(db: VaultDb, scope: RefScope, root: RelatedEntity, depth: number, seeds: Trail[], links: Link[]) {
+  const same = (item: Origin) => group(item) === group(root);
+  const end = (r: SourceRef) => r.kind === "register" ? r.peripheral + "." + r.target : r.target;
+  const queue = seeds.filter(({edges: [row]}) => same(row) && row.owner !== end(row));
+  const seen = new Set<string>();
+  const registers = new Map<string, SourceRef>();
+  let expanded = 0, added = 0;
+  let limited = false;
+  for (let i = 0; i < queue.length; i++) {
+    const { edges, reverse } = queue[i];
+    if (edges.length >= depth) continue;
+    const boundary = reverse ? edges[0] : edges[edges.length - 1];
+    if ((reverse && boundary.exampleDir) || (!reverse && boundary.kind !== "call")) continue;
+    const name = reverse ? boundary.owner : boundary.target;
+    const key = JSON.stringify([reverse, name]);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    if (++expanded > 24 || added >= 48) { limited = true; break; }
+    const defs = db.relatedEntities(scope, "function", name).filter(d => same(d) && d.kind === "definition");
+    if (defs.length !== 1 || (reverse && defs[0].assetId !== boundary.assetId)) continue;
+    const neighbors = db.findCodeRefs(scope, reverse ? { target: name, kind: "call" }
+      : { owner: name, assetId: defs[0].assetId }).filter(r => same(r) && (r.kind === "call" || r.kind === "register"));
+    const names = [edges[0].owner, ...edges.map(end)];
+    for (const row of neighbors) {
+      const next = reverse ? row.owner : end(row);
+      if (names.includes(next)) continue;
+      if (added >= 48) { limited = true; break; }
+      const path = reverse ? [row, ...edges] : [...edges, row];
+      const label = [path[0].owner, ...path.map(end)].join(" → ");
+      const example = path[0].exampleDir;
+      const terminal = path[path.length - 1];
+      if (terminal.kind === "register") registers.set(end(terminal), terminal);
+      // A direct example-to-driver link is already reported by the one-hop register search.
+      if (!(reverse && example && root.kind === "svd" && path.length === 2)) {
+        links.push({ rank: example || row.kind === "register" ? 16 : 27,
+          reason: (example ? "示例 " + example + " · " : "") + "静态路径 " + label,
+          ref: source(row), line: row.line, via: edges.map(source) });
+        added++;
+      }
+      if (path.length < depth) queue.push({ edges: path, reverse });
+    }
+  }
+  return { limited, registers: [...registers.values()] };
+}
+
+export function collectRelated(db: VaultDb, scope: RefScope, opts: ManualRequest & { depth?: number }): RelatedSet {
   const query = opts.query?.trim() || "";
   const pair = (opts.register?.trim() || query).match(/^([a-z][a-z0-9]*)(?:\.|->)([a-z][a-z0-9_]*)$/i);
   let peripheral = (opts.peripheral?.trim() || pair?.[1] || "").toUpperCase();
@@ -111,9 +164,15 @@ export function collectRelated(db: VaultDb, scope: RefScope, opts: ManualRequest
     else add(row, rank, `${row.owner} 引用 ${row.target} · ${row.peripheral} 实例未确定`);
   };
   const localScope = anchor ? { ...scope, packIds: [anchor] } : scope;
+  const seeds: Trail[] = [];
+  const depth = Math.min(3, opts.depth ?? 1);
+  const seed = (rows: SourceRef[], reverse: boolean) => {
+    if (depth > 1) for (const row of rows) seeds.push({ edges: [row], reverse });
+  };
   let manualPack = anchor;
   if (register) {
     const direct = db.findCodeRefs(scope, { kind: "register", target: register, peripheral }).filter(compatible);
+    seed(direct, true);
     if (!anchor && new Set(direct.map(group)).size === 1) manualPack = direct[0].packId;
     const family = peripheral.replace(/\d+$/, "");
     const indirect = db.findCodeRefs(scope, { kind: "indirect", target: register, peripheral: family });
@@ -139,6 +198,7 @@ export function collectRelated(db: VaultDb, scope: RefScope, opts: ManualRequest
     }
   } else if (isExample) {
     const refs = db.findCodeRefs(localScope, { exampleDir: directory }).filter(compatible);
+    seed(refs.filter(row => row.kind === "call"), false);
     const names = new Set<string>();
     for (const row of refs) {
       if (row.kind === "call") {
@@ -158,6 +218,10 @@ export function collectRelated(db: VaultDb, scope: RefScope, opts: ManualRequest
     const calls = db.findCodeRefs(scope, { target: query, kind: "call" });
     for (const row of calls) caller(row, row.exampleDir ? 1 : 3);
     const refs = db.findCodeRefs(localScope, { owner: query }).filter(compatible);
+    if (root?.kind === "definition" && entities.filter(e => e.kind === "definition").length === 1) {
+      seed(calls, true);
+      seed(refs.filter(r => r.kind === "call" && r.assetId === root.assetId), false);
+    }
     const direct = refs.filter(row => row.kind === "register");
     for (const row of direct) access(row, 1);
     for (const row of refs.filter(row => row.kind === "indirect")) access(row, 3);
@@ -173,13 +237,24 @@ export function collectRelated(db: VaultDb, scope: RefScope, opts: ManualRequest
     register = direct[0]?.target ?? "";
   }
 
+  let limited = false;
+  if (root && seeds.length) {
+    const paths = extendTrails(db, localScope, root, depth, seeds, links);
+    limited = paths.limited;
+    if (!register && paths.registers.length === 1) {
+      const hit = paths.registers[0];
+      peripheral = hit.peripheral;
+      register = hit.target;
+      for (const svd of db.relatedEntities(localScope, "register", register, peripheral)) add(svd, 2, describe(svd));
+    }
+  }
   const ordered = links.sort((a, b) => a.rank - b.rank || a.ref.localeCompare(b.ref, "en", { numeric: true })
     || a.reason.localeCompare(b.reason));
   const unique = new Map<string, Link>();
   for (const link of ordered) unique.set(link.ref + "\n" + link.reason, link);
   const title = subject + (!root ? " · 未找到精确定义" : "");
   return {
-    subject: title, links: [...unique.values()],
+    subject: title, links: [...unique.values()], limited,
     manual: manualPack && (register || peripheral) ? {
       packIds: [manualPack], peripheral, register,
     } : undefined,

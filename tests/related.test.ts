@@ -70,6 +70,43 @@ it("links the 13th driver call to its definition and SVD, with exact readable li
   expect(entries.text.length).toBeLessThanOrEqual(4000);
 });
 
+it("traces bounded forward and reverse paths with all source lines and no cycles", async () => {
+  const file = path.join(vault.categoryDir("chip","f407","sdk"),"wrapper.c");
+  fs.writeFileSync(file, [
+    "void StartTransfer(void) {",
+    "  " + fn + "();",
+    "  Retry();",
+    "}",
+    "void Retry(void) { StartTransfer(); }",
+  ].join("\n"));
+  const main = path.join(vault.categoryDir("chip","f407","example"),"SPI_DMA","main.c");
+  fs.writeFileSync(main,"int main(void) { StartTransfer(); }");
+  new VaultIndexer(vault,db).indexAll();
+  const chain = "main → StartTransfer → " + fn + " → SPI1.CR1";
+  expect((await ask({query:"SPI1.CR1"})).text).not.toContain("静态路径");
+  expect((await ask({query:"SPI1.CR1",depth:2})).text).not.toContain(chain);
+  for (const query of ["SPI1.CR1","examples/SPI_DMA"]) {
+    const result = await ask({query,depth:3,limit:10});
+    const link = result.meta.related?.links.find(l=>l.reason.includes(chain));
+    expect(link, result.text).toBeDefined();
+    expect(link!.via).toHaveLength(2);
+    for (const ref of [link!.ref,...link!.via!]) {
+      expect(result.text).toContain(ref);
+      expect(qs.readSource({ref}).text).toMatch(/StartTransfer|HAL_SPI_TransmitReceive_DMA|SPI1->CR1/);
+    }
+    expect(result.text).not.toContain("private-other");
+    expect(result.text).not.toContain("StartTransfer → Retry → StartTransfer");
+    expect(result.text.length).toBeLessThanOrEqual(4000);
+  }
+  expect((await ask({query:fn,depth:2})).text).toContain("main → StartTransfer → " + fn);
+  const forward = await ask({query:"StartTransfer",depth:2});
+  expect(forward.text).toContain("StartTransfer → " + fn + " → SPI1.CR1");
+  expect(forward.text).toContain("SVD 寄存器 SPI1.CR1");
+  fs.writeFileSync(path.join(path.dirname(file),"duplicate.c"),"void StartTransfer(void) {}");
+  new VaultIndexer(vault,db).indexAll();
+  expect((await ask({query:"SPI1.CR1",depth:3})).text).not.toContain(chain);
+});
+
 it("keeps instance evidence separate and asks for the missing peripheral or pack", async () => {
   const result = await ask({ peripheral: "SPI1", register: "CR1" });
   expect(result.text).toContain("SPE[6]");

@@ -1094,6 +1094,11 @@ function renderRelatedResults(data, results, status, scope, signal) {
     }
     row.appendChild(btn("复制引用", () => void copyText(item.ref, "资料引用"), "btn sm"));
     if (item.finding) section.appendChild(el("div", { className: "manual-finding", text: item.finding }));
+    for (const ref of item.via ?? []) {
+      section.appendChild(el("div", { className: "metadata-line" },
+        el("span", { className: "mono", text: ref }),
+        btn("复制关联行", () => void copyText(ref, "关联行"), "btn sm")));
+    }
     results.appendChild(section);
   }
 }
@@ -1116,10 +1121,16 @@ function openLookup({ kind, packId, slug, cfg }, action) {
     text: kind === "project" ? "仅查当前项目及已挂载的资料包。" : "仅查当前资料包。" });
   const results = el("div");
   const fields = el("div", { className: "manual-fields" }, controls.map(({ label, node }) => field(label, node)));
+  const depth = makeSelect([["1", "直接关联"], ["2", "最多 2 跳"], ["3", "最多 3 跳"]], "1", () => {});
+  if (related) {
+    depth.setAttribute("aria-label", "关联深度");
+    fields.appendChild(field("关联深度", depth));
+  }
   const controller = new AbortController();
   const submit = btn(related ? "查找关联" : "查找手册", async () => {
     const scope = kind === "project" ? { project: slug } : { packId };
     const params = { action, ...scope };
+    if (related) params.depth = Number(depth.value);
     for (const { key, node } of controls) if (node.value.trim()) params[key] = node.value.trim();
     clearNode(results);
     if (!params.query && !params.peripheral && !params.register) {

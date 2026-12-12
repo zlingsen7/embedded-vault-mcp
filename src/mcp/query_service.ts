@@ -513,7 +513,7 @@ export class QueryService {
     return result;
   }
 
-  async lookupRelated(opts: FilteredScope & ManualRequest, signal?: AbortSignal): Promise<QueryResult> {
+  async lookupRelated(opts: FilteredScope & ManualRequest & { depth?: number }, signal?: AbortSignal): Promise<QueryResult> {
     const scope = this.resolveCallScope(opts);
     const limit = clampBounded(opts.limit, 5, 1, 10);
     const budget = 4000;
@@ -524,7 +524,7 @@ export class QueryService {
     let related;
     try {
       if (scope.allowedPackIds.some(id => this.db.missingRefFiles(id).size)) return unavailable();
-      related = this.db.queryCache.compute(["related", scope, opts],
+      related = this.db.queryCache.compute(["related-v2", scope, opts],
         () => collectRelated(this.db, { packIds: scope.allowedPackIds, metadata: opts.metadata }, opts),
         value => value.links.length > 0);
     } catch (err) {
@@ -555,17 +555,19 @@ export class QueryService {
     const links: Omit<Link, "rank">[] = [];
     for (const link of related.links) {
       if (links.length >= limit) break;
-      const block = "- " + link.reason + "\n  " + link.ref + (link.finding ? "\n  " + link.finding : "");
+      const block = "- " + link.reason + "\n  " + link.ref +
+        (link.via?.length ? "\n  关联行 " + link.via.join(" · ") : "") + (link.finding ? "\n  " + link.finding : "");
       if (lines.join("\n").length + block.length + 85 > budget) continue;
       lines.push(block);
-      links.push({ ref: link.ref, reason: link.reason, line: link.line, finding: link.finding });
+      links.push({ ref: link.ref, reason: link.reason, line: link.line, finding: link.finding, via: link.via });
     }
     const count = links.length;
-    if (count < related.links.length) lines.push("部分结果已省略，可缩小范围或提高 limit（最多 10 条）。");
+    if (related.limited) lines.push("路径较多，已限制展开范围。可改查中间函数。");
+    else if (count < related.links.length) lines.push("部分结果已省略，可缩小范围或提高 limit（最多 10 条）。");
     if (!related.links.length) lines.push("未找到可核实的关联。");
     const result = this.buildResult(lines.join("\n"), budget, scope, count);
     result.meta.related = { subject, links };
-    result.meta.truncated ||= count < related.links.length;
+    result.meta.truncated ||= !!related.limited || count < related.links.length;
     return result;
   }
 
