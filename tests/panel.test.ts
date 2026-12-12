@@ -183,6 +183,10 @@ describe("Panel HTTP server and REST API integration", () => {
     expect(jsRes.headers.get("content-type")).toContain("application/javascript");
     const jsText = await jsRes.text();
     expect(jsText).not.toMatch(/innerHTML/i);
+    const reviewRes = await fetch(`${baseUrl}/metadata-review.js`);
+    expect(reviewRes.status).toBe(200);
+    expect(reviewRes.headers.get("content-type")).toContain("application/javascript");
+    expect(await reviewRes.text()).toContain("createMetadataReview");
 
     const missingStatic = await fetch(`${baseUrl}/../../package.json`);
     expect(missingStatic.status).toBe(404);
@@ -676,7 +680,7 @@ describe("Panel HTTP server and REST API integration", () => {
   it("serves ETag/304 + gzip static/API caching and invalidates immediately on Panel API and cross-process writes", async () => {
     const publicDir = makeTempDir("panel-public-copy-");
     const repoPublicDir = path.resolve(import.meta.dirname, "../public");
-    for (const file of ["index.html", "styles.css", "app.js"]) {
+    for (const file of ["index.html", "styles.css", "app.js", "metadata-review.js"]) {
       fs.copyFileSync(path.join(repoPublicDir, file), path.join(publicDir, file));
     }
 

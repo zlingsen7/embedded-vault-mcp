@@ -62,6 +62,7 @@ const STATIC_ASSETS: Record<string, { file: string; mime: string }> = {
   "/index.html": { file: "index.html", mime: "text/html; charset=utf-8" },
   "/styles.css": { file: "styles.css", mime: "text/css; charset=utf-8" },
   "/app.js": { file: "app.js", mime: "application/javascript; charset=utf-8" },
+  "/metadata-review.js": { file: "metadata-review.js", mime: "application/javascript; charset=utf-8" },
 };
 
 class HttpError extends Error {

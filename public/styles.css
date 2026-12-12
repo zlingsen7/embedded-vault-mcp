@@ -536,6 +536,85 @@ body {
   font-size: 12px;
 }
 
+.staged-section { scroll-margin-top: 16px; }
+
+.metadata-panel {
+  padding: 14px 16px;
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  font-size: 12px;
+}
+
+.metadata-line, .metadata-switch {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  overflow-wrap: anywhere;
+}
+
+.metadata-switch {
+  margin-left: auto;
+  gap: 5px;
+  cursor: pointer;
+}
+
+.metadata-switch input { margin: 0; accent-color: var(--primary); }
+.metadata-source { margin-top: 10px; }
+.metadata-source .select { min-width: 160px; flex: 1; }
+.metadata-source .review-path { color: var(--text); }
+
+.metadata-summary {
+  display: grid;
+  grid-template-columns: 1.35fr 1fr 1.1fr 1.25fr 0.85fr;
+  gap: 12px;
+  margin: 13px 0;
+  padding: 12px 0;
+  border-block: 1px solid var(--border-strong);
+}
+
+.metadata-summary dd {
+  margin: 3px 0 0;
+  overflow-wrap: anywhere;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.metadata-summary dd:not(.review-conflict) { color: var(--text-strong); }
+.metadata-editor p { margin: 8px 0; font-size: 12px; }
+.metadata-edit-row {
+  display: grid;
+  grid-template-columns: minmax(154px, 32%) minmax(0, 1fr);
+  align-items: start;
+  gap: 16px;
+  padding: 12px 0;
+  border-top: 1px solid var(--border);
+}
+
+.metadata-edit-row .form-group { margin: 0; }
+.metadata-edit-row .form-label { color: var(--text); }
+.metadata-sources {
+  align-self: center;
+  display: grid;
+  gap: 8px;
+  overflow-wrap: anywhere;
+  font-size: 12px;
+}
+
+.metadata-evidence .metadata-line { margin-bottom: 4px; }
+.metadata-evidence .mono { font-size: 11px; }
+.metadata-evidence + .metadata-evidence { border-top: 1px dashed var(--border-strong); padding-top: 8px; }
+
+@media (max-width: 930px) {
+  .metadata-summary { grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); }
+}
+
+@media (max-width: 600px) {
+  .metadata-edit-row { grid-template-columns: 1fr; gap: 8px; }
+  .metadata-switch { margin-left: 0; }
+}
+
 .review-table {
   width: 100%;
   border-collapse: collapse;
