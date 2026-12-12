@@ -72,6 +72,12 @@ Open `http://127.0.0.1:4173` in a browser. The UI uses zero external CDNs and ru
 
 ### Import review and replacement
 
+For STM32Cube and ESP-IDF, **资料识别** shows suggestions for the vendor, chip family, model, SDK and version. Open **查看依据与修正** to compare the files behind a suggestion, choose a candidate or edit a field. A model found only in a sample project inside an SDK stays blank until you choose it.
+
+With multiple sources, the dropdown changes which suggestions you see. All groups still go to one target unless you click **仅导入本组**. Use **恢复全部组** before committing to undo this choice. After committing one group, stage the other sources again to import them separately.
+
+Click **确认本组** to keep corrections during this review. With one group selected for import, you can select a uniquely matching chip pack or use **用确认值新建包** to prefill a new pack's name, slug and description. Review the draft before creating it. Confirmation leaves existing pack details unchanged. The five fields are not stored as searchable SDK metadata yet.
+
 The panel previews regular uploads, extracted archives and local scans against the selected pack. Use **冲突** to review blocked paths or different versions, and **重复** to find identical content. Changing the pack, category or destination refreshes the preview and clears replacement approvals.
 
 | Check | Default result |
