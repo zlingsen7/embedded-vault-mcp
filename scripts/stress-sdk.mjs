@@ -63,6 +63,7 @@ try {
   const overview = await request("overview");
   report("assets",overview.stats);
   const query = "spi_bus_initialize";
+  const expected = new Map();
   for (const action of ["symbol","related","code"]) {
     const samples = [];
     for (let i=0;i<11;i++) {
@@ -70,6 +71,7 @@ try {
       const data = await request("query",{tool:"vault_query",params:{project:"esp",action,query,limit:5}});
       samples.push(performance.now()-start);
       assert.ok(data.meta.resultCount > 0 && data.text.includes(query), data.text.slice(0,200));
+      if (!i) expected.set(action,data.text);
       if (action === "related") {
         const link = data.meta.related.links.find(l=>l.line && l.ref.includes("spi_common.c:"));
         assert.ok(link, data.text.slice(0,600));
@@ -88,6 +90,17 @@ try {
   assert.equal(again.totalSkippedAssets,cold.totalIndexedAssets);
   assert.equal(again.totalIndexedAssets,0);
   assert.equal(cold.warnings.length,0);
+  await panel.close();
+  panel = await startPanelServer({vaultDir:tmp,port:0});
+  for (const [action,text] of expected) {
+    const start = performance.now();
+    const data = await request("query",{tool:"vault_query",params:{project:"esp",action,query,limit:5}});
+    assert.equal(data.text,text);
+    report("reopened-"+action,{ms:performance.now()-start});
+  }
+  const deep = await request("query",{tool:"vault_query",params:{project:"esp",action:"related",query,depth:3,limit:10}});
+  assert.ok(deep.text.length<=4000 && deep.meta.resultCount>0);
+  report("depth3",{results:deep.meta.resultCount, chars:deep.text.length, paths:deep.meta.related.links.filter(l=>l.via?.length).length});
 } finally {
   await panel?.close();
   fs.rmSync(tmp,{recursive:true,force:true});

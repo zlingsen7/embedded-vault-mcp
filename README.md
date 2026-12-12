@@ -130,8 +130,10 @@ emb-vault-mcp     [--vault <dir>] [--project <slug>] [--workspace <dir>] [--pack
 
 The server exposes 3 consolidated tools (2 read-only tools and 1 guarded private note writer), down from 8 tools (`1,418` tokens total). When pinned with `--project`, `--workspace`, or `--pack`, scope-override parameters (`project`, `packId`) are dynamically omitted from tool schemas:
 
-- **Pinned** servers use an estimated 501 schema tokens and 77 instruction tokens, totaling **578**.
-- **Unscoped** servers use an estimated 538 schema tokens and 77 instruction tokens, totaling **615**.
+- **Pinned** servers use an estimated 492 schema tokens and 44 instruction tokens, totaling **536**.
+- **Unscoped** servers use an estimated 528 schema tokens and 44 instruction tokens, totaling **572**.
+
+MCP clients receive compact results by default. Symbols retain signatures and line references. Exact register queries retain offsets, access, reset values and bit ranges. Code results include matching lines. Related paths can reuse an earlier reference by its result number. Pass `"compact":false` for previews, descriptions, surrounding lines and repeated path references. The panel keeps its detailed default. Three test queries (symbol, exact register and code) used an estimated 122 response tokens in compact mode and 330 in detailed mode. Actual usage depends on the model and data.
 
 | Tool | Purpose | Budget / safety guard |
 | --- | --- | --- |
@@ -143,7 +145,11 @@ The server exposes 3 consolidated tools (2 read-only tools and 1 guarded private
 
 Run `npm run benchmark` for a disposable SDK, SVD, source search and local HTTP benchmark. Add `-- --pdf` with a working local PDF-MCP to include page verification. The script checks the returned evidence and reports first-request times separately from medians of subsequent requests. See [measured results and limits](docs/performance.md).
 
-Database schema 5 adds indexes for case-insensitive symbol prefixes, register lookups and file sizes. Restart all services together after updating. A version 4 database upgrades on open. Earlier versions also need one index refresh for source references.
+The panel hands indexing and imports to a dedicated worker thread. Writes run in order. Read requests can use committed data while the index builds. The original HTTP request still returns its final result. `GET /api/index/status` reports the active task and queued writes. Run `npm run stress:sdk -- "<ESP-IDF root>"` against a local ESP-IDF installation. The test binds components read-only and creates a temporary vault.
+
+Database schema 6 adds a generation identifier for cross-session results. Restart all services together after updating. Versions 4 and 5 upgrade on open. Earlier versions also need one index refresh for source references.
+
+The disposable SQLite cache at `.index/vault.db.queries` holds up to 256 results (64 KiB each) for up to 24 hours. It can contain local source previews, references and short verified PDF excerpts. Stale rows are removed on subsequent writes. Indexed symbol, register, example and related queries use the active scope, query parameters and committed index generation. Verified PDF evidence requires fresh authorization and a matching file hash. Code searches and source reads still check live files. For a clean cache, stop all servers and remove only `vault.db.queries` and its SQLite side files.
 
 ### Filter by confirmed SDK metadata
 
@@ -204,7 +210,7 @@ local_assets:
 
 ### Trace a function, register or example
 
-After upgrading, run `emb-vault index --vault <dir>` once or select **刷新索引** in the panel. This backfills source references even for unchanged SDK and example files. Restart existing MCP and panel processes after updating the build.
+When upgrading from schema 3 or earlier, run `emb-vault index --vault <dir>` once or select **刷新索引** in the panel. This backfills source references even for unchanged SDK and example files.
 
 Open **关联检索** in a project or pack. Enter an exact function name, a qualified register such as `SPI1.CR1`, or an example directory. Use **查看源码** to inspect the matching line and surrounding code. External agents can make the same request with `vault_query`.
 
@@ -218,6 +224,12 @@ Open **关联检索** in a project or pack. Enter an exact function name, a qual
 
 ```json
 {"action":"related","query":"examples/SPI_DMA"}
+```
+
+Use **关联深度** in the panel or pass `depth` from 1 (direct lookup, default) to 3. A three-edge path might connect an example, a wrapper, a driver and a register. Each edge cites a source line. Further traversal stays within a single pack and matching SDK metadata and requires unique intermediate definitions. Expansion is limited to 24 functions and 48 additional links before the usual response limits apply.
+
+```json
+{"action":"related","query":"SPI1.CR1","depth":3,"limit":8}
 ```
 
 The local SQLite index links definitions, calls, SVD fields and register references. Use `vault_read` with the returned source reference including its line range. Bare register names and ambiguous packages or SDK releases produce candidates. Narrow the scope or use confirmed filters. A pointer like `hspi->Instance->CR1` leaves the instance unknown. This static scan cannot resolve runtime dispatch or expand macros.

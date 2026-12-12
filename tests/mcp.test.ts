@@ -1320,6 +1320,24 @@ describe("CLI entrypoints and live stdio MCP server integration", () => {
       });
       expect(codeRes.isError).not.toBe(true);
       expect(getSingleTextContent(codeRes)).toContain("stm32f4xx_hal_spi.h");
+      const details = async (args: Record<string, unknown>) => getSingleTextContent(await client.callTool({
+        name: "vault_query", arguments: { ...args, compact: false },
+      }));
+      const fullSymbol = await details({action:"symbol",query:"HAL_SPI_TransmitReceive_DMA"});
+      const fullRegister = await details({action:"register",peripheral:"SPI1",register:"CR1"});
+      const fullCode = await details({action:"code",query:"HAL_SPI_\\w+_DMA",scope:"sdk"});
+      expect(fullSymbol).toContain("Preview:");
+      expect(symbolText).not.toContain("Preview:");
+      expect(fullRegister).toContain("Description");
+      const lean = [symbolText,regText,getSingleTextContent(codeRes)].map(estimateTokens);
+      const full = [fullSymbol,fullRegister,fullCode].map(estimateTokens);
+      console.info("[mcp-response-tokens] symbol/register/code", {lean, full});
+      for (const [i, tokens] of lean.entries()) expect(tokens).toBeLessThan(full[i]);
+      const firstRef = getSingleTextContent(codeRes).split(" ")[0];
+      const slice = await client.callTool({name:"vault_read",arguments:{ref:firstRef}});
+      expect(getSingleTextContent(slice)).toContain("HAL_SPI_");
+      const invalidDepth = await client.callTool({name:"vault_query",arguments:{action:"related",query:"SPI1.CR1",depth:4}});
+      expect(invalidDepth.isError).toBe(true);
 
       const emptyCodeQueryRes = await client.callTool({
         name: "vault_query",

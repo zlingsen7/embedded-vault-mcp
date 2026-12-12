@@ -64,6 +64,7 @@ export interface QueryResult {
 
 interface FilteredScope extends QueryScopeOverride {
   metadata?: MetadataFilter;
+  compact?: boolean;
 }
 
 export interface GetPlatformOverviewOptions extends FilteredScope {
@@ -524,7 +525,7 @@ export class QueryService {
     let related;
     try {
       if (scope.allowedPackIds.some(id => this.db.missingRefFiles(id).size)) return unavailable();
-      related = this.db.queryCache.compute(["related-v2", scope, opts],
+      related = this.db.queryCache.compute(["related-v2", scope, opts.metadata, opts.query, opts.peripheral, opts.register, opts.depth],
         () => collectRelated(this.db, { packIds: scope.allowedPackIds, metadata: opts.metadata }, opts),
         value => value.links.length > 0);
     } catch (err) {
@@ -553,12 +554,16 @@ export class QueryService {
     const subject = truncateText(related.subject, 260);
     const lines = ["关联查询 · " + subject];
     const links: Omit<Link, "rank">[] = [];
+    const refs = new Map<string, number>();
     for (const link of related.links) {
       if (links.length >= limit) break;
-      const block = "- " + link.reason + "\n  " + link.ref +
-        (link.via?.length ? "\n  关联行 " + link.via.join(" · ") : "") + (link.finding ? "\n  " + link.finding : "");
+      const number = links.length + 1;
+      const via = link.via?.map(ref => opts.compact && refs.has(ref) ? "#" + refs.get(ref) : ref);
+      const block = (opts.compact ? "#" + number + " " : "- ") + link.reason + "\n  " + link.ref +
+        (via?.length ? "\n  关联行 " + via.join(" · ") : "") + (link.finding ? "\n  " + link.finding : "");
       if (lines.join("\n").length + block.length + 85 > budget) continue;
       lines.push(block);
+      refs.set(link.ref, number);
       links.push({ ref: link.ref, reason: link.reason, line: link.line, finding: link.finding, via: link.via });
     }
     const count = links.length;
@@ -872,6 +877,12 @@ export class QueryService {
       );
     }
 
+    if (opts.compact) {
+      return this.compactRows(results.map(s => {
+        const name = s.signature.includes(s.name) ? "" : s.name + " ";
+        return `${s.packId}:${s.relPath}:${s.startLine}-${s.endLine} ${s.kind} ${name}${s.signature}`;
+      }), SYMBOL_CHAR_BUDGET, scope);
+    }
     const blocks: string[] = [
       `Found ${results.length} symbol(s) for "${query}" (scope: ${scope.mode}):`,
     ];
@@ -925,6 +936,14 @@ export class QueryService {
         );
       }
 
+      if (opts?.compact) {
+        return this.compactRows(regs.map(reg => {
+          const fields = reg.fields.map(f => f.name + formatBitRange(f.bitOffset, f.bitWidth) +
+            (f.access && f.access !== reg.access ? " " + f.access : "")).join(" ");
+          return `${reg.packId} ${reg.peripheral}.${reg.registerName} offset=${reg.addressOffset}` +
+            ` reset=${reg.resetValue ?? "?"} ${reg.sizeBits ?? "?"}b ${reg.access ?? "?"} ${fields}`;
+        }), REGISTER_CHAR_BUDGET, scope);
+      }
       const sections = regs.map((reg) => formatRegisterDetail(reg));
       return this.buildResult(
         sections.join("\n\n"),
@@ -1155,6 +1174,21 @@ export class QueryService {
     };
   }
 
+  private compactRows(rows: string[], budget: number, scope: ResolvedScope, more = false, suffix = "") {
+    const shown: string[] = [];
+    let remaining = budget - suffix.length - 40;
+    for (const row of rows) {
+      if (row.length + 1 > remaining) break;
+      shown.push(row);
+      remaining -= row.length + 1;
+    }
+    const truncated = more || shown.length < rows.length;
+    const result = this.buildResult(shown.join("\n") + (truncated ? "\n… more results omitted" : "") + suffix,
+      budget, scope, shown.length);
+    result.meta.truncated ||= truncated;
+    return result;
+  }
+
   searchCode(opts: SearchCodeOptions): QueryResult {
     const scope = this.resolveCallScope(opts);
     const pattern = opts.pattern.trim();
@@ -1299,6 +1333,11 @@ export class QueryService {
       );
     }
 
+    if (opts.compact) {
+      return this.compactRows(matches.map(m =>
+        `${m.packId}:${m.relPath}:${m.lineNo}-${m.lineNo} ${truncateText(m.line.trim(), 200)}`),
+        CODE_SEARCH_CHAR_BUDGET, scope, hasMore, skippedLarge ? `\nSkipped ${skippedLarge} file(s) >2MB` : "");
+    }
     const out: string[] = [
       `Code matches for "${pattern}" (${matches.length}${hasMore ? "+" : ""}, mode: ${regex ? "regex" : "literal"}):`,
     ];

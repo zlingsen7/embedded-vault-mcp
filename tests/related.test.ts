@@ -99,6 +99,12 @@ it("traces bounded forward and reverse paths with all source lines and no cycles
     expect(result.text.length).toBeLessThanOrEqual(4000);
   }
   expect((await ask({query:fn,depth:2})).text).toContain("main → StartTransfer → " + fn);
+  const compact = await ask({query:"SPI1.CR1",depth:3,limit:10,compact:true});
+  expect(compact.text).toContain(chain);
+  expect(compact.text).toContain("#2 ");
+  expect(compact.text.match(/chip:f407:sdk\/spi.c:2-2/g)).toHaveLength(1);
+  expect(compact.text).toMatch(/关联行 .*#2/);
+  expect((await ask({query:"SPI1.CR1",depth:3,limit:10,compact:false})).text).not.toContain("#2 ");
   const forward = await ask({query:"StartTransfer",depth:2});
   expect(forward.text).toContain("StartTransfer → " + fn + " → SPI1.CR1");
   expect(forward.text).toContain("SVD 寄存器 SPI1.CR1");
