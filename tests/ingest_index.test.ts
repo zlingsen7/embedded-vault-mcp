@@ -634,6 +634,28 @@ uint8_t *spi_get_rx_buffer(void);
 });
 
 describe("end-to-end IngestionManager, VaultIndexer, incremental reindex, and asset mutations", () => {
+  it("refreshes touched PDF metadata once without rebuilding or losing the subtype", () => {
+    const vault = new VaultManager(makeTempDir("vault-touch-"));
+    vault.createSharedPack({ kind: "chip", slug: "test", name: "Test" });
+    const file = path.join(vault.categoryDir("chip", "test", "pdf"), "manual.pdf");
+    fs.writeFileSync(file, "%PDF-1.4 stub");
+    const db = new VaultDb(vault.dbPath);
+    try {
+      const indexer = new VaultIndexer(vault, db);
+      indexer.indexPack("chip", "test", { pdfSubtypeOverrides: { "manual.pdf": "datasheet" } });
+      const original = db.getAssetByPath("chip:test", "pdfs/manual.pdf")!;
+      const later = new Date(original.mtimeMs + 60000);
+      fs.utimesSync(file, later, later);
+      expect(indexer.indexPack("chip", "test")).toMatchObject({ indexedAssets: 0, skippedAssets: 1 });
+      expect(db.getAssetById(original.id)).toEqual({ ...original, mtimeMs: fs.statSync(file).mtimeMs });
+      const version = db.getChangeVersion();
+      indexer.indexPack("chip", "test");
+      expect(db.getChangeVersion()).toBe(version);
+    } finally {
+      db.close();
+    }
+  });
+
   it("stages .zip + .rar, filters junk, auto-classifies, commits, indexes, and stays incremental", async () => {
     const vaultDir = makeTempDir("vault-e2e-");
     const vault = new VaultManager(vaultDir);

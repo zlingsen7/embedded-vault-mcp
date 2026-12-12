@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import type { PackId, PdfSubtype } from "../domain/types.js";
+import { CATEGORY_SUBDIRS, type PackId, type PdfSubtype } from "../domain/types.js";
 import { sha256File, walkFilesSafe } from "../indexers/indexer.js";
 import { resolveSafePath } from "../vault/layout.js";
 
@@ -87,7 +87,7 @@ export function planImport(
   // Find duplicate content even for unindexed files, without reading unrelated packs.
   const byHash = new Map<string, string>();
   const hashes = new Map<string, string>();
-  for (const dir of ["sdk", "examples", "notes", "pdfs", "svd"]) {
+  for (const dir of Object.values(CATEGORY_SUBDIRS)) {
     const base = path.join(root, dir);
     if (!sizes.size || !fs.lstatSync(base, { throwIfNoEntry: false })?.isDirectory()) continue;
     for (const abs of walkFilesSafe(base)) {

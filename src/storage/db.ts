@@ -496,7 +496,7 @@ export class VaultDb {
   readonly queryCache: QueryCache;
   private readonly db: DatabaseSync;
   private readonly stmtCache = new Map<string, StatementSync>();
-  private txDepth = 0;
+  private inTransaction = false;
   private writeVersion = 0;
   private readonly completeRefPacks = new Set<PackId>();
   private refVersion = "";
@@ -516,7 +516,7 @@ export class VaultDb {
     this.db.exec("PRAGMA temp_store = MEMORY;");
     this.migrate();
     this.queryCache = new QueryCache(dbPath === ":memory:" ? dbPath : dbPath + ".queries", () =>
-      this.txDepth ? undefined : this.prepare("SELECT value FROM schema_meta WHERE key='generation'").get()?.value as string);
+      this.inTransaction ? undefined : this.prepare("SELECT value FROM schema_meta WHERE key='generation'").get()?.value as string);
   }
 
   static sanitizeFtsQuery(raw: string): string {
@@ -588,17 +588,10 @@ export class VaultDb {
   }
 
   runInTransaction<T>(fn: () => T): T {
-    if (this.txDepth > 0) {
-      this.txDepth += 1;
-      try {
-        return fn();
-      } finally {
-        this.txDepth -= 1;
-      }
-    }
+    if (this.inTransaction) return fn();
 
     this.db.exec("BEGIN IMMEDIATE");
-    this.txDepth = 1;
+    this.inTransaction = true;
     const before = this.writeVersion;
     try {
       const result = fn();
@@ -615,12 +608,12 @@ export class VaultDb {
       }
       throw err;
     } finally {
-      this.txDepth -= 1;
+      this.inTransaction = false;
     }
   }
 
   upsertAsset(input: UpsertAssetInput): AssetRecord {
-    if (!this.txDepth) return this.runInTransaction(() => this.upsertAsset(input));
+    if (!this.inTransaction) return this.runInTransaction(() => this.upsertAsset(input));
     const packId: PackId = PackIdSchema.parse(input.packId);
     const category = AssetCategorySchema.parse(input.category);
     const pdfSubtype =
@@ -663,7 +656,7 @@ export class VaultDb {
   }
 
   syncConfirmed(packId: PackId, files: ConfirmedFiles): void {
-    if (!this.txDepth) return this.runInTransaction(() => this.syncConfirmed(packId, files));
+    if (!this.inTransaction) return this.runInTransaction(() => this.syncConfirmed(packId, files));
     if (!files.size) {
       const removed = this.prepare(`DELETE FROM confirmed_metadata WHERE asset_id IN
         (SELECT id FROM assets WHERE pack_id = ?)`).run(packId);
@@ -728,8 +721,8 @@ export class VaultDb {
     }
     const uniqueIds = Array.from(new Set(ids));
     if (uniqueIds.length === 1) {
-      const row = this.prepare("SELECT * FROM assets WHERE id = ?").get(uniqueIds[0]!);
-      return row ? [decodeAssetRow(row)] : [];
+      const asset = this.getAssetById(uniqueIds[0]!);
+      return asset ? [asset] : [];
     }
     const CHUNK_SIZE = 900;
     if (uniqueIds.length <= CHUNK_SIZE) {
@@ -944,7 +937,7 @@ export class VaultDb {
   // Files with no references still get a marker, so an incremental index only backfills once.
   missingRefFiles(packId: PackId): Set<number> {
     // A transaction can roll back. Only remember committed completeness, never pending file IDs.
-    if (!this.txDepth) {
+    if (!this.inTransaction) {
       const version = this.getChangeVersion();
       if (version !== this.refVersion) {
         this.completeRefPacks.clear();
@@ -954,7 +947,7 @@ export class VaultDb {
     }
     const rows = this.prepare(`SELECT a.id FROM assets a LEFT JOIN code_ref_files f ON f.asset_id = a.id
       WHERE a.pack_id = ? AND a.category IN ('sdk','example') AND f.asset_id IS NULL`).all(packId);
-    if (!rows.length && !this.txDepth) this.completeRefPacks.add(packId);
+    if (!rows.length && !this.inTransaction) this.completeRefPacks.add(packId);
     return new Set(rows.map(row => row.id as number));
   }
 
@@ -970,7 +963,7 @@ export class VaultDb {
   }
 
   syncExampleRefs(packId: PackId, dirs: Map<string, string>): void {
-    if (!this.txDepth) return this.runInTransaction(() => this.syncExampleRefs(packId, dirs));
+    if (!this.inTransaction) return this.runInTransaction(() => this.syncExampleRefs(packId, dirs));
     const rows = this.prepare("SELECT id, abs_path FROM assets WHERE pack_id = ? AND category = 'example'").all(packId);
     const update = this.prepare("UPDATE code_ref_files SET example_dir = ? WHERE asset_id = ?");
     for (const row of rows) update.run(dirs.get(row.abs_path as string) ?? null, row.id);
@@ -1126,7 +1119,7 @@ export class VaultDb {
   }
 
   upsertExample(input: UpsertExampleInput): ExampleRecord {
-    if (!this.txDepth) return this.runInTransaction(() => this.upsertExample(input));
+    if (!this.inTransaction) return this.runInTransaction(() => this.upsertExample(input));
     const packId = PackIdSchema.parse(input.packId);
     const keyFiles = StringArraySchema.parse(input.keyFiles);
     const tags = StringArraySchema.parse(input.tags);
@@ -1160,7 +1153,7 @@ export class VaultDb {
   }
 
   deleteExamplesForPack(packId: string): number {
-    if (!this.txDepth) return this.runInTransaction(() => this.deleteExamplesForPack(packId));
+    if (!this.inTransaction) return this.runInTransaction(() => this.deleteExamplesForPack(packId));
     const validPackId = PackIdSchema.parse(packId);
     const res = this.prepare("DELETE FROM examples WHERE pack_id = ?").run(validPackId);
     this.writeVersion += 1;
@@ -1214,16 +1207,15 @@ export class VaultDb {
     const validPackId = PackIdSchema.parse(packId);
     const validCategory = AssetCategorySchema.parse(category);
     this.runInTransaction(() => {
-      this.prepare("DELETE FROM code_fts WHERE rowid = ?").run(assetId);
       this.prepare(
-        "INSERT INTO code_fts(rowid, content, asset_id, pack_id, category) VALUES (?, ?, ?, ?, ?)",
+        "INSERT OR REPLACE INTO code_fts(rowid, content, asset_id, pack_id, category) VALUES (?, ?, ?, ?, ?)",
       ).run(assetId, content, assetId, validPackId, validCategory);
       this.writeVersion += 1;
     });
   }
 
   deleteCodeContentForAsset(assetId: number): void {
-    if (!this.txDepth) return this.runInTransaction(() => this.deleteCodeContentForAsset(assetId));
+    if (!this.inTransaction) return this.runInTransaction(() => this.deleteCodeContentForAsset(assetId));
     this.prepare("DELETE FROM code_fts WHERE rowid = ?").run(assetId);
     this.writeVersion += 1;
   }

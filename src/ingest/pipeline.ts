@@ -5,6 +5,7 @@ import { z } from "zod";
 import {
   AssetCategory,
   AssetCategorySchema,
+  CATEGORY_SUBDIRS,
   AssetRecord,
   PackId,
   PackKind,
@@ -867,6 +868,7 @@ export class IngestionManager {
     this.assertNoRecovery(batchDir);
     const batch = this.getBatch(batchId);
     const targets: ImportTarget[] = [];
+    const dirs = new Map<AssetCategory, string>();
     const ignored: string[] = [];
     for (const item of [...batch.items, ...batch.ignoredItems]) {
       const overrides = opts.overrides;
@@ -881,7 +883,11 @@ export class IngestionManager {
       const category = AssetCategorySchema.parse(selected);
       const subRel = stripCategoryPrefix(override?.relPath ?? item.relPath, category);
       if (!subRel) throw new Error(`Invalid empty target path for "${item.relPath}"`);
-      const dir = this.vault.categoryDir(kind, slug, category);
+      let dir = dirs.get(category);
+      if (!dir) {
+        dir = resolveSafePath(root, CATEGORY_SUBDIRS[category]);
+        dirs.set(category, dir);
+      }
       const target = toPosix(path.relative(root, resolveSafePath(dir, subRel)));
       if (isJunkArchivePath(target) || target.toLowerCase().split("/").includes("node_modules")) {
         throw new Error(`Invalid import target excluded from indexing: "${target}"`);

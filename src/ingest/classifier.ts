@@ -298,7 +298,7 @@ function inferExampleProjectRoot(dirSegments: readonly string[]): string | null 
 }
 
 function tokenizeForPeripheral(text: string): string[] {
-  const normalized = text.replace(/WiFi/g, "WIFI").replace(/wi-?fi/gi, "WIFI");
+  const normalized = text.replace(/wi-?fi/gi, "WIFI");
   const rawSegments = normalized.split(/[^a-zA-Z0-9]+/).filter((s) => s.length > 0);
   const tokens: string[] = [];
 
@@ -309,6 +309,7 @@ function tokenizeForPeripheral(text: string): string[] {
       tokens.push(strippedDigits.toUpperCase());
     }
 
+    if (!/[A-Z]/.test(seg) || !/[a-z]/.test(seg)) continue;
     const camelParts = seg
       .replace(/([a-z])([A-Z])/g, "$1 $2")
       .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")

@@ -18,7 +18,7 @@ import { isJunkArchivePath } from "../ingest/archive.js";
 import { classifyPdfSubtype } from "../ingest/classifier.js";
 import { VaultDb } from "../storage/db.js";
 import { readConfirmed } from "../vault/confirmed.js";
-import { VaultManager } from "../vault/layout.js";
+import { resolveSafePath, VaultManager } from "../vault/layout.js";
 import { parseCSymbols } from "./c_parser.js";
 import type { CodeRef } from "./code_refs.js";
 import { scanExamples } from "./examples.js";
@@ -101,30 +101,28 @@ export function walkFilesSafe(rootDir: string): string[] {
   if (!fs.existsSync(rootDir)) {
     return [];
   }
-  fs.realpathSync(rootDir);
   const out: string[] = [];
-  const stack: Array<{ abs: string; rel: string }> = [{ abs: rootDir, rel: "" }];
+  const stack = [rootDir];
 
   while (stack.length > 0) {
     const current = stack.pop();
     if (!current) {
       continue;
     }
-    const entries = fs.readdirSync(current.abs, { withFileTypes: true });
+    const entries = fs.readdirSync(current, { withFileTypes: true });
     for (const entry of entries) {
       if (entry.isSymbolicLink()) {
         continue;
       }
-      const rel = current.rel ? `${current.rel}/${entry.name}` : entry.name;
-      if (isJunkArchivePath(rel)) {
+      if (isJunkArchivePath(entry.name)) {
         continue;
       }
-      const fullPath = path.join(current.abs, entry.name);
+      const fullPath = path.join(current, entry.name);
       if (entry.isDirectory()) {
         if (entry.name.toLowerCase() === "node_modules") {
           continue;
         }
-        stack.push({ abs: fullPath, rel });
+        stack.push(fullPath);
       } else if (entry.isFile()) {
         out.push(fullPath);
       }
@@ -237,8 +235,8 @@ export class VaultIndexer {
 
     const candidates: CandidateAsset[] = [];
     for (const category of AssetCategorySchema.options) {
-      const catDir = this.vault.categoryDir(validKind, validSlug, category);
-      const categoryPath = toPosix(path.relative(packRoot, catDir));
+      const categoryPath = CATEGORY_SUBDIRS[category];
+      const catDir = resolveSafePath(packRoot, categoryPath);
       for (const fileAbs of walkFilesSafe(catDir)) {
         const subRel = toPosix(path.relative(catDir, fileAbs));
         const relPath = categoryPath + "/" + subRel;
@@ -301,53 +299,27 @@ export class VaultIndexer {
           opts?.pdfSubtypeOverrides?.[candidate.relPath] ??
           opts?.pdfSubtypeOverrides?.[candidate.subRel];
         const isCodeCategory = candidate.category === "sdk" || candidate.category === "example";
-        const needsRefs = existing && missingRefs?.has(existing.id);
-
-        if (
-          !opts?.force &&
-          !needsRefs &&
-          !opts?.importedPaths?.has(candidate.relPath) &&
-          existing &&
+        const reusable = !opts?.force && existing &&
+          !missingRefs?.has(existing.id) &&
           existing.category === candidate.category &&
           existing.absPath === candidate.absPath &&
           existing.sizeBytes === sizeBytes &&
-          existing.mtimeMs === mtimeMs &&
-          (!pdfOverride || existing.pdfSubtype === pdfOverride)
-        ) {
-          if (needsCodeFtsBackfill && isCodeCategory && sizeBytes <= MAX_CODE_FTS_FILE_BYTES) {
-            const buf = fs.readFileSync(candidate.absPath);
-            if (!buf.subarray(0, 4096).includes(0)) {
-              this.db.replaceCodeContentForAsset(
-                existing.id,
-                packId,
-                candidate.category,
-                buf.toString("utf8"),
-              );
-            }
-          }
-          skippedAssets += 1;
-          continue;
-        }
+          (!pdfOverride || existing.pdfSubtype === pdfOverride);
 
         let buf: Buffer | null = null;
         let contentHash: string;
-        if (sizeBytes <= MAX_HASH_BUFFER_BYTES) {
+        if (reusable && existing.mtimeMs === mtimeMs && !opts?.importedPaths?.has(candidate.relPath)) {
+          contentHash = existing.contentHash;
+        } else if (sizeBytes <= MAX_HASH_BUFFER_BYTES) {
           buf = fs.readFileSync(candidate.absPath);
           contentHash = crypto.createHash("sha256").update(buf).digest("hex");
         } else {
           contentHash = sha256File(candidate.absPath);
         }
 
-        if (
-          !opts?.force &&
-          !needsRefs &&
-          existing &&
-          existing.category === candidate.category &&
-          existing.absPath === candidate.absPath &&
-          existing.sizeBytes === sizeBytes &&
-          existing.contentHash === contentHash &&
-          (!pdfOverride || existing.pdfSubtype === pdfOverride)
-        ) {
+        if (reusable && existing.contentHash === contentHash) {
+          // Keep PDF freshness checks and the next incremental scan in sync after a touch.
+          if (existing.mtimeMs !== mtimeMs) this.db.upsertAsset({ ...existing, mtimeMs });
           if (needsCodeFtsBackfill && isCodeCategory && sizeBytes <= MAX_CODE_FTS_FILE_BYTES) {
             const codeBuf = buf ?? fs.readFileSync(candidate.absPath);
             if (!codeBuf.subarray(0, 4096).includes(0)) {
@@ -372,27 +344,10 @@ export class VaultIndexer {
 
         const ext = path.extname(candidate.absPath).toLowerCase();
 
-        if (candidate.category === "pdf") {
-          const pdfSubtype = pdfOverride ?? classifyPdfSubtype(path.basename(candidate.absPath));
-          this.db.upsertAsset({
-            packId,
-            category: "pdf",
-            relPath: candidate.relPath,
-            absPath: candidate.absPath,
-            sizeBytes,
-            mtimeMs,
-            contentHash,
-            pdfSubtype,
-            summary: `PDF (${pdfSubtype}): ${path.basename(candidate.absPath)}`,
-            origin: candidate.origin,
-          });
-          indexedAssets += 1;
-          continue;
-        }
-
-        if (candidate.category === "example") {
-          exampleCategoryTouched = true;
-        }
+        const pdfSubtype = candidate.category === "pdf"
+          ? pdfOverride ?? classifyPdfSubtype(path.basename(candidate.absPath))
+          : null;
+        if (candidate.category === "example") exampleCategoryTouched = true;
 
         const asset = this.db.upsertAsset({
           packId,
@@ -402,8 +357,8 @@ export class VaultIndexer {
           sizeBytes,
           mtimeMs,
           contentHash,
-          pdfSubtype: null,
-          summary: null,
+          pdfSubtype,
+          summary: pdfSubtype ? `PDF (${pdfSubtype}): ${path.basename(candidate.absPath)}` : null,
           origin: candidate.origin,
         });
 
@@ -416,7 +371,7 @@ export class VaultIndexer {
               const fileBuf = buf ?? fs.readFileSync(candidate.absPath);
               const isBinary = fileBuf.subarray(0, 4096).includes(0);
               const shouldIndexCodeFts = canIndexCodeFts && !isBinary;
-              const text = shouldParseC || shouldIndexCodeFts ? fileBuf.toString("utf8") : "";
+              const text = isBinary ? "" : fileBuf.toString("utf8");
 
               if (shouldIndexCodeFts) {
                 this.db.replaceCodeContentForAsset(asset.id, packId, candidate.category, text);

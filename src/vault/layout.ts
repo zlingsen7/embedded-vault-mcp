@@ -48,22 +48,17 @@ export function resolveSafePath(baseDir: string, relPath: string): string {
     throw new Error(`Path traversal rejected: "${relPath}" escapes "${baseDir}"`);
   }
 
-  if (fs.existsSync(resolvedBase)) {
-    const realBase = fs.realpathSync(resolvedBase);
-    let probe = resolvedTarget;
-    while (!fs.existsSync(probe)) {
-      const parent = path.dirname(probe);
-      if (parent === probe) {
-        break;
-      }
-      probe = parent;
-    }
-    if (fs.existsSync(probe)) {
-      const realProbe = fs.realpathSync(probe);
-      const realRel = path.relative(realBase, realProbe);
-      if (realRel === ".." || realRel.startsWith(`..${path.sep}`) || path.isAbsolute(realRel)) {
-        throw new Error(`Symlink traversal rejected: "${relPath}" escapes "${baseDir}"`);
-      }
+  // Check the nearest existing ancestor, including junctions on Windows.
+  let probe = resolvedTarget;
+  while (probe !== resolvedBase && !fs.existsSync(probe)) {
+    const parent = path.dirname(probe);
+    if (parent === probe) break;
+    probe = parent;
+  }
+  if (probe !== resolvedBase && fs.existsSync(resolvedBase)) {
+    const realRel = path.relative(fs.realpathSync.native(resolvedBase), fs.realpathSync.native(probe));
+    if (realRel === ".." || realRel.startsWith(`..${path.sep}`) || path.isAbsolute(realRel)) {
+      throw new Error(`Symlink traversal rejected: "${relPath}" escapes "${baseDir}"`);
     }
   }
 

@@ -26,10 +26,8 @@ const CONTROL_KEYWORDS = new Set([
 
 function buildLineStarts(text: string): number[] {
   const starts = [0];
-  for (let i = 0; i < text.length; i += 1) {
-    if (text.charCodeAt(i) === 10) {
-      starts.push(i + 1);
-    }
+  for (let i = text.indexOf("\n"); i !== -1; i = text.indexOf("\n", i + 1)) {
+    starts.push(i + 1);
   }
   return starts;
 }
@@ -47,16 +45,6 @@ function lineAt(lineStarts: readonly number[], offset: number): number {
     }
   }
   return Math.max(1, hi + 1);
-}
-
-function slicePreviewLines(lines: readonly string[], startLine: number, endLine: number): string {
-  const startIdx = Math.max(0, startLine - 1);
-  const cappedEndIdx = Math.min(lines.length, Math.min(endLine, startLine + MAX_BODY_PREVIEW_LINES - 1));
-  const slice = lines.slice(startIdx, cappedEndIdx).join("\n").trimEnd();
-  if (endLine - startLine + 1 > MAX_BODY_PREVIEW_LINES) {
-    return `${slice}\n...`;
-  }
-  return slice;
 }
 
 function cleanDoxygenBlock(raw: string): string | null {
@@ -201,12 +189,7 @@ function isTypeBlockHeader(cleanPrefix: string): boolean {
   return findFirstTopParen(withoutAttrs) === -1;
 }
 
-function parseTypeDeclaration(
-  cleanStmt: string,
-  lines: readonly string[],
-  startLine: number,
-  endLine: number,
-): { name: string; kind: SymbolKind; signature: string; bodyPreview: string } | null {
+function parseTypeDeclaration(cleanStmt: string): Pick<SymbolInput, "name" | "kind" | "signature"> | null {
   const withoutTrailingSemi = cleanStmt.replace(/;\s*$/, "").trim();
   const isTypedef = /^typedef\b/.test(withoutTrailingSemi);
   const firstBrace = withoutTrailingSemi.indexOf("{");
@@ -248,7 +231,6 @@ function parseTypeDeclaration(
       name,
       kind,
       signature,
-      bodyPreview: slicePreviewLines(lines, startLine, endLine),
     };
   }
 
@@ -271,7 +253,6 @@ function parseTypeDeclaration(
     name,
     kind: "typedef",
     signature: withoutTrailingSemi.replace(/\s+/g, " ").trim(),
-    bodyPreview: slicePreviewLines(lines, startLine, endLine),
   };
 }
 
@@ -296,8 +277,13 @@ export function parseCSymbols(content: string, relPath: string, refs?: CodeRef[]
     return [];
   }
 
-  const lines = src.split("\n");
   const lineStarts = buildLineStarts(src);
+  const pathPeripheral = detectPeripheral(relPath);
+  const preview = (startLine: number, endLine: number): string => {
+    const last = Math.min(endLine, startLine + MAX_BODY_PREVIEW_LINES - 1);
+    const text = src.slice(lineStarts[startLine - 1], lineStarts[last]).trimEnd();
+    return last < endLine ? text + "\n..." : text;
+  };
   const symbols: SymbolInput[] = [];
 
   let pendingDoc: string | null = null;
@@ -452,11 +438,11 @@ export function parseCSymbols(content: string, relPath: string, refs?: CodeRef[]
               symbols.push({
                 name,
                 kind: "macro",
-                peripheral: detectPeripheral(relPath, name),
+                peripheral: pathPeripheral ?? detectPeripheral(name),
                 signature: sig.length > 260 ? `${sig.slice(0, 257)}...` : sig,
                 docComment,
                 bodyPreview:
-                  endLine > startLine ? slicePreviewLines(lines, startLine, endLine) : null,
+                  endLine > startLine ? preview(startLine, endLine) : null,
                 relPath,
                 startLine,
                 endLine,
@@ -565,11 +551,11 @@ export function parseCSymbols(content: string, relPath: string, refs?: CodeRef[]
               symbols.push({
                 name: fnName,
                 kind: "function",
-                peripheral: detectPeripheral(relPath, fnName),
+                peripheral: pathPeripheral ?? detectPeripheral(fnName),
                 signature:
                   cleanHeader.length > 300 ? `${cleanHeader.slice(0, 297)}...` : cleanHeader,
                 docComment,
-                bodyPreview: slicePreviewLines(lines, startLine, endLine),
+                bodyPreview: preview(startLine, endLine),
                 relPath,
                 startLine,
                 endLine,
@@ -597,18 +583,18 @@ export function parseCSymbols(content: string, relPath: string, refs?: CodeRef[]
         const docComment = takePendingDoc(startLine);
 
         if (sawTypeBraceBlock || /^typedef\b/.test(cleanStmt)) {
-          const parsedType = parseTypeDeclaration(cleanStmt, lines, startLine, endLine);
+          const parsedType = parseTypeDeclaration(cleanStmt);
           if (parsedType) {
             symbols.push({
               name: parsedType.name,
               kind: parsedType.kind,
-              peripheral: detectPeripheral(relPath, parsedType.name),
+              peripheral: pathPeripheral ?? detectPeripheral(parsedType.name),
               signature:
                 parsedType.signature.length > 300
                   ? `${parsedType.signature.slice(0, 297)}...`
                   : parsedType.signature,
               docComment,
-              bodyPreview: parsedType.bodyPreview,
+              bodyPreview: preview(startLine, endLine),
               relPath,
               startLine,
               endLine,
@@ -621,7 +607,7 @@ export function parseCSymbols(content: string, relPath: string, refs?: CodeRef[]
             symbols.push({
               name: fnName,
               kind: "function",
-              peripheral: detectPeripheral(relPath, fnName),
+              peripheral: pathPeripheral ?? detectPeripheral(fnName),
               signature:
                 headerNoSemi.length > 300 ? `${headerNoSemi.slice(0, 297)}...` : headerNoSemi,
               docComment,
