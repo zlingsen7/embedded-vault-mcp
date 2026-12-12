@@ -10,6 +10,7 @@ export interface ImportTarget {
   source: string;
   target: string;
   pdfSubtype?: PdfSubtype;
+  editSubtype: boolean;
   replace: boolean;
 }
 
@@ -19,6 +20,7 @@ export interface PreviewItem {
   status: "ignored" | "new" | "duplicate" | "identical" | "conflict" | "batch-conflict" | "blocked";
   action: "write" | "skip" | "review";
   duplicateOf?: string;
+  comparison?: { incoming: string; existing: string; existingBytes: number };
 }
 
 export interface ImportPreview {
@@ -93,7 +95,9 @@ export function planImport(
       const rel = path.relative(root, abs).split(path.sep).join("/");
       const hash = sha256File(abs);
       hashes.set(pathKey(rel), hash);
-      if (!groups.has(pathKey(rel)) && !byHash.has(hash)) byHash.set(hash, rel);
+      // A same-path reimport is still a duplicate source for other paths.
+      const incoming = groups.get(pathKey(rel));
+      if (!byHash.has(hash) && (!incoming || incoming.every(f => f.hash === hash))) byHash.set(hash, rel);
     }
   }
 
@@ -131,6 +135,10 @@ export function planImport(
       } else if (existing !== undefined) {
         row.status = "conflict";
         row.action = "review";
+        row.comparison = {
+          incoming: hash.slice(0, 12), existing: existing.slice(0, 12),
+          existingBytes: fs.statSync(first.dest).size,
+        };
       } else if (byHash.has(hash)) {
         row.status = "duplicate";
         row.duplicateOf = byHash.get(hash);
@@ -143,7 +151,7 @@ export function planImport(
   for (const id of ignored) items.push({ id, target: null, status: "ignored", action: "skip" });
   // Replacement consent is separate from the snapshot and only valid for that snapshot.
   const previewId = crypto.createHash("sha256").update(JSON.stringify([
-    batchId, packId, items, files.map(f => [f.hash, f.existingHash, f.pdfSubtype]),
+    batchId, packId, items, files.map(f => [f.hash, f.existingHash, f.pdfSubtype, f.editSubtype]),
   ])).digest("hex");
   return { preview: { packId, previewId, items }, files };
 }

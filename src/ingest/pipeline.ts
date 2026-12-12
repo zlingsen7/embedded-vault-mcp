@@ -833,7 +833,6 @@ export class IngestionManager {
     return batch;
   }
 
-
   private prepareBatch(batchId: string, opts: CommitBatchOptions) {
     const kind = PackKindSchema.parse(opts.packKind);
     const slug = PackSlugSchema.parse(opts.packSlug);
@@ -845,8 +844,10 @@ export class IngestionManager {
     const targets: ImportTarget[] = [];
     const ignored: string[] = [];
     for (const item of [...batch.items, ...batch.ignoredItems]) {
-      const override = opts.overrides?.[item.id] ??
-        (Object.hasOwn(opts.overrides ?? {}, item.relPath) ? opts.overrides?.[item.relPath] : undefined);
+      const overrides = opts.overrides;
+      const override = overrides?.[item.id] ??
+        (overrides && !/^item-\d+$/.test(item.relPath) && Object.hasOwn(overrides, item.relPath)
+          ? overrides[item.relPath] : undefined);
       const selected = override?.category ?? item.category;
       if (selected === "ignore") {
         ignored.push(item.id);
@@ -864,6 +865,7 @@ export class IngestionManager {
       targets.push({
         id: item.id, target, source, replace: override?.replace === true,
         pdfSubtype: category === "pdf" ? override?.pdfSubtype ?? item.pdfSubtype : undefined,
+        editSubtype: category === "pdf" && override?.pdfSubtype !== undefined,
       });
     }
     const plan = planImport(batchId, makePackId(kind, slug), root, targets, ignored);
@@ -881,8 +883,7 @@ export class IngestionManager {
     const importedPaths = new Set<string>();
     for (const file of plan.files) {
       if (file.row.action !== "skip") importedPaths.add(file.target);
-      const explicit = opts.overrides?.[file.id]?.pdfSubtype;
-      if (file.pdfSubtype && (file.row.action !== "skip" || explicit)) {
+      if (file.pdfSubtype && (file.row.action !== "skip" || file.editSubtype)) {
         pdfSubtypeOverrides[file.target] = PdfSubtypeSchema.parse(file.pdfSubtype);
       }
     }

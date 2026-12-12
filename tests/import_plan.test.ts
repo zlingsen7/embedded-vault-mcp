@@ -63,6 +63,14 @@ describe("import planning", () => {
     expect(fs.readFileSync(path.join(notes, "docs/second.md"), "utf8")).toBe("second");
   });
 
+  it("identifies an existing duplicate even when the matching reimport appears last", async () => {
+    fs.writeFileSync(path.join(notes, "original.md"), "same");
+    const batch = await manager.stageFiles([file("copy.md", "same"), file("original.md", "same")]);
+    const { items } = manager.previewBatch(batch.batchId, pack);
+    expect(items[0]).toMatchObject({ status: "duplicate", duplicateOf: "notes/original.md" });
+    expect(items[1].status).toBe("identical");
+  });
+
   it("only checks the selected pack and detects unindexed files, blocked paths and traversal", async () => {
     vault.createSharedPack({ kind: "chip", slug: "other", name: "Other" });
     fs.writeFileSync(path.join(vault.categoryDir("chip", "other", "note"), "hidden.md"), "secret");

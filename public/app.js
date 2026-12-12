@@ -124,7 +124,7 @@ async function apiJson(url, options = {}) {
   if (text) {
     try { data = JSON.parse(text); } catch { data = { error: text }; }
   }
-  if (!res.ok) throw new Error(data?.error || `HTTP ${res.status}`);
+  if (!res.ok) throw Object.assign(new Error(data?.error || `HTTP ${res.status}`), { status: res.status });
   return data;
 }
 
@@ -392,162 +392,255 @@ function setStagedBatch(batch) {
   renderAll();
 }
 
-const getEffectiveOverride = (item) => state.stagedOverrides[item.id] || { category: item.category, pdfSubtype: item.pdfSubtype || "general" };
-
-function renderStagedTableRow(item) {
-  const effective = getEffectiveOverride(item);
-  const tr = el("tr");
-  const catSelect = makeSelect(
-    Object.entries(CATEGORY_LABELS),
-    effective.category,
-    (val) => {
-      state.stagedOverrides[item.id] = {
-        ...getEffectiveOverride(item),
-        category: val,
-        pdfSubtype: val === "pdf" ? effective.pdfSubtype || "general" : undefined,
-      };
-      tr.replaceWith(renderStagedTableRow(item));
-    },
-    "select select-compact",
-  );
-  const subtypeSelect = effective.category === "pdf"
-    ? makeSelect(
-        Object.entries(PDF_SUBTYPE_LABELS),
-        effective.pdfSubtype || "general",
-        (val) => {
-          state.stagedOverrides[item.id] = { ...getEffectiveOverride(item), pdfSubtype: val };
-        },
-        "select select-compact",
-      )
-    : null;
-  const meta = [item.peripheral, item.reason, formatBytes(item.sizeBytes)].filter(Boolean).join(" · ");
-  tr.append(
-    el("td", {}, el("div", { className: "review-path", text: item.relPath })),
-    el("td", {}, el("div", { className: "form-row" }, catSelect, subtypeSelect)),
-    el("td", { className: "review-meta", text: meta }),
-  );
-  return tr;
-}
-
-function appendPagedStagedTable(container, items, includeHead) {
-  const tbody = el("tbody");
-  const table = el("table", { className: "review-table" });
-  if (includeHead) {
-    table.appendChild(
-      el("thead", {}, el("tr", {}, el("th", { text: "文件" }), el("th", { text: "分类" }), el("th", { text: "依据" }))),
-    );
-  }
-  table.appendChild(tbody);
-  container.appendChild(table);
-
-  let renderedCount = 0;
-  let showMoreBtn = null;
-  const appendNextSlice = () => {
-    const nextEnd = Math.min(renderedCount + STAGED_PAGE_SIZE, items.length);
-    const frag = document.createDocumentFragment();
-    for (let i = renderedCount; i < nextEnd; i += 1) {
-      frag.appendChild(renderStagedTableRow(items[i]));
-    }
-    renderedCount = nextEnd;
-    tbody.appendChild(frag);
-    if (showMoreBtn) {
-      showMoreBtn.remove();
-      showMoreBtn = null;
-    }
-    if (renderedCount < items.length) {
-      showMoreBtn = el("button", {
-        className: "load-more-row",
-        type: "button",
-        text: `显示更多（已显示 ${renderedCount} / ${items.length}）`,
-        on: { click: () => appendNextSlice() },
-      });
-      container.appendChild(showMoreBtn);
-    }
-  };
-  appendNextSlice();
-}
+const IMPORT_STATUS = {
+  new: "新增",
+  duplicate: "同内容 · 保留两份",
+  identical: "相同文件 · 自动跳过",
+  conflict: "已有不同版本",
+  "batch-conflict": "批内路径冲突",
+  blocked: "路径不可写",
+  ignored: "已忽略",
+};
 
 function renderStagedReview(batch) {
   const section = el("section", { className: "staged-section" });
-  section.appendChild(
-    el("div", { className: "staged-head" }, el("h2", { className: "section-title", text: `待导入文件 (${batch.items.length})` }), el("span", { className: "muted", text: batch.ignoredItems.length > 0 ? `已忽略 ${batch.ignoredItems.length} 项` : "" })),
-  );
-  if (batch.warnings.length > 0) section.appendChild(el("ul", { className: "warn-list" }, batch.warnings.map((w) => el("li", { text: w }))));
-
-  if (batch.items.length > 0) {
-    appendPagedStagedTable(section, batch.items, true);
-  } else {
-    section.appendChild(el("p", { className: "muted", text: "未识别到待导入文件，可在下方忽略列表中手动改回。" }));
-  }
-
-  if (batch.ignoredItems.length > 0) {
-    const details = el(
-      "details",
-      { className: "ignored-details" },
-      el("summary", { text: `查看已自动忽略的 ${batch.ignoredItems.length} 个构建/系统杂项` }),
-    );
-    let populated = false;
-    details.addEventListener("toggle", () => {
-      if (details.open && !populated) {
-        populated = true;
-        appendPagedStagedTable(details, batch.ignoredItems, false);
-      }
-    });
-    section.appendChild(details);
-  }
-
-  const targetSelect = el("select", { className: "select", on: { change: () => (state.stagedTargetPackId = targetSelect.value) } });
-  buildPackSelectOptions(targetSelect, state.stagedTargetPackId);
-  if (targetSelect.value && !state.stagedTargetPackId) state.stagedTargetPackId = targetSelect.value;
-
-  const commitBtn = el("button", {
-    className: "btn primary",
-    type: "button",
-    text: "确认导入",
-    disabled: !state.stagedTargetPackId,
-    on: {
-      click: async () => {
-        const packId = targetSelect.value;
-        if (!packId) return showToast("请先新建或选择目标库", "error");
-        const { kind, slug } = parsePackIdClient(packId);
-        const overrides = {};
-        for (const item of [...batch.items, ...batch.ignoredItems]) {
-          const eff = state.stagedOverrides[item.id];
-          if (eff) overrides[item.id] = { category: eff.category, ...(eff.category === "pdf" && eff.pdfSubtype ? { pdfSubtype: eff.pdfSubtype } : {}) };
-        }
-        commitBtn.disabled = true;
-        commitBtn.textContent = "导入中...";
-        try {
-          const res = await apiMutate("POST", `/api/ingest/batches/${encodeURIComponent(batch.batchId)}/commit`, { packKind: kind, packSlug: slug, ...(Object.keys(overrides).length > 0 ? { overrides } : {}) });
-          state.stagedBatch = null;
-          state.stagedOverrides = {};
-          invalidatePackCache(res.packId);
-          await refreshOverview();
-          showToast(`已导入 ${res.importedCount} 个文件到 ${res.packId}`, "success");
-          await openPackView(res.packId);
-        } catch (err) {
-          commitBtn.disabled = false;
-          commitBtn.textContent = "确认导入";
-          showToast(`导入失败：${err.message}`, "error");
-        }
-      },
-    },
-  });
-
-  const cancelBtn = btn("取消", async () => {
+  const endpoint = `/api/ingest/batches/${encodeURIComponent(batch.batchId)}`;
+  const all = [...batch.items, ...batch.ignoredItems];
+  const overrides = state.stagedOverrides;
+  const target = el("select", { className: "select", attrs: { "aria-label": "目标资料包" } });
+  buildPackSelectOptions(target, state.stagedTargetPackId);
+  state.stagedTargetPackId = target.value;
+  const status = el("div", { className: "import-summary", attrs: { role: "status" } });
+  const filters = el("div", { className: "segmented review-filters" });
+  const list = el("div", { className: "review-list" });
+  const commit = btn("确认导入", () => void submit(), "btn primary");
+  const retry = btn("重新检查", () => void refresh(), "btn sm");
+  const cancel = btn("取消", async () => {
     try {
-      await apiMutate("DELETE", `/api/ingest/batches/${encodeURIComponent(batch.batchId)}`);
+      await apiMutate("DELETE", endpoint);
+      if (state.stagedBatch !== batch) return;
       state.stagedBatch = null;
       state.stagedOverrides = {};
       renderAll();
-    } catch (err) {
-      showToast(err.message, "error");
-    }
+    } catch (err) { showToast(err.message, "error"); }
   }, "btn ghost");
 
-  section.appendChild(
-    el("div", { className: "commit-bar" }, el("div", { className: "commit-target" }, targetSelect, btn("+ 新建目标包", () => openCreatePackModal("any", (id) => { state.stagedTargetPackId = id; renderAll(); }), "btn ghost sm")), el("div", { className: "form-row" }, cancelBtn, commitBtn)),
+  let revision = 0;
+  let preview = null;
+  let rows = new Map();
+  let filter = "active";
+  let visible = STAGED_PAGE_SIZE;
+  const approved = new Set();
+  const effective = item => overrides[item.id] || { category: item.category };
+  const payload = () => {
+    const { kind, slug } = parsePackIdClient(target.value);
+    return { packKind: kind, packSlug: slug, overrides };
+  };
+  const ignored = item => effective(item).category === "ignore";
+  const needsReview = item => rows.get(item.id)?.action === "review" && !approved.has(item.id);
+  const duplicate = item => ["duplicate", "identical"].includes(rows.get(item.id)?.status);
+
+  function edit(item, patch) {
+    overrides[item.id] = { ...effective(item), ...patch };
+    void refresh();
+  }
+
+  function rename(item) {
+    const input = el("input", {
+      className: "input mono", value: effective(item).relPath ?? item.relPath,
+      attrs: { "aria-label": "新相对路径" },
+    });
+    const save = () => {
+      const relPath = input.value.trim().replace(/\\/g, "/");
+      if (!relPath || /^\/|^[a-z]:/i.test(relPath) || relPath.split("/").includes("..") || relPath.endsWith("/")) {
+        return showToast("请输入分类目录内的文件相对路径", "error");
+      }
+      closeModal();
+      edit(item, { relPath });
+    };
+    input.addEventListener("keydown", e => { if (e.key === "Enter") save(); });
+    showModal("修改导入路径", el("div", {},
+      field("新相对路径", input),
+      el("p", { className: "muted", text: "可用 / 创建子目录。只更改本次导入的目标路径，原文件保持不变。" }),
+    ), [btn("取消", closeModal, "btn ghost"), btn("应用路径", save, "btn primary")]);
+    input.focus();
+    input.select();
+  }
+
+  function renderRow(item) {
+    const eff = effective(item);
+    const row = rows.get(item.id);
+    const name = el("div", { className: "review-path", text: row?.target || eff.relPath || item.relPath });
+    const source = item.sourceName !== item.relPath && !/^([a-z]:|\/|\\)/i.test(item.sourceName)
+      ? `${item.sourceName} · ${item.relPath}` : item.relPath;
+    const meta = [source, formatBytes(item.sizeBytes), item.peripheral].filter(Boolean).join(" · ");
+    const details = el("td", {}, name, el("div", { className: "review-meta", text: meta, title: item.reason }));
+    if (row?.comparison) {
+      const { incoming, existing, existingBytes } = row.comparison;
+      details.appendChild(el("div", { className: "review-meta", title: "SHA-256 前 12 位",
+        text: `新文件 ${incoming} · 原文件 ${existing}（${formatBytes(existingBytes)}）` }));
+    }
+    const category = makeSelect(Object.entries(CATEGORY_LABELS), eff.category, val => {
+      edit(item, { category: val, pdfSubtype: undefined });
+    }, "select select-compact");
+    category.setAttribute("aria-label", `分类 ${item.relPath}`);
+    const subtype = eff.category === "pdf" ? makeSelect(Object.entries(PDF_SUBTYPE_LABELS),
+      eff.pdfSubtype || item.pdfSubtype || "general", val => edit(item, { pdfSubtype: val }), "select select-compact") : null;
+    const result = el("div", { className: "review-result" });
+    if (row) {
+      result.appendChild(el("strong", {
+        className: needsReview(item) ? "review-conflict" : approved.has(item.id) ? "review-replace" : "",
+        text: approved.has(item.id) ? "将替换原文件" : IMPORT_STATUS[row.status],
+      }));
+      if (row.status === "duplicate") result.appendChild(el("div", { className: "review-meta", text: `与 ${row.duplicateOf} 相同` }));
+    }
+    const actions = el("div", { className: "review-actions" });
+    if (!ignored(item)) {
+      if (row?.status === "conflict") {
+        const selected = approved.has(item.id);
+        actions.appendChild(btn(selected ? "撤销替换" : "替换", () => {
+          if (selected) approved.delete(item.id);
+          else approved.add(item.id);
+          render();
+        }, selected ? "btn sm" : "btn sm danger"));
+      }
+      actions.append(btn("改名", () => rename(item), "btn sm"),
+        btn("跳过", () => edit(item, { category: "ignore" }), "btn sm ghost"));
+    } else if (item.category !== "ignore") {
+      actions.appendChild(btn("恢复", () => edit(item, { category: item.category }), "btn sm"));
+    } else {
+      actions.appendChild(el("span", { className: "review-meta", text: "更改分类可导入" }));
+    }
+    return el("tr", {},
+      details,
+      el("td", {}, el("div", { className: "review-category" }, category, subtype)),
+      el("td", {}, result), el("td", {}, actions));
+  }
+
+  function render() {
+    const groups = {
+      active: all.filter(item => !ignored(item)),
+      conflicts: all.filter(item => rows.get(item.id)?.action === "review"),
+      duplicates: all.filter(duplicate),
+      ignored: all.filter(ignored),
+    };
+    const pending = groups.conflicts.filter(needsReview).length;
+    const writes = all.filter(item => rows.get(item.id)?.action === "write").length;
+    const skipped = all.length - writes - groups.conflicts.length;
+    if (preview) {
+      status.textContent = `新增 ${writes}  ·  替换 ${approved.size}  ·  跳过 ${skipped}  ·  待处理 ${pending}`;
+      status.classList.toggle("review-conflict", pending > 0);
+    }
+    commit.disabled = !preview || pending > 0 || !groups.active.length;
+    commit.textContent = approved.size ? `确认导入并替换 ${approved.size} 项` : "确认导入";
+    if (!groups[filter].length && groups.active.length) filter = "active";
+    if (!groups.active.length && groups.ignored.length) filter = "ignored";
+    clearNode(filters);
+    for (const [id, label] of Object.entries({ active: "待导入", conflicts: "冲突", duplicates: "重复", ignored: "忽略" })) {
+      const tab = btn(`${label} ${groups[id].length}`, () => {
+        filter = id;
+        visible = STAGED_PAGE_SIZE;
+        render();
+      }, `seg-btn${filter === id ? " active" : ""}`);
+      tab.disabled = !groups[id].length;
+      filters.appendChild(tab);
+    }
+    clearNode(list);
+    const items = groups[filter];
+    if (!items.length) return;
+    const body = el("tbody");
+    list.appendChild(el("table", { className: "review-table" },
+      el("thead", {}, el("tr", {}, ["目标路径 / 来源", "分类", "检查结果", "操作"].map(text => el("th", { text })))),
+      body));
+    let count = 0;
+    const more = btn("", () => { visible += STAGED_PAGE_SIZE; appendRows(); }, "load-more-row");
+    function appendRows() {
+      const fragment = document.createDocumentFragment();
+      while (count < Math.min(visible, items.length)) fragment.appendChild(renderRow(items[count++]));
+      body.appendChild(fragment);
+      more.textContent = `显示更多（已显示 ${count} / ${items.length}）`;
+      more.hidden = count >= items.length;
+    }
+    list.appendChild(more);
+    appendRows();
+  }
+
+  async function refresh() {
+    const seq = ++revision;
+    state.stagedTargetPackId = target.value;
+    if (approved.size) showToast("预览已更新，请重新确认替换项");
+    approved.clear();
+    preview = null;
+    rows.clear();
+    commit.disabled = true;
+    status.classList.remove("review-conflict");
+    status.textContent = target.value ? "正在比对路径和文件内容…" : "请先选择或新建目标资料包";
+    retry.disabled = true;
+    list.inert = filters.inert = true;
+    try {
+      if (target.value) {
+        const data = await apiMutate("POST", endpoint + "/preview", payload());
+        if (seq !== revision) return;
+        preview = data;
+        rows = new Map(data.items.map(row => [row.id, row]));
+      }
+    } catch (err) {
+      if (seq !== revision) return;
+      status.textContent = `检查失败，请修正后重试。${err.message}`;
+      status.classList.add("review-conflict");
+    } finally {
+      if (seq === revision) {
+        list.inert = filters.inert = false;
+        retry.disabled = !target.value;
+        render();
+      }
+    }
+  }
+
+  async function submit() {
+    if (!preview || commit.disabled) return;
+    const body = payload();
+    body.previewId = preview.previewId;
+    body.overrides = { ...overrides };
+    for (const item of all) {
+      if (approved.has(item.id)) body.overrides[item.id] = { ...effective(item), replace: true };
+    }
+    section.inert = true;
+    commit.disabled = true;
+    commit.textContent = "导入中…";
+    try {
+      const result = await apiMutate("POST", endpoint + "/commit", body);
+      invalidatePackCache(result.packId);
+      if (state.stagedBatch !== batch) return;
+      state.stagedBatch = null;
+      state.stagedOverrides = {};
+      showToast(`已导入 ${result.importedCount} 项，跳过 ${result.skippedCount} 项`, "success");
+      if (result.indexResult.warnings.length) showToast(result.indexResult.warnings.join(" · "), "error");
+      await refreshOverview();
+      await openPackView(result.packId);
+    } catch (err) {
+      if (state.stagedBatch !== batch) return showToast(err.message, "error");
+      section.inert = false;
+      showToast(err.status === 409 ? "文件已变化，已撤销替换选择，请重新核对" : `导入失败：${err.message}`, "error");
+      approved.clear();
+      await refresh();
+    }
+  }
+
+  target.addEventListener("change", () => void refresh());
+  section.append(
+    el("div", { className: "staged-head" }, el("h2", { className: "section-title", text: "导入预览" }),
+      el("div", { className: "commit-target" }, target, btn("+ 新建目标包", () => openCreatePackModal("any", id => {
+        state.stagedTargetPackId = id;
+        renderAll();
+      }), "btn ghost sm"))),
+    el("div", { className: "review-toolbar" }, filters, status, retry),
   );
+  if (batch.warnings.length) section.appendChild(el("ul", { className: "warn-list" }, batch.warnings.map(text => el("li", { text }))));
+  section.append(list, el("div", { className: "commit-bar" },
+    el("div", { className: "review-meta", text: "同路径同内容自动跳过。不同路径保留副本，避免破坏 SDK 引用。" }),
+    el("div", { className: "form-row" }, cancel, commit)));
+  void refresh();
   return section;
 }
 
