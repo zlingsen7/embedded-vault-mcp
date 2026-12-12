@@ -401,7 +401,11 @@ export class QueryService {
     const project = opts?.project?.trim() || undefined;
     const workspaceDir = opts?.workspaceDir?.trim() || undefined;
 
-    const baseScope = this.vault.resolveScope(this.defaultScope);
+    const pinned = this.defaultScope;
+    if (!pinned?.packId && !pinned?.project && !pinned?.workspaceDir) {
+      return this.vault.resolveScope({ packId, project, workspaceDir });
+    }
+    const baseScope = this.vault.resolveScope(pinned);
 
     if (!packId && !project && !workspaceDir) {
       return baseScope;
@@ -524,7 +528,7 @@ export class QueryService {
     const indexVersion = this.db.getChangeVersion();
     let related;
     try {
-      if (scope.allowedPackIds.some(id => this.db.missingRefFiles(id).size)) return unavailable();
+      if (scope.allowedPackIds.some(id => this.db.missingRefFiles(id, indexVersion).size)) return unavailable();
       related = this.db.queryCache.compute(["related-v2", scope, opts.metadata, opts.query, opts.peripheral, opts.register, opts.depth],
         () => collectRelated(this.db, { packIds: scope.allowedPackIds, metadata: opts.metadata }, opts),
         value => value.links.length > 0);
@@ -533,9 +537,13 @@ export class QueryService {
       throw err;
     }
     const request = related.manual;
-    if (request && limit > 1) {
-      const result = await this.lookupManual({ ...opts, query: undefined, peripheral: request.peripheral,
-        register: request.register, limit: 1 }, signal, request.packIds);
+    const pdfs = request && limit > 1 ? this.db.listAssets({
+      packIds: scope.allowedPackIds.filter(id => request.packIds.includes(id)),
+      category: "pdf", metadata: opts.metadata,
+    }) : [];
+    if (request && pdfs.length) {
+      const result = await this.lookupScopedManual(scope, pdfs, { ...opts, query: undefined, peripheral: request.peripheral,
+        register: request.register, limit: 1 }, signal);
       const latest = this.resolveCallScope(opts);
       if (indexVersion !== this.db.getChangeVersion() ||
           JSON.stringify(latest.allowedPackIds) !== JSON.stringify(scope.allowedPackIds)) {
@@ -605,16 +613,28 @@ export class QueryService {
     }
   }
 
-  async lookupManual(opts: FilteredScope & ManualRequest, signal?: AbortSignal, restrict?: PackId[]): Promise<QueryResult> {
-    const scope = this.resolveCallScope(opts);
-    const packIds = scope.allowedPackIds.filter(id => !restrict || restrict.includes(id));
+  private packNames(packIds: PackId[]) {
     const manifest = this.vault.readManifest();
-    const names = new Map(packIds.map(id => {
+    return new Map(packIds.map(id => {
       const { kind, slug } = parsePackId(id);
       const entries = kind === "chip" ? manifest.chips : kind === "component" ? manifest.components : manifest.projects;
       return [id, entries[slug]?.name ?? ""];
     }));
+  }
+
+  async lookupManual(opts: FilteredScope & ManualRequest, signal?: AbortSignal, restrict?: PackId[]): Promise<QueryResult> {
+    const scope = this.resolveCallScope(opts);
+    const packIds = restrict ? scope.allowedPackIds.filter(id => restrict.includes(id)) : scope.allowedPackIds;
     const pdfs = this.db.listAssets({ packIds, category: "pdf", metadata: opts.metadata });
+    return this.lookupScopedManual(scope, pdfs, opts, signal);
+  }
+
+  private async lookupScopedManual(
+    scope: ResolvedScope, pdfs: AssetRecord[], opts: FilteredScope & ManualRequest, signal?: AbortSignal,
+  ): Promise<QueryResult> {
+    if (!pdfs.length) return this.buildResult("当前范围内没有匹配的 PDF 手册。", OVERVIEW_CHAR_BUDGET, scope, 0);
+    const packIds = [...new Set(pdfs.map(asset => asset.packId))];
+    const names = this.packNames(packIds);
     const labels = new Map(this.db.listConfirmed(packIds, "pdf").map(r => [r.id, r.values]));
     const hints = manualHints(opts);
     const ranked = rankManuals(pdfs, labels, names, hints);
@@ -679,14 +699,9 @@ export class QueryService {
   getPlatformOverview(opts?: GetPlatformOverviewOptions): QueryResult {
     const scope = this.resolveCallScope(opts);
     const pdfQuery = opts?.pdfQuery?.trim();
-    const manifest = this.vault.readManifest();
+    const names = pdfQuery ? new Map<PackId, string>() : this.packNames(scope.allowedPackIds);
     const key = pdfQuery ? "" : JSON.stringify([
-      this.db.getChangeVersion(), scope, opts?.metadata,
-      scope.allowedPackIds.map(id => {
-        const { kind, slug } = parsePackId(id);
-        const entries = kind === "chip" ? manifest.chips : kind === "component" ? manifest.components : manifest.projects;
-        return entries[slug]?.name;
-      }),
+      this.db.getChangeVersion(), scope, opts?.metadata, [...names.values()],
     ]);
     if (key && this.lastOverview?.key === key) return structuredClone(this.lastOverview.value);
     const pdfAssets = this.db.listAssets({
@@ -711,19 +726,9 @@ export class QueryService {
     const sharedLabels: string[] = [];
     for (const packId of scope.allowedPackIds) {
       if (opts?.metadata && !stats.packs[packId]) continue;
-      const colonIdx = packId.indexOf(":");
-      const kind = packId.slice(0, colonIdx);
-      const slug = packId.slice(colonIdx + 1);
-      if (kind === "project") {
-        const name = manifest.projects[slug]?.name;
-        privateLabels.push(name ? `${packId} (${name})` : packId);
-      } else if (kind === "chip") {
-        const name = manifest.chips[slug]?.name;
-        sharedLabels.push(name ? `${packId} (${name})` : packId);
-      } else {
-        const name = manifest.components[slug]?.name;
-        sharedLabels.push(name ? `${packId} (${name})` : packId);
-      }
+      const name = names.get(packId);
+      const labels = isPrivatePack(packId) ? privateLabels : sharedLabels;
+      labels.push(name ? `${packId} (${name})` : packId);
     }
 
     const lines: string[] = [];
@@ -1105,7 +1110,7 @@ export class QueryService {
         `Cannot read binary PDF "${asset.packId}:${asset.relPath}" as source; pass "${asset.absPath}" to pdf-mcp.`,
       );
     }
-    if (!fs.existsSync(asset.absPath) || !fs.statSync(asset.absPath).isFile()) {
+    if (!fs.statSync(asset.absPath, { throwIfNoEntry: false })?.isFile()) {
       throw new Error(`Source file missing on disk for "${asset.packId}:${asset.relPath}"`);
     }
 
@@ -1274,14 +1279,10 @@ export class QueryService {
         }
         continue;
       }
-      if (!fs.existsSync(asset.absPath)) {
-        continue;
-      }
-      const stat = fs.statSync(asset.absPath);
-      if (!stat.isFile() || stat.size > MAX_CODE_SEARCH_FILE_BYTES) {
-        if (stat.isFile() && stat.size > MAX_CODE_SEARCH_FILE_BYTES) {
-          skippedLarge += 1;
-        }
+      const stat = fs.statSync(asset.absPath, { throwIfNoEntry: false });
+      if (!stat?.isFile()) continue;
+      if (stat.size > MAX_CODE_SEARCH_FILE_BYTES) {
+        skippedLarge += 1;
         continue;
       }
 
@@ -1530,88 +1531,32 @@ export class QueryService {
     const firstColon = trimmed.indexOf(":");
     const secondColon = firstColon > 0 ? trimmed.indexOf(":", firstColon + 1) : -1;
 
-    if (secondColon > firstColon + 1) {
-      const rawPackId = trimmed.slice(0, secondColon);
-      const packId = PackIdSchema.parse(rawPackId);
-
-      if (!scope.allowedPackIds.includes(packId)) {
-        throw new Error(
-          `Access denied: pack "${packId}" is outside active scope (${scope.mode})`,
-        );
-      }
-
-      const rawRest = trimmed.slice(secondColon + 1);
-      const cleanRest = normalizeRelPathCandidate(rawRest);
-      const exactAsset = this.db.getAssetByPath(packId, cleanRest);
-      if (exactAsset) {
-        return { asset: exactAsset };
-      }
-
-      const lineRangeMatch = cleanRest.match(/^(.+?):(\d+)(?:-(\d+))?$/);
-      if (lineRangeMatch && lineRangeMatch[1] && lineRangeMatch[2]) {
-        const pathPart = normalizeRelPathCandidate(lineRangeMatch[1]);
-        const asset = this.db.getAssetByPath(packId, pathPart);
-        if (asset) {
-          const startLine = Number.parseInt(lineRangeMatch[2], 10);
-          const endLine = lineRangeMatch[3] ? Number.parseInt(lineRangeMatch[3], 10) : undefined;
-          return { asset, startLine, endLine };
-        }
-      }
-
-      throw new Error(`Asset "${cleanRest}" not found in "${packId}"`);
+    const packId = secondColon > firstColon + 1 ? PackIdSchema.parse(trimmed.slice(0, secondColon)) : undefined;
+    if (packId && !scope.allowedPackIds.includes(packId)) {
+      throw new Error(`Access denied: pack "${packId}" is outside active scope (${scope.mode})`);
     }
 
-    const findExactInScope = (candidateRel: string): AssetRecord | null => {
-      const hits: AssetRecord[] = [];
-      for (const allowedPackId of scope.allowedPackIds) {
-        const hit = this.db.getAssetByPath(allowedPackId, candidateRel);
-        if (hit) {
-          hits.push(hit);
-        }
-      }
-      if (hits.length === 1 && hits[0]) {
-        return hits[0];
-      }
+    const find = (rel: string, suffix = false) => {
+      if (packId) return this.db.getAssetByPath(packId, rel);
+      const hits = this.db.findSourceAssets(scope.allowedPackIds, rel, suffix);
       if (hits.length > 1) {
-        const refs = hits.map((a) => `${a.packId}:${a.relPath}`).join(", ");
-        throw new Error(`Ambiguous source ref "${rawRef}": matches ${refs}`);
+        const refs = hits.slice(0, 3).map(a => `${a.packId}:${a.relPath}`).join(", ");
+        throw new Error(`Ambiguous source ref "${rawRef}": matches ${refs}${hits.length > 3 ? ", ..." : ""}`);
       }
-      return null;
+      return hits[0];
     };
 
-    const cleanRel = normalizeRelPathCandidate(trimmed);
-    const exactMatch = findExactInScope(cleanRel);
-    if (exactMatch) {
-      return { asset: exactMatch };
-    }
+    const clean = normalizeRelPathCandidate(packId ? trimmed.slice(secondColon + 1) : trimmed);
+    const exact = find(clean);
+    if (exact) return { asset: exact };
 
-    const lineRangeMatch = cleanRel.match(/^(.+?):(\d+)(?:-(\d+))?$/);
-    const pathCandidate = lineRangeMatch?.[1] ? normalizeRelPathCandidate(lineRangeMatch[1]) : cleanRel;
-    const parsedStart = lineRangeMatch?.[2] ? Number.parseInt(lineRangeMatch[2], 10) : undefined;
-    const parsedEnd = lineRangeMatch?.[3] ? Number.parseInt(lineRangeMatch[3], 10) : undefined;
-
-    if (pathCandidate !== cleanRel) {
-      const rangeMatch = findExactInScope(pathCandidate);
-      if (rangeMatch) {
-        return { asset: rangeMatch, startLine: parsedStart, endLine: parsedEnd };
-      }
+    const range = clean.match(/^(.+?):(\d+)(?:-(\d+))?$/);
+    const rel = range ? normalizeRelPathCandidate(range[1]) : clean;
+    const asset = (range && find(rel)) || (!packId && find(rel, true));
+    if (asset) {
+      return { asset, startLine: range ? Number(range[2]) : undefined, endLine: range?.[3] ? Number(range[3]) : undefined };
     }
-
-    const scopedAssets = this.db.listAssets({ packIds: scope.allowedPackIds });
-    const suffixMatches = scopedAssets.filter(
-      (a) => a.relPath === pathCandidate || a.relPath.endsWith(`/${pathCandidate}`),
-    );
-    if (suffixMatches.length === 1 && suffixMatches[0]) {
-      return {
-        asset: suffixMatches[0],
-        ...(pathCandidate !== cleanRel ? { startLine: parsedStart, endLine: parsedEnd } : {}),
-      };
-    }
-    if (suffixMatches.length > 1) {
-      const refs = suffixMatches.map((a) => `${a.packId}:${a.relPath}`).join(", ");
-      throw new Error(`Ambiguous source ref "${rawRef}": matches ${refs}`);
-    }
-
+    if (packId) throw new Error(`Asset "${clean}" not found in "${packId}"`);
     throw new Error(`Source ref "${rawRef}" not found in active scope (${scope.mode})`);
   }
 }

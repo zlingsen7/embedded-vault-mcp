@@ -792,6 +792,16 @@ export class VaultDb {
     });
   }
 
+  findSourceAssets(packIds: PackId[], relPath: string, suffix = false): AssetRecord[] {
+    const filter = packFilterClause("pack_id", packIds);
+    if (!filter) return [];
+    // Match a complete path segment, with literal case, underscores and percent signs.
+    const pathTest = suffix ? "substr(rel_path, -length(?)) = ?" : "rel_path = ?";
+    const params = suffix ? ["/" + relPath, "/" + relPath] : [relPath];
+    return this.prepare(`SELECT * FROM assets WHERE ${filter.clause} AND ${pathTest}
+      ORDER BY pack_id, rel_path LIMIT 4`).all(...filter.params, ...params).map(decodeAssetRow);
+  }
+
   listAssets(opts?: { packIds?: string[]; metadata?: MetadataFilter; category?: AssetCategory }): AssetRecord[] {
     const filter = packFilterClause("pack_id", opts?.packIds, opts?.metadata, "asset");
     if (!filter) {
@@ -935,10 +945,10 @@ export class VaultDb {
   }
 
   // Files with no references still get a marker, so an incremental index only backfills once.
-  missingRefFiles(packId: PackId): Set<number> {
+  missingRefFiles(packId: PackId, committedVersion?: string): Set<number> {
     // A transaction can roll back. Only remember committed completeness, never pending file IDs.
     if (!this.inTransaction) {
-      const version = this.getChangeVersion();
+      const version = committedVersion ?? this.getChangeVersion();
       if (version !== this.refVersion) {
         this.completeRefPacks.clear();
         this.refVersion = version;

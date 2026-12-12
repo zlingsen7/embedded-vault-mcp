@@ -47,6 +47,19 @@ afterEach(() => {
   fs.rmSync(vault.vaultDir, { recursive: true, force: true });
 });
 
+it("resolves partial source paths in SQL without loading the vault or crossing scope", () => {
+  const listing = vi.spyOn(db, "listAssets");
+  const short = qs.readSource({ ref: "spi.c:2-2" });
+  expect(short.text).toContain("SPI1->CR1");
+  expect(short.text).not.toContain("SPI2->CR1");
+  expect(short.text).toBe(qs.readSource({ ref: "chip:f407:sdk/spi.c:2-2" }).text);
+  expect(() => qs.readSource({ ref: "s_i.c" })).toThrow(/not found/);
+  expect(() => qs.readSource({ ref: "SPI.c" })).toThrow(/not found/);
+  expect(() => qs.readSource({ ref: "chip:f407:spi.c" })).toThrow(/not found/);
+  expect(() => new QueryService(vault, db).readSource({ ref: "spi.c" })).toThrow(/ambiguous/i);
+  expect(listing).not.toHaveBeenCalled();
+});
+
 it("links the 13th driver call to its definition and SVD, with exact readable lines", async () => {
   const result = await ask({ query: fn });
   expect(result.text).toContain("函数定义");

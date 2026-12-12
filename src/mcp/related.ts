@@ -2,6 +2,8 @@ import { detectPeripheral } from "../ingest/classifier.js";
 import type { RefScope, RelatedEntity, SourceRef, VaultDb } from "../storage/db.js";
 import type { ManualRequest } from "./manual.js";
 
+const compareRefs = new Intl.Collator("en", { numeric: true }).compare;
+
 type Origin = RelatedEntity | SourceRef;
 export interface Link {
   reason: string;
@@ -248,7 +250,7 @@ export function collectRelated(db: VaultDb, scope: RefScope, opts: ManualRequest
       for (const svd of db.relatedEntities(localScope, "register", register, peripheral)) add(svd, 2, describe(svd));
     }
   }
-  const ordered = links.sort((a, b) => a.rank - b.rank || a.ref.localeCompare(b.ref, "en", { numeric: true })
+  const ordered = links.sort((a, b) => a.rank - b.rank || compareRefs(a.ref, b.ref)
     || a.reason.localeCompare(b.reason));
   const unique = new Map<string, Link>();
   for (const link of ordered) unique.set(link.ref + "\n" + link.reason, link);

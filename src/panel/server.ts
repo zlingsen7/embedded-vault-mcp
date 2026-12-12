@@ -683,6 +683,17 @@ export function createPanelServer(opts: PanelServerOptions): PanelServerHandle {
     return entry;
   };
 
+  function projectConfig(slug: string) {
+    const project = vault.readManifest().projects[slug];
+    if (!project) throw new HttpError(404, `Project "${slug}" not found`);
+    return {
+      ...buildMcpClientConfig(vault.vaultDir, ["--project", slug]),
+      workspaceYaml: YAML.stringify(buildWorkspaceLinkConfig(project)),
+      vaultDir: vault.vaultDir,
+      binPath: RESOLVED_MCP_BIN,
+    };
+  }
+
   const routes: readonly RouteDef[] = [
     compileRoute("GET", "/api/overview", async ({ req, res }) => {
       const schemaTokenEstimate = await getSchemaTokenEstimate(vault, db);
@@ -711,24 +722,9 @@ export function createPanelServer(opts: PanelServerOptions): PanelServerHandle {
     compileRoute("GET", "/api/config", ({ res, url }) => {
       const projectParam = url.searchParams.get("project")?.trim() || undefined;
       const packIdParam = url.searchParams.get("packId")?.trim() || undefined;
-      const manifest = vault.readManifest();
-
       if (projectParam) {
         const slug = PackSlugSchema.parse(projectParam);
-        const project = manifest.projects[slug];
-        if (!project) {
-          throw new HttpError(404, `Project "${slug}" not found`);
-        }
-        const cfg = buildMcpClientConfig(vault.vaultDir, ["--project", slug]);
-        const workspaceYaml = YAML.stringify(buildWorkspaceLinkConfig(project));
-        sendJson(res, 200, {
-          ...cfg,
-          workspaceYaml,
-          scope: "project",
-          project: slug,
-          vaultDir: vault.vaultDir,
-          binPath: RESOLVED_MCP_BIN,
-        });
+        sendJson(res, 200, { ...projectConfig(slug), scope: "project", project: slug });
         return;
       }
 
@@ -832,20 +828,7 @@ export function createPanelServer(opts: PanelServerOptions): PanelServerHandle {
     }),
 
     compileRoute("GET", "/api/projects/:slug/config", ({ res, params }) => {
-      const slug = PackSlugSchema.parse(params.slug);
-      const manifest = vault.readManifest();
-      const project = manifest.projects[slug];
-      if (!project) {
-        throw new HttpError(404, `Project "${slug}" not found`);
-      }
-      const cfg = buildMcpClientConfig(vault.vaultDir, ["--project", slug]);
-      const workspaceYaml = YAML.stringify(buildWorkspaceLinkConfig(project));
-      sendJson(res, 200, {
-        ...cfg,
-        workspaceYaml,
-        vaultDir: vault.vaultDir,
-        binPath: RESOLVED_MCP_BIN,
-      });
+      sendJson(res, 200, projectConfig(PackSlugSchema.parse(params.slug)));
     }),
 
     compileRoute("GET", "/api/export", ({ res, url }) => {

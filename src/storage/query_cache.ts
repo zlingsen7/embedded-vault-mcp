@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { DatabaseSync } from "node:sqlite";
+import { DatabaseSync, type StatementSync } from "node:sqlite";
 
 const digest = (text: string) => createHash("sha256").update(text).digest("hex");
 const ttlMs = 24 * 60 * 60 * 1000;
@@ -7,12 +7,13 @@ const ttlMs = 24 * 60 * 60 * 1000;
 // Separate from vault.db so read-only queries never contend with an ongoing index transaction.
 export class QueryCache {
   private connection?: DatabaseSync;
+  private statements?: { read: StatementSync; put: StatementSync; prune: StatementSync };
   private disabled = false;
   constructor(private readonly file: string, private readonly generation: () => string | undefined) {}
 
   private open() {
     if (this.disabled) return;
-    if (this.connection) return this.connection;
+    if (this.statements) return this.statements;
     try {
       const db = this.connection = new DatabaseSync(this.file);
       db.exec(`PRAGMA busy_timeout=0;
@@ -20,8 +21,16 @@ export class QueryCache {
         PRAGMA synchronous=NORMAL;
         CREATE TABLE IF NOT EXISTS hits (
           key TEXT PRIMARY KEY, created INTEGER NOT NULL, value TEXT NOT NULL, checksum TEXT NOT NULL
-        )`);
-      return db;
+        );
+        CREATE INDEX IF NOT EXISTS hits_by_time ON hits(created)`);
+      this.statements = {
+        read: db.prepare("SELECT value, checksum FROM hits WHERE key=? AND created>?"),
+        put: db.prepare("INSERT OR REPLACE INTO hits VALUES (?,?,?,?)"),
+        prune: db.prepare(`DELETE FROM hits WHERE created <= ? OR rowid IN (
+          SELECT rowid FROM hits ORDER BY created DESC, rowid DESC LIMIT -1 OFFSET 256
+        )`),
+      };
+      return this.statements;
     } catch {
       this.close();
       this.disabled = true;
@@ -29,6 +38,7 @@ export class QueryCache {
   }
 
   close() {
+    this.statements = undefined;
     this.connection?.close();
     this.connection = undefined;
   }
@@ -46,7 +56,7 @@ export class QueryCache {
   read<T>(key?: string): T | undefined {
     if (!key) return;
     try {
-      const row = this.open()?.prepare("SELECT value, checksum FROM hits WHERE key=? AND created>?").get(key, Date.now()-ttlMs);
+      const row = this.open()?.read.get(key, Date.now() - ttlMs);
       if (row && typeof row.value === "string" && row.checksum === digest(key + row.value)) {
         return JSON.parse(row.value) as T;
       }
@@ -58,13 +68,11 @@ export class QueryCache {
     try {
       const value = JSON.stringify(result);
       if (Buffer.byteLength(value) > 65536) return;
-      const db = this.open();
-      if (!db) return;
+      const statements = this.open();
+      if (!statements) return;
       const now = Date.now();
-      db.prepare("INSERT OR REPLACE INTO hits VALUES (?,?,?,?)").run(key, now, value, digest(key + value));
-      db.prepare(`DELETE FROM hits WHERE created <= ? OR rowid IN (
-        SELECT rowid FROM hits ORDER BY created DESC, rowid DESC LIMIT -1 OFFSET 256
-      )`).run(now - ttlMs);
+      statements.put.run(key, now, value, digest(key + value));
+      statements.prune.run(now - ttlMs);
     } catch { /* Optional cache. The primary index remains authoritative. */ }
   }
 
