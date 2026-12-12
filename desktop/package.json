@@ -1,0 +1,15 @@
+{
+  "name": "embedded-vault-desktop",
+  "version": "0.1.0",
+  "private": true,
+  "description": "macOS desktop application wrapper for Embedded Vault MCP",
+  "main": "main.cjs",
+  "scripts": {
+    "start": "electron .",
+    "package": "node package-app.mjs"
+  },
+  "devDependencies": {
+    "@electron/packager": "^18.4.4",
+    "electron": "^36.2.1"
+  }
+}
