@@ -74,15 +74,15 @@ try {
   const args = {action:"related",peripheral:"SPI1",register:"CR1"};
   await check("related",args,"SPI/main.c");
   panel = await startPanelServer({vault,port:0});
-  const post = async () => {
+  const post = async (params = args) => {
     const result = await fetch(panel.url+"/api/query",{method:"POST", headers:{"content-type":"application/json"},
-      body:JSON.stringify({tool:"vault_query",params:{...args,project:"demo"}})});
+      body:JSON.stringify({tool:"vault_query",params:{...params,project:"demo"}})});
     assert.equal(result.status,200);
     const data = await result.json();
-    assert.match(data.text,/SPI\/main.c/);
+    if (params === args) assert.match(data.text,/SPI\/main.c/);
     return data.text;
   };
-  await timed("panel-related",post,15);
+  await timed("panel-related",() => post(),15);
   if (live) {
     fs.copyFileSync(new URL("../tests/fixtures/manuals/RM9001_RevA.pdf",import.meta.url),path.join(dir("pdf"),"RM9001_RevA.pdf"));
     indexer.indexAll();
@@ -94,6 +94,12 @@ try {
       expected ??= text;
       assert.equal(text,expected);
     },5);
+    await timed("panel-other-terms", async i => {
+      const query = ["serial","interface","fictional","device"][i];
+      const text = await post({action:"manual",query,limit:1});
+      assert.match(text,/PDF 第 2 页/);
+      assert.ok(text.includes("命中 "+query),text);
+    },3);
   }
 } finally {
   await panel?.close();

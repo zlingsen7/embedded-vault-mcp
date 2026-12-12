@@ -32,6 +32,7 @@ import {
 import { estimateTokens } from "../mcp/anti_bloat.js";
 import { ConfirmationSchema } from "../vault/confirmed.js";
 import { QueryResult, QueryService } from "../mcp/query_service.js";
+import { LocalPdfSessions } from "../mcp/pdf_bridge.js";
 import {
   MCP_SERVER_INSTRUCTIONS,
   VAULT_TOOL_SCHEMAS,
@@ -642,7 +643,8 @@ export function createPanelServer(opts: PanelServerOptions): PanelServerHandle {
   const publicDir = path.resolve(opts.publicDir ?? DEFAULT_PUBLIC_DIR);
   const indexer = new VaultIndexer(vault, db);
   const ingestion = new IngestionManager(vault, db);
-  const queryService = new QueryService(vault, db);
+  const pdf = new LocalPdfSessions();
+  const queryService = new QueryService(vault, db, undefined, pdf);
   const staticCache = new Map<string, StaticAssetCacheEntry>();
   const apiResponseCache = new Map<string, ApiResponseCacheEntry>();
 
@@ -1172,8 +1174,8 @@ export function createPanelServer(opts: PanelServerOptions): PanelServerHandle {
     }
   });
 
-  const close = (): Promise<void> =>
-    new Promise<void>((resolve, reject) => {
+  const close = async (): Promise<void> => {
+    await Promise.all([pdf.close(), new Promise<void>((resolve, reject) => {
       if (!server.listening) {
         resolve();
         return;
@@ -1186,7 +1188,8 @@ export function createPanelServer(opts: PanelServerOptions): PanelServerHandle {
         resolve();
       });
       server.closeAllConnections?.();
-    });
+    })]);
+  };
 
   return { server, close };
 }

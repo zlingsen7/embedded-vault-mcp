@@ -21,7 +21,7 @@ import type { MetadataFilter } from "../vault/confirmed.js";
 import { resolveSafePath, VaultManager } from "../vault/layout.js";
 import { sha256File } from "../indexers/indexer.js";
 import { manualHints, ManualRequest, rankManuals } from "./manual.js";
-import { localPdfCommand, locatePages, type PageFinding, type PdfSession } from "./pdf_bridge.js";
+import { localPdfCommand, locatePages, type LocalPdfSessions, type PageFinding, type PdfSession } from "./pdf_bridge.js";
 import { collectRelated, type Link } from "./related.js";
 import { NoteWriteMode, writeVaultNote } from "../vault/notes_writer.js";
 import {
@@ -392,7 +392,7 @@ export class QueryService {
     private readonly vault: VaultManager,
     private readonly db: VaultDb,
     private readonly defaultScope?: QueryScopeOverride,
-    private readonly pdfSession?: PdfSession,
+    private readonly pdfSession?: PdfSession | LocalPdfSessions,
   ) {}
 
   private resolveCallScope(opts?: QueryScopeOverride): ResolvedScope {
@@ -615,9 +615,9 @@ export class QueryService {
       return this.buildResult(ranked.length ? "手册已变化或不可读，请重新索引。" : "当前范围内没有匹配的 PDF 手册。",
         OVERVIEW_CHAR_BUDGET, scope, 0);
     }
-    const command = !this.pdfSession && !signal?.aborted && hints.terms.length ? localPdfCommand() : null;
+    const command = typeof this.pdfSession !== "function" && !signal?.aborted && hints.terms.length ? localPdfCommand() : null;
     const keys = selected.map(({ asset }) => command && JSON.stringify([
-      command, asset.packId, asset.absPath, asset.contentHash, hints.terms,
+      command, asset.packId, asset.relPath, asset.absPath, asset.contentHash, hints.terms,
     ]));
     const pending: AssetRecord[] = [];
     const findings = new Map<AssetRecord, PageFinding>();
@@ -629,8 +629,9 @@ export class QueryService {
       else pending.push(asset);
     }
     if (pending.length) {
+      const session = typeof this.pdfSession === "function" ? this.pdfSession : this.pdfSession?.run;
       const fresh = await locatePages(pending, hints.terms,
-        asset => this.currentPdf(asset, opts, false), this.pdfSession, signal);
+        asset => this.currentPdf(asset, opts, false), session, signal);
       for (const [i, asset] of pending.entries()) findings.set(asset, fresh[i]);
     }
     const lines = ["候选手册 · 仅引用已核实的 PDF 页序（从 1 开始），修订信息来自文件名。"];

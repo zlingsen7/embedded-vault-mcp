@@ -41,6 +41,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
   db.close();
@@ -48,6 +49,35 @@ afterEach(() => {
 });
 
 describe("scoped manual search", () => {
+  it("reuses a single idle PDF client, retires it on expiry, cancellation, configuration changes and shutdown", async () => {
+    vi.stubEnv("EMB_PDF_MCP", "uvx");
+    vi.useFakeTimers();
+    const connect = vi.spyOn(Client.prototype, "connect").mockResolvedValue(undefined);
+    const close = vi.spyOn(Client.prototype, "close").mockResolvedValue(undefined);
+    const sessions = new bridge.LocalPdfSessions(1000);
+    const controller = new AbortController();
+    const run = () => sessions.run(async () => {}, new AbortController().signal);
+    await run();
+    await run();
+    expect(connect).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(close).toHaveBeenCalledTimes(1);
+    await sessions.run(async () => controller.abort(), controller.signal);
+    expect(close).toHaveBeenCalledTimes(2);
+    await run();
+    vi.stubEnv("EMB_PDF_MCP", "off");
+    await expect(run()).rejects.toThrow(/未启用/);
+    expect(close).toHaveBeenCalledTimes(3);
+    vi.stubEnv("EMB_PDF_MCP", "uvx");
+    await sessions.run(async () => { await run(); }, new AbortController().signal);
+    expect(connect).toHaveBeenCalledTimes(5);
+    expect(close).toHaveBeenCalledTimes(4);
+    await sessions.close();
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(close).toHaveBeenCalledTimes(5);
+    await expect(run()).rejects.toThrow(/未启用/);
+  });
+
   it("reuses only verified evidence, checks scope, cancellation, command and hashes on every hit", async () => {
     vi.stubEnv("EMB_PDF_MCP", "uvx");
     const lookup = vi.spyOn(bridge, "locatePages").mockResolvedValueOnce([{ text: "超时", verified: false }])

@@ -35,27 +35,76 @@ export function localPdfCommand(setting = process.env.EMB_PDF_MCP?.trim()) {
   return { command, args: [] };
 }
 
-// Only the server environment selects the executable. Tool arguments never select a process.
-export const localPdfSession: PdfSession = async (work, signal) => {
-  const command = localPdfCommand();
-  if (!command) throw new PdfFailure("PDF-MCP 未启用或未安装");
-  const client = new Client({ name: "embedded-vault", version: "0.1.0" });
-  const transport = new StdioClientTransport({ ...command, stderr: "ignore" });
-  try {
-    await client.connect(transport, { timeout: 15000, signal });
-    await work(async (name, args) => {
-      signal.throwIfAborted();
-      const result = await client.callTool({ name, arguments: args }, undefined, { timeout: 15000, signal });
-      if (result.isError) throw new PdfFailure("PDF-MCP 工具调用失败");
-      if (result.structuredContent) return result.structuredContent;
-      const [block] = z.array(z.object({ type: z.literal("text"), text: z.string() })).parse(result.content);
-      if (!block) throw new PdfFailure("PDF-MCP 未返回文本");
-      return JSON.parse(block.text);
-    });
-  } finally {
-    await client.close();
+// Each server keeps at most one idle child. Concurrent requests never share cancellation or a busy client.
+export class LocalPdfSessions {
+  private idle?: { client: Client; key: string; timer: NodeJS.Timeout };
+  private readonly active = new Set<Client>();
+  private closed = false;
+
+  constructor(private readonly idleMs = 30_000) {}
+
+  private takeIdle() {
+    const idle = this.idle;
+    this.idle = undefined;
+    if (idle) clearTimeout(idle.timer);
+    return idle;
   }
-};
+
+  async close() {
+    this.closed = true;
+    const idle = this.takeIdle();
+    const clients = [...this.active];
+    if (idle) clients.push(idle.client);
+    await Promise.allSettled(clients.map(client => client.close()));
+  }
+
+  readonly run: PdfSession = async (work, signal) => {
+    signal.throwIfAborted();
+    const command = localPdfCommand();
+    const key = JSON.stringify(command);
+    const idle = this.takeIdle();
+    if (idle && idle.key !== key) await idle.client.close();
+    if (!command || this.closed) throw new PdfFailure("PDF-MCP 未启用或未安装");
+    const reuse = idle?.key === key;
+    const client = reuse ? idle.client : new Client({ name: "embedded-vault", version: "0.1.0" });
+    this.active.add(client);
+    let healthy = true;
+    client.onclose = () => {
+      healthy = false;
+      if (this.idle?.client === client) this.takeIdle();
+    };
+    try {
+      if (!reuse) {
+        const transport = new StdioClientTransport({ ...command, stderr: "ignore" });
+        await client.connect(transport, { timeout: 15000, signal });
+      }
+      await work(async (name, args) => {
+        signal.throwIfAborted();
+        const result = await client.callTool({ name, arguments: args }, undefined, { timeout: 15000, signal })
+          .catch(error => { healthy = false; throw error; });
+        if (result.isError) throw new PdfFailure("PDF-MCP 工具调用失败");
+        if (result.structuredContent) return result.structuredContent;
+        const [block] = z.array(z.object({ type: z.literal("text"), text: z.string() })).parse(result.content);
+        if (!block) throw new PdfFailure("PDF-MCP 未返回文本");
+        return JSON.parse(block.text);
+      });
+      if (healthy && !signal.aborted && !this.closed && !this.idle && this.idleMs > 0) {
+        const timer = setTimeout(() => {
+          if (this.idle?.client === client) {
+            this.takeIdle();
+            void client.close().catch(() => {});
+          }
+        }, this.idleMs).unref();
+        this.idle = { client, key, timer };
+      }
+    } finally {
+      this.active.delete(client);
+      if (this.idle?.client !== client) await client.close();
+    }
+  };
+}
+
+export const localPdfSession = new LocalPdfSessions(0).run;
 
 function reason(error: unknown, signal: AbortSignal) {
   if (signal.aborted) return signal.reason?.name === "TimeoutError" ? "PDF-MCP 超时" : "查询已取消";
