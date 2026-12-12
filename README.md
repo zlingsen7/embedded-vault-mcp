@@ -2,6 +2,8 @@
 
 Local embedded firmware knowledge vault, offline maintenance web panel, and anti-bloat stdio MCP server for MCU SDKs, CMSIS-SVD register maps, example trees, board notes, and PDF path catalogs.
 
+[Development roadmap / 中文开发章程](docs/roadmap/README.md) covers proposed improvements to imports, PDF navigation, and related queries.
+
 ## Requirements
 
 - Node.js `>= 22.5.0` (uses built-in `node:sqlite` FTS5 and native `FormData` parsing)
