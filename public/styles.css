@@ -904,6 +904,14 @@ body {
   white-space: nowrap;
 }
 
+.file-sdk {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--text-muted);
+  font: 11.5px/1.6 var(--sans, sans-serif);
+}
+
 .file-meta {
   flex-shrink: 0;
   font-size: 11.5px;

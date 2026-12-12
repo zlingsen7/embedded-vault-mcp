@@ -1,5 +1,5 @@
 import {
-  createMetadataReview, matchingChipPack, metadataLabels, needsMetadataReview,
+  confirmedImports, createMetadataReview, matchingChipPack, metadataLabels, needsMetadataReview,
   packFromMetadata, reviewValues, selectImportItems,
 } from "./metadata-review.js";
 
@@ -265,7 +265,7 @@ function invalidatePackCache(packId) {
 
 function preparePackAssets(assets) {
   for (const asset of assets) {
-    asset._searchKey = asset.relPath.toLowerCase();
+    asset._searchKey = [asset.relPath, ...Object.values(asset.metadata ?? {})].join(" ").toLowerCase();
   }
   return assets;
 }
@@ -452,8 +452,14 @@ function reviewMetadataFields(review, group, onChange) {
     row.appendChild(sources);
     form.appendChild(row);
   }
-  form.appendChild(el("p", { text: "确认值仅在本次导入页保留，可用于预填新包。已有资料包的名称和简介不会被修改。" }));
+  form.appendChild(el("p", { text: "提交导入时，确认值将保存到本组文件，供 MCP 筛选。同路径、同内容的文件也会更新。全部留空并确认可清除原标签。" }));
   const save = () => {
+    for (const input of Object.values(inputs)) {
+      if (/[\\/\x00-\x1f\x7f]/.test(input.value)) {
+        input.focus();
+        return showToast("请填写名称或版本，不能包含斜杠或控制字符", "error");
+      }
+    }
     review.confirmed.set(group, Object.fromEntries(Object.entries(inputs).map(([k, input]) => [k, input.value.trim()])));
     closeModal();
     onChange();
@@ -554,10 +560,10 @@ function renderMetadataPanel(review, { changeScope, createPack, choosePack, targ
       }
       if (draft.name) actions.appendChild(btn("用确认值新建包", () => createPack(draft), "btn sm"));
     }
-    let note = "可核对来源，确认后可预填新包。";
+    let note = "核对并确认后，导入时保存标签，供 MCP 筛选。";
     if (!single) note = "当前所有组将导入同一个包。切换来源只查看建议。";
     else if (review.onlyGroup) note = "仅导入此组。提交后，其他组如需导入须重新选择文件。";
-    else if (confirmed) note = "确认值仅本批有效，不会改写已有包的名称和简介。";
+    else if (confirmed) note = "导入时保存已确认的标签，不改写包名和简介。";
     else if (review.enabled && needsMetadataReview(review, group)) note = "有冲突的字段已留空，可手动选择。";
     actions.appendChild(el("span", { text: note }));
     root.appendChild(actions);
@@ -769,6 +775,7 @@ function renderStagedReview(batch) {
   async function submit() {
     if (!preview || commit.disabled) return;
     const body = payload();
+    body.confirmations = confirmedImports(review);
     body.previewId = preview.previewId;
     for (const item of all) {
       if (approved.has(item.id)) body.overrides[item.id] = { ...effective(item), replace: true };
@@ -955,6 +962,8 @@ function renderMountRow(slug, project) {
 }
 
 function buildFileRowNode(asset, idx) {
+  const { vendor, series, model, sdk, version } = asset.metadata ?? {};
+  const tags = [[sdk, version].filter(Boolean).join(" "), model, series, vendor].filter(Boolean).join(" · ");
   const infoParts = [];
   if (asset.symbolCount > 0) infoParts.push(`${asset.symbolCount} 符号`);
   else if (asset.registerCount > 0) infoParts.push(`${asset.registerCount} 寄存器`);
@@ -974,10 +983,16 @@ function buildFileRowNode(asset, idx) {
     "div",
     { className: "file-row", attrs: { tabindex: "0", "data-asset-idx": idx } },
     el("span", { className: "file-icon" }, svgIcon(categoryIconName(asset.category), 15)),
-    el("span", { className: "file-path", text: asset.relPath, title: asset.relPath }),
+    el("span", { className: "file-path", text: asset.relPath, title: asset.relPath },
+      tags ? el("span", { className: "file-sdk", text: tags, title: metadataText(asset) }) : null),
     el("span", { className: "file-meta", text: infoParts.join(" · ") }),
     actions,
   );
+}
+
+function metadataText(asset) {
+  return Object.entries(metadataLabels).filter(([key]) => asset.metadata[key])
+    .map(([key, label]) => `${label} ${asset.metadata[key]}`).join(" · ");
 }
 
 function renderFileList(listEl, packId) {
@@ -1117,7 +1132,7 @@ function renderPackView() {
   const searchInput = el("input", {
     className: "search-input",
     type: "search",
-    placeholder: "搜索文件...",
+    placeholder: "搜索路径、型号、SDK 或版本",
     value: state.assetSearch,
     on: {
       input: () => {
@@ -1345,6 +1360,7 @@ async function openInspectAssetModal(asset) {
       {},
       el("div", { className: "inspect-meta" }, el("span", { text: CATEGORY_LABELS[asset.category] || asset.category }), el("span", { className: "mono", text: formatBytes(asset.sizeBytes) }), asset.pdfSubtype ? el("span", { text: PDF_SUBTYPE_LABELS[asset.pdfSubtype] || asset.pdfSubtype }) : null, data.truncated ? el("span", { text: "已截断至 200 KB" }) : null),
     );
+    if (asset.metadata) body.appendChild(el("p", { className: "review-path", text: metadataText(asset) }));
     const footer = [btn("关闭", closeModal, "btn primary")];
 
     if (asset.category === "pdf") {

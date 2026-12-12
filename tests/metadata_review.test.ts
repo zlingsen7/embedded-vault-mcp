@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { detectMetadata } from "../src/ingest/metadata.js";
 import {
-  createMetadataReview, matchingChipPack, needsMetadataReview, packFromMetadata,
+  confirmedImports, createMetadataReview, matchingChipPack, needsMetadataReview, packFromMetadata,
   reviewValues, selectImportItems,
 } from "../public/metadata-review.js";
 
@@ -17,6 +17,16 @@ function mixedBatch() {
 }
 
 describe("panel metadata review", () => {
+  it("submits only explicit confirmations using the original batch group indices", () => {
+    const { review, groups } = mixedBatch();
+    expect(confirmedImports(review)).toEqual([]);
+    groups.forEach(group => review.confirmed.set(group, reviewValues(review, group)));
+    expect(confirmedImports(review)).toHaveLength(2);
+    review.index = 1;
+    review.onlyGroup = true;
+    expect(confirmedImports(review)).toEqual([{ group: 1, values: reviewValues(review, groups[1]) }]);
+  });
+
   it("keeps scoped candidates out of pack names and preserves manual corrections for one batch", () => {
     const { review, groups } = mixedBatch();
     const cube = groups.find(g => g.root === "stm32cubef4")!;

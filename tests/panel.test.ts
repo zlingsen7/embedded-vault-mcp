@@ -1079,7 +1079,8 @@ it("returns separate SDK suggestions for mixed archives without changing target 
 });
 
 it("uses the selected local SDK folder as evidence without exposing absolute metadata paths", async () => {
-  const { baseUrl } = await startTestServer();
+  const { baseUrl, vault } = await startTestServer();
+  vault.createSharedPack({ kind: "chip", slug: "demo", name: "Demo" });
   const dir = path.join(makeTempDir("sdk-metadata-"), "STM32Cube_FW_F4_V1.28.0");
   fs.mkdirSync(dir);
   fs.writeFileSync(path.join(dir, "board.ioc"), "Mcu.UserName=STM32F407VGT6\r\n");
@@ -1095,6 +1096,14 @@ it("uses the selected local SDK folder as evidence without exposing absolute met
   expect(groups[0].fields.version.value).toBe("1.28.0");
   expect(groups[0].fields.model.candidates[0].source).toBe("STM32Cube_FW_F4_V1.28.0/board.ioc");
   expect(JSON.stringify(groups)).not.toContain("sdk-metadata-");
+  const values = { vendor: "ST", series: "STM32F4", model: "", sdk: "STM32CubeF4", version: "1.28.2" };
+  const commit = await fetchJson(baseUrl + "/api/ingest/batches/" + result.data.batchId + "/commit", {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ packKind: "chip", packSlug: "demo", confirmations: [{ group: 0, values }] }),
+  });
+  expect(commit.status).toBe(200);
+  const assets = await fetchJson<{ assets: { metadata: unknown }[] }>(baseUrl + "/api/packs/chip:demo/assets");
+  expect(assets.data.assets[0].metadata).toEqual(values);
 });
 
 it("requires a fresh preview and explicit consent before replacing a file in a batch", async () => {

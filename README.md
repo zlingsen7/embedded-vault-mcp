@@ -76,7 +76,13 @@ For STM32Cube and ESP-IDF, **资料识别** shows suggestions for the vendor, ch
 
 With multiple sources, the dropdown changes which suggestions you see. All groups still go to one target unless you click **仅导入本组**. Use **恢复全部组** before committing to undo this choice. After committing one group, stage the other sources again to import them separately.
 
-Click **确认本组** to keep corrections during this review. With one group selected for import, you can select a uniquely matching chip pack or use **用确认值新建包** to prefill a new pack's name, slug and description. Review the draft before creating it. Confirmation leaves existing pack details unchanged. The five fields are not stored as searchable SDK metadata yet.
+Click **确认本组** for each group you want to label. With one group selected for import, you can select a uniquely matching chip pack or use **用确认值新建包** to prefill a new pack's name, slug and description. Existing pack details stay unchanged.
+
+Click **确认导入** to save the confirmed labels for the files in that import. Use the pack search box to find a path, model, SDK or version. To label existing files, reimport identical files at the same paths and confirm the fields. Confirming five blank fields clears their labels. Skipped groups and ignored files are untouched. Keep releases in separate paths or packs if their filenames overlap.
+
+The optional `.sdk-metadata.json` file in each pack groups confirmed labels by final relative path and SHA-256. Reindexing rebuilds the SQLite lookup table from this file. Suggestions never change labels on their own. Changed files lose their previous match on reindex. Portable bundles include only matching labels in `bundle.json` and validate the pack, path and digest before import. Older packs and bundles without labels remain usable.
+
+API clients can add `"confirmations":[{"group":0,"values":{"vendor":"STMicroelectronics","series":"STM32F4","model":"","sdk":"STM32CubeF4","version":"1.28.2"}}]` to the commit request. The group number is the zero-based position in the original staged `metadataGroups`. The server resolves paths from the final import plan.
 
 The panel previews regular uploads, extracted archives and local scans against the selected pack. Use **冲突** to review blocked paths or different versions, and **重复** to find identical content. Changing the pack, category or destination refreshes the preview and clears replacement approvals.
 
@@ -124,14 +130,24 @@ emb-vault-mcp     [--vault <dir>] [--project <slug>] [--workspace <dir>] [--pack
 
 The server exposes 3 consolidated tools (2 read-only tools and 1 guarded private note writer), down from 8 tools (`1,418` tokens total). When pinned with `--project`, `--workspace`, or `--pack`, scope-override parameters (`project`, `packId`) are dynamically omitted from tool schemas:
 
-- **Pinned (`--project` / `--workspace` / `--pack`):** `457` schema tokens (`1,735` chars) + `92` instruction tokens (`346` chars) = **`549` tokens total** (`-61.3%`).
-- **Unscoped (`--vault` only):** `493` schema tokens (`1,873` chars) + `92` instruction tokens (`346` chars) = **`585` tokens total** (`-58.7%`).
+- **Pinned** servers use an estimated 492 schema tokens and 63 instruction tokens, totaling **555**.
+- **Unscoped** servers use an estimated 528 schema tokens and 63 instruction tokens, totaling **591**.
 
 | Tool | Purpose | Budget / safety guard |
 | --- | --- | --- |
 | `vault_query` | Unified read query via `action`: `overview`, `symbol`, `register`, `examples`, `code`, or `notes` | `overview` 3,800 chars (collapses catalogs over 15 PDFs or too long to fit), `symbol` 4,800 chars (max 10), `register` 4,000 chars, `examples` 3,200 chars (L2 cards only), `code` 4,000 chars (skips files > 2 MB), `notes` 4,800 chars (private first) |
 | `vault_read` | Bounded line-numbered slice from `<packId>:<relPath>` or jump by `symbol` | 6,800 chars; max 150 lines; strips license headers |
 | `vault_save_note` | Write or append a note in the active private project's `notes/` | 256 KB max; allowlisted text extensions; non-empty content |
+
+### Filter by confirmed SDK metadata
+
+Start with `vault_query` and `{"action":"overview"}` to see confirmed labels in scope. All six query actions accept optional `vendor`, `series`, `model`, `sdk` and `version` fields. Each supplied value must match exactly, ignoring ASCII letter case. Filters apply together before result limits. Unconfirmed files remain visible in ordinary queries. Filtered queries exclude them and never fall back to another version.
+
+```json
+{"action":"symbol","query":"HAL_SPI_Init","sdk":"STM32CubeF4","version":"1.28.2","limit":1}
+```
+
+Use the returned file reference with `vault_read`. Filtering an example card requires all its key files to match. An overview with a `query` still searches the PDF catalog.
 
 ### MCP security red lines
 

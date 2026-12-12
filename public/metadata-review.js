@@ -25,6 +25,14 @@ export function needsMetadataReview(review, group) {
   return !review.confirmed.has(group) && Object.values(group.fields).some(field => field.conflict);
 }
 
+export function confirmedImports(review) {
+  return review.groups.flatMap((source, group) => {
+    if (review.onlyGroup && group !== review.index) return [];
+    const values = review.confirmed.get(source);
+    return values ? [{ group, values }] : [];
+  });
+}
+
 // Scope both preview and commit using the original item IDs, never an editable filename.
 export function selectImportItems(review, all, overrides) {
   if (!review.onlyGroup) return { items: all, overrides: { ...overrides } };

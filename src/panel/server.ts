@@ -30,6 +30,7 @@ import {
   reclassifyVaultAsset,
 } from "../ingest/pipeline.js";
 import { estimateTokens } from "../mcp/anti_bloat.js";
+import { ConfirmationSchema } from "../vault/confirmed.js";
 import { QueryResult, QueryService } from "../mcp/query_service.js";
 import {
   MCP_SERVER_INSTRUCTIONS,
@@ -159,6 +160,7 @@ const BatchOverrideSchema = z.object({
 });
 
 const CommitBatchSchema = z.object({
+  confirmations: z.array(ConfirmationSchema).optional(),
   previewId: z.string().min(1).optional(),
   packKind: PackKindSchema,
   packSlug: PackSlugSchema,
@@ -997,6 +999,7 @@ export function createPanelServer(opts: PanelServerOptions): PanelServerHandle {
       }
 
       const rawAssets = db.listAssets({ packIds: [packId], category });
+      const confirmed = new Map(db.listConfirmed([packId]).map(row => [row.id, row.values]));
       const countsByAsset = db.listPackAssetCounts(packId);
       const assets = rawAssets.map((asset) => {
         const counts = countsByAsset[asset.id] ?? {
@@ -1006,6 +1009,7 @@ export function createPanelServer(opts: PanelServerOptions): PanelServerHandle {
         };
         return {
           ...asset,
+          metadata: confirmed.get(asset.id),
           symbolCount: counts.symbols,
           registerCount: counts.registers,
           noteSectionCount: counts.noteSections,
