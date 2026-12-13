@@ -132,3 +132,10 @@ export function matchingChipPack({ model, series }, entries) {
   const matches = entries.filter(entry => entry.kind === "chip" && normalize(entry.slug) === key);
   return matches.length === 1 ? matches[0] : null;
 }
+
+export function preferredTargetPackId(review, entries, fallbackPackId = "") {
+  const group = review?.groups?.[review.index ?? 0];
+  if (!group) return fallbackPackId;
+  const match = matchingChipPack(reviewValues(review, group), entries);
+  return match ? match.packId : fallbackPackId;
+}

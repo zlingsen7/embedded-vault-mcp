@@ -9,6 +9,7 @@ import {
   matchingChipPack,
   needsMetadataReview,
   packFromMetadata,
+  preferredTargetPackId,
   reconcileApproved,
   reviewValues,
   selectImportItems,
@@ -189,5 +190,18 @@ describe("panel metadata review", () => {
     expect(matchingChipPack(values, others)).toBeNull();
     expect(matchingChipPack(values, [...others, chip])).toBe(chip);
     expect(matchingChipPack(values, [chip, { ...chip, slug: "esp32-s3" }])).toBeNull();
+  });
+
+  it("prefers a unique matching chip pack for the remaining group and falls back otherwise", () => {
+    const { groups } = mixedBatch();
+    const cubeOnly = createMetadataReview(groups.filter(g => g.root === "stm32cubef4"));
+    const entries = [
+      { packId: "chip:esp32-c3", kind: "chip", slug: "esp32-c3" },
+      { packId: "chip:stm32f4", kind: "chip", slug: "stm32f4" },
+      { packId: "project:stm32f4", kind: "project", slug: "stm32f4" },
+    ];
+    expect(preferredTargetPackId(cubeOnly, entries, "chip:esp32-c3")).toBe("chip:stm32f4");
+    expect(preferredTargetPackId(cubeOnly, entries.slice(0, 1), "chip:esp32-c3")).toBe("chip:esp32-c3");
+    expect(preferredTargetPackId(createMetadataReview([]), entries, "chip:esp32-c3")).toBe("chip:esp32-c3");
   });
 });

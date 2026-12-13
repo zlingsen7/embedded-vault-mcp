@@ -1,7 +1,7 @@
 import {
   confirmedImports, createMetadataReview, generatePackSlug, hasBatchMetadata,
   hasDetectedMetadata, matchingChipPack, metadataLabels, needsMetadataReview,
-  packFromMetadata, reconcileApproved, reviewValues, selectImportItems,
+  packFromMetadata, preferredTargetPackId, reconcileApproved, reviewValues, selectImportItems,
 } from "./metadata-review.js";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
@@ -1090,11 +1090,20 @@ function renderStagedReview(batch) {
         state.stagedBatch = result.remainingBatch;
         state.metadataReview = createMetadataReview(result.remainingBatch.metadataGroups);
         state.stagedOverrides = nextOverrides;
-        showToast(`已导入 ${result.importedCount} 项，剩余 ${result.remainingBatch.items.length} 项可继续导入`, "success");
         if (result.indexResult.warnings.length) showToast(result.indexResult.warnings.join(" · "), "error");
         await refreshOverview();
-        if (state.activeView === "pack" && state.activePackId === result.packId) {
-          await openPackView(result.packId);
+        const prevTarget = state.stagedTargetPackId;
+        const nextTarget = preferredTargetPackId(state.metadataReview, allPackEntries(), prevTarget);
+        state.stagedTargetPackId = nextTarget;
+        const switchedEntry = nextTarget && nextTarget !== prevTarget ? findPackEntry(nextTarget) : null;
+        showToast(
+          switchedEntry
+            ? `已导入 ${result.importedCount} 项，剩余 ${result.remainingBatch.items.length} 项已切换到 ${switchedEntry.cfg.name}`
+            : `已导入 ${result.importedCount} 项，剩余 ${result.remainingBatch.items.length} 项可继续导入`,
+          "success",
+        );
+        if (state.activeView === "pack" && (state.activePackId === result.packId || switchedEntry)) {
+          await openPackView(state.stagedTargetPackId || result.packId);
         } else {
           renderAll();
         }
