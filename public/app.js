@@ -1,6 +1,7 @@
 import {
-  confirmedImports, createMetadataReview, matchingChipPack, metadataLabels, needsMetadataReview,
-  packFromMetadata, reviewValues, selectImportItems,
+  confirmedImports, createMetadataReview, generatePackSlug, hasBatchMetadata,
+  hasDetectedMetadata, matchingChipPack, metadataLabels, needsMetadataReview,
+  packFromMetadata, reconcileApproved, reviewValues, selectImportItems,
 } from "./metadata-review.js";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
@@ -105,8 +106,6 @@ function formatBytes(bytes) {
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
-
-const slugifyName = (raw) => raw.trim().toLowerCase().replace(/[^a-z0-9._-]+/g, "-").replace(/^[^a-z0-9]+/, "").replace(/[-_.]+$/, "").slice(0, 64);
 
 function showToast(message, variant = "info") {
   const toast = el("div", { className: `toast ${variant}` }, el("span", { className: "toast-dot" }), message);
@@ -460,6 +459,7 @@ function reviewMetadataFields(review, group, onChange) {
         return showToast("请填写名称或版本，不能包含斜杠或控制字符", "error");
       }
     }
+    review.dismissed.delete(group);
     review.confirmed.set(group, Object.fromEntries(Object.entries(inputs).map(([k, input]) => [k, input.value.trim()])));
     closeModal();
     onChange();
@@ -474,12 +474,24 @@ function reviewMetadataFields(review, group, onChange) {
 }
 
 function renderMetadataPanel(review, { changeScope, createPack, choosePack, target }) {
+  if (!review?.groups?.length) return null;
   const root = el("section", { className: "metadata-panel", attrs: { "aria-label": "资料识别" } });
-  if (!review.groups.length) return null;
 
   function update() {
     clearNode(root);
     const groups = review.groups;
+    const nameOf = g => g.root === "." ? "本次上传" : g.root;
+
+    if (!hasBatchMetadata(review)) {
+      root.className = "metadata-panel metadata-panel-empty";
+      const group = groups[review.index] || groups[0];
+      root.appendChild(el("div", { className: "metadata-line metadata-empty-bar" },
+        el("span", { className: "review-meta", text: "未自动识别到芯片或 SDK 标签" }),
+        btn("补充芯片 / SDK 标签", () => reviewMetadataFields(review, group, update), "btn ghost sm")));
+      return;
+    }
+
+    root.className = "metadata-panel";
     const conflicts = groups.filter(group => needsMetadataReview(review, group));
     if (!conflicts.length || !review.enabled || review.onlyGroup) review.conflictsOnly = false;
     if (review.conflictsOnly && !conflicts.includes(groups[review.index])) {
@@ -487,24 +499,40 @@ function renderMetadataPanel(review, { changeScope, createPack, choosePack, targ
     }
     const group = groups[review.index];
     const confirmed = review.confirmed.has(group);
+    const dismissed = review.dismissed.has(group);
     const values = reviewValues(review, group);
-    const nameOf = g => g.root === "." ? "本次上传" : g.root;
-    const toggle = el("input", { type: "checkbox", checked: review.enabled, on: { change: () => {
-      review.enabled = toggle.checked;
-      update();
-    } } });
+
+    const badgeText = confirmed ? "已手动确认" : review.enabled && !dismissed ? "自动保存" : "不保存标签";
+    const badgeClass = confirmed ? "confirmed" : review.enabled && !dismissed ? "auto" : "off";
+    const toggle = el("input", {
+      type: "checkbox",
+      checked: review.enabled,
+      on: {
+        change: () => {
+          review.enabled = toggle.checked;
+          update();
+        },
+      },
+    });
     const head = el("div", { className: "metadata-line" },
       el("h3", { className: "section-title", text: "资料识别" }),
-      el("span", { text: `已确认 ${review.confirmed.size} / ${groups.length} 组` }),
-      el("label", { className: "metadata-switch" }, toggle, "显示自动建议"));
+      el("span", { className: `metadata-badge ${badgeClass}`, text: badgeText }),
+      el("label", { className: "metadata-switch" }, toggle, "保存识别标签"),
+      btn("查看依据 / 编辑", () => reviewMetadataFields(review, group, update), "btn sm"));
     root.appendChild(head);
 
-    const source = el("div", { className: "metadata-line metadata-source" });
     if (groups.length > 1) {
+      const source = el("div", { className: "metadata-line metadata-source" });
       const choices = groups.flatMap((g, i) => {
         const conflict = needsMetadataReview(review, g);
         if (review.conflictsOnly && !conflict) return [];
-        const status = review.confirmed.has(g) ? "已确认" : review.enabled && conflict ? "有冲突" : "待核对";
+        const status = review.confirmed.has(g)
+          ? "已确认"
+          : review.enabled && conflict
+            ? "有冲突"
+            : hasDetectedMetadata(g)
+              ? "自动识别"
+              : "无标签";
         return [[String(i), `${nameOf(g)} · ${g.itemIds.length} 项 · ${status}`]];
       });
       const picker = makeSelect(choices, String(review.index), value => {
@@ -525,48 +553,69 @@ function renderMetadataPanel(review, { changeScope, createPack, choosePack, targ
         update();
         changeScope();
       }, "btn sm"));
-    } else {
-      source.appendChild(el("span", { className: "review-path", text: `${nameOf(group)} · ${group.itemIds.length} 项` }));
+      root.appendChild(source);
+      root.appendChild(el("div", {
+        className: "review-meta metadata-group-note",
+        text: review.onlyGroup
+          ? "提交后其余组保留，可继续导入其他包"
+          : "当前所有组将导入同一个包，可切换组查看或仅导入本组",
+      }));
     }
-    root.appendChild(source);
 
-    const summary = el("dl", { className: "metadata-summary" });
+    const tags = el("div", { className: "metadata-tags" });
     for (const [key, label] of Object.entries(metadataLabels)) {
-      const fieldInfo = group.fields[key];
-      const conflict = review.enabled && !confirmed && fieldInfo.conflict;
-      let hint = values[key] || "未识别";
-      if (!values[key]) {
-        if (confirmed || !review.enabled) hint = "未填写";
-        else if (conflict) hint = "候选冲突";
-        else if (fieldInfo.candidates.length) {
-          const scopes = new Set(fieldInfo.candidates.map(candidate => candidate.scope));
-          hint = scopes.size > 1 ? "仅见于工程和 SVD" : scopes.has("project") ? "仅见于工程" : "仅见于 SVD";
-        }
-      }
-      summary.appendChild(el("div", {}, el("dt", { text: label }),
-        el("dd", { className: conflict ? "review-conflict" : "", text: hint })));
+      if (!values[key]) continue;
+      tags.appendChild(el("span", { className: "metadata-pill" },
+        el("span", { className: "metadata-pill-key", text: `${label}:` }),
+        el("span", { className: "metadata-pill-val", text: values[key] })));
     }
-    root.appendChild(summary);
+    if (tags.childNodes.length) {
+      root.appendChild(tags);
+    } else if (!review.enabled) {
+      root.appendChild(el("div", { className: "review-meta metadata-empty-hint", text: "已关闭自动保存标签" }));
+    }
 
-    const actions = el("div", { className: "metadata-line" }, btn(
-      confirmed ? "已确认 · 修改" : "查看依据与修正",
-      () => reviewMetadataFields(review, group, update), "btn sm"));
+    let hasInlineConflict = false;
+    if (review.enabled && !confirmed && !dismissed) {
+      for (const [key, label] of Object.entries(metadataLabels)) {
+        const fieldInfo = group.fields[key];
+        if (!fieldInfo?.conflict || !fieldInfo.candidates?.length) continue;
+        hasInlineConflict = true;
+        const seen = new Set();
+        const uniqueHints = fieldInfo.candidates.filter(h => {
+          if (seen.has(h.value)) return false;
+          seen.add(h.value);
+          return true;
+        });
+        const conflictRow = el("div", { className: "metadata-conflict-row" },
+          el("span", { className: "review-conflict", text: `${label}冲突，点选:` }));
+        for (const hint of uniqueHints) {
+          conflictRow.appendChild(btn(hint.value, () => {
+            review.confirmed.set(group, { ...values, [key]: hint.value });
+            update();
+          }, "btn sm conflict-pill"));
+        }
+        root.appendChild(conflictRow);
+      }
+    }
+
+    if (!tags.childNodes.length && review.enabled && !hasInlineConflict) {
+      root.appendChild(el("div", { className: "review-meta metadata-empty-hint", text: "本组暂无可自动保存的标签，可点击「查看依据 / 编辑」补充" }));
+    }
+
     const single = groups.length === 1 || review.onlyGroup;
-    if (confirmed && single) {
+    if (single) {
       const draft = packFromMetadata(values);
       const match = matchingChipPack(values, allPackEntries());
+      const packActions = el("div", { className: "metadata-line metadata-pack-actions" });
       if (match && match.packId !== target.value) {
-        actions.appendChild(btn(`选用已有包 ${match.slug}`, () => choosePack(match.packId), "btn sm"));
+        packActions.appendChild(btn(`选用已有包 ${match.slug}`, () => choosePack(match.packId), "btn sm"));
       }
-      if (draft.name) actions.appendChild(btn("用确认值新建包", () => createPack(draft), "btn sm"));
+      if (draft.name) {
+        packActions.appendChild(btn("用识别结果新建包", () => createPack(draft), "btn sm"));
+      }
+      if (packActions.childNodes.length) root.appendChild(packActions);
     }
-    let note = "核对并确认后，导入时保存标签，供 MCP 筛选。";
-    if (!single) note = "当前所有组将导入同一个包。切换来源只查看建议。";
-    else if (review.onlyGroup) note = "仅导入此组。提交后，其他组如需导入须重新选择文件。";
-    else if (confirmed) note = "导入时保存已确认的标签，不改写包名和简介。";
-    else if (review.enabled && needsMetadataReview(review, group)) note = "有冲突的字段已留空，可手动选择。";
-    actions.appendChild(el("span", { text: note }));
-    root.appendChild(actions);
   }
   update();
   target.addEventListener("change", update);
@@ -584,12 +633,15 @@ function renderStagedReview(batch) {
   const target = el("select", { className: "select", attrs: { "aria-label": "目标资料包" } });
   buildPackSelectOptions(target, state.stagedTargetPackId);
   state.stagedTargetPackId = target.value;
+
   const status = el("div", { className: "import-summary", attrs: { role: "status" } });
   const filters = el("div", { className: "segmented review-filters" });
+  const conflictBatchBar = el("div", { className: "conflict-batch-bar hidden" });
+  const bulkBar = el("div", { className: "bulk-action-bar hidden" });
   const list = el("div", { className: "review-list" });
-  const commit = btn("确认导入", () => void submit(), "btn primary");
-  const retry = btn("重新检查", () => void refresh(), "btn sm");
-  const cancel = btn("取消", async () => {
+  const detailsWrap = el("div", { className: "staged-details hidden" });
+
+  const discardBatch = async () => {
     try {
       await apiMutate("DELETE", endpoint);
       if (state.stagedBatch !== batch) return;
@@ -598,26 +650,92 @@ function renderStagedReview(batch) {
       state.stagedOverrides = {};
       renderAll();
     } catch (err) { showToast(err.message, "error"); }
-  }, "btn ghost");
+  };
+
+  const topCancel = btn("取消", () => void discardBatch(), "btn ghost");
+  const topCommit = btn("确认导入", () => void submit(), "btn primary");
+  const bottomCancel = btn("取消", () => void discardBatch(), "btn ghost");
+  const bottomCommit = btn("确认导入", () => void submit(), "btn primary");
+  const retry = btn("重新检查", () => void refresh(), "btn sm");
+  const toggleDetails = btn("查看文件明细", () => {
+    detailsExpanded = !detailsExpanded;
+    userToggledDetails = true;
+    render();
+  }, "btn ghost sm");
+
+  const commitBar = el("div", { className: "commit-bar hidden" },
+    el("div", { className: "review-meta", text: "同路径同内容自动跳过。不同路径保留副本，避免破坏 SDK 引用。" }),
+    el("div", { className: "form-row" }, bottomCancel, bottomCommit));
 
   let revision = 0;
   let preview = null;
   let rows = new Map();
   let filter = "active";
   let visible = STAGED_PAGE_SIZE;
-  const approved = new Set();
+  let detailsExpanded = false;
+  let autoExpandedOnConflict = false;
+  let userToggledDetails = false;
+  let approved = new Map();
+  const selectedIds = new Set();
+  let bulkCategory = "sdk";
+
   const effective = item => overrides[item.id] || { category: item.category };
-  const payload = () => {
+  const payload = (forCommit = false) => {
     const { kind, slug } = parsePackIdClient(target.value);
-    return { packKind: kind, packSlug: slug, overrides: selection().overrides };
+    const sel = selection();
+    return {
+      packKind: kind,
+      packSlug: slug,
+      overrides: sel.overrides,
+      ...(sel.itemIds?.length ? { itemIds: sel.itemIds } : {}),
+      ...(forCommit && sel.keepRemaining ? { keepRemaining: true } : {}),
+    };
   };
   const ignored = item => effective(item).category === "ignore";
   const needsReview = item => rows.get(item.id)?.action === "review" && !approved.has(item.id);
   const duplicate = item => ["duplicate", "identical"].includes(rows.get(item.id)?.status);
 
+  function approveRow(item) {
+    const row = rows.get(item.id);
+    if (!row || row.status !== "conflict" || !row.target) return;
+    approved.set(item.id, { target: row.target, existingHash: row.comparison?.existing ?? "" });
+  }
+
   function edit(item, patch) {
+    approved.delete(item.id);
     overrides[item.id] = { ...effective(item), ...patch };
     void refresh();
+  }
+
+  function openSubfolderModal(targetItems, title = "放入子目录") {
+    const input = el("input", {
+      className: "input mono",
+      type: "text",
+      placeholder: "例如 v2 或 docs/rev2",
+      attrs: { "aria-label": "子目录前缀", autocomplete: "off" },
+    });
+    const apply = () => {
+      const prefix = input.value.trim().replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+      if (!prefix || /^[a-z]:/i.test(prefix) || prefix.split("/").some(seg => !seg || seg === "." || seg === "..")) {
+        input.focus();
+        return showToast("请输入有效的相对子目录名称", "error");
+      }
+      closeModal();
+      for (const item of targetItems) {
+        approved.delete(item.id);
+        const cur = effective(item);
+        const baseRel = (cur.relPath ?? item.relPath).replace(/^\/+/, "");
+        overrides[item.id] = { ...cur, relPath: `${prefix}/${baseRel}` };
+      }
+      selectedIds.clear();
+      void refresh();
+    };
+    input.addEventListener("keydown", e => { if (e.key === "Enter") apply(); });
+    showModal(title, el("div", {},
+      field("子目录前缀", input),
+      el("p", { className: "muted", text: `将为 ${targetItems.length} 个文件的目标路径添加前缀，例如 <前缀>/原路径。` }),
+    ), [btn("取消", closeModal, "btn ghost"), btn("应用子目录", apply, "btn primary")]);
+    setTimeout(() => input.focus(), 20);
   }
 
   function rename(item) {
@@ -642,9 +760,94 @@ function renderStagedReview(batch) {
     input.select();
   }
 
-  function renderRow(item) {
+  function syncCommitButtons(disabled, label) {
+    topCommit.disabled = disabled;
+    bottomCommit.disabled = disabled;
+    topCommit.textContent = label;
+    bottomCommit.textContent = label;
+  }
+
+  function renderBulkBar(currentItems) {
+    clearNode(bulkBar);
+    const allById = new Map(all.map(item => [item.id, item]));
+    for (const id of Array.from(selectedIds)) {
+      if (!allById.has(id)) selectedIds.delete(id);
+    }
+    if (selectedIds.size === 0 || !detailsExpanded) {
+      bulkBar.classList.add("hidden");
+      return;
+    }
+    bulkBar.classList.remove("hidden");
+    const selectedItems = Array.from(selectedIds).map(id => allById.get(id)).filter(Boolean);
+    const catSelect = makeSelect(
+      ["sdk", "svd", "example", "note", "pdf"].map(k => [k, CATEGORY_LABELS[k]]),
+      bulkCategory,
+      val => { bulkCategory = val; },
+      "select select-compact",
+    );
+    catSelect.setAttribute("aria-label", "批量修改分类");
+    bulkBar.append(
+      el("span", { className: "bulk-count", text: `已选 ${selectedItems.length} 项` }),
+      catSelect,
+      btn("应用分类", () => {
+        for (const item of selectedItems) {
+          approved.delete(item.id);
+          overrides[item.id] = { ...effective(item), category: bulkCategory, pdfSubtype: undefined };
+        }
+        selectedIds.clear();
+        void refresh();
+      }, "btn sm"),
+      btn("批量跳过", () => {
+        for (const item of selectedItems) {
+          approved.delete(item.id);
+          overrides[item.id] = { ...effective(item), category: "ignore" };
+        }
+        selectedIds.clear();
+        void refresh();
+      }, "btn sm ghost"),
+      btn("批量恢复", () => {
+        let restored = 0;
+        for (const item of selectedItems) {
+          if (item.category !== "ignore" && effective(item).category === "ignore") {
+            overrides[item.id] = { ...effective(item), category: item.category };
+            restored += 1;
+          }
+        }
+        selectedIds.clear();
+        if (restored > 0) void refresh();
+        else {
+          showToast("选中的文件无需恢复（原忽略项请使用「应用分类」）");
+          render();
+        }
+      }, "btn sm"),
+      btn("放入子目录", () => openSubfolderModal(selectedItems, "批量放入子目录"), "btn sm"),
+      btn("清空选择", () => {
+        selectedIds.clear();
+        if (currentItems) {
+          for (const cb of list.querySelectorAll("input[data-row-check]")) cb.checked = false;
+          const headCb = list.querySelector("input[data-head-check]");
+          if (headCb) { headCb.checked = false; headCb.indeterminate = false; }
+        }
+        renderBulkBar(currentItems);
+      }, "btn ghost sm"),
+    );
+  }
+
+  function renderRow(item, onSelectionChange) {
     const eff = effective(item);
     const row = rows.get(item.id);
+    const checkbox = el("input", {
+      type: "checkbox",
+      checked: selectedIds.has(item.id),
+      attrs: { "data-row-check": item.id, "aria-label": `选择 ${item.relPath}` },
+      on: {
+        change: () => {
+          if (checkbox.checked) selectedIds.add(item.id);
+          else selectedIds.delete(item.id);
+          onSelectionChange();
+        },
+      },
+    });
     const name = el("div", { className: "review-path", text: row?.target || eff.relPath || item.relPath });
     const source = item.sourceName !== item.relPath && !/^([a-z]:|\/|\\)/i.test(item.sourceName)
       ? `${item.sourceName} · ${item.relPath}` : item.relPath;
@@ -672,12 +875,12 @@ function renderStagedReview(batch) {
     const actions = el("div", { className: "review-actions" });
     if (!ignored(item)) {
       if (row?.status === "conflict") {
-        const selected = approved.has(item.id);
-        actions.appendChild(btn(selected ? "撤销替换" : "替换", () => {
-          if (selected) approved.delete(item.id);
-          else approved.add(item.id);
+        const isApproved = approved.has(item.id);
+        actions.appendChild(btn(isApproved ? "撤销替换" : "替换", () => {
+          if (isApproved) approved.delete(item.id);
+          else approveRow(item);
           render();
-        }, selected ? "btn sm" : "btn sm danger"));
+        }, isApproved ? "btn sm" : "btn sm danger"));
       }
       actions.append(btn("改名", () => rename(item), "btn sm"),
         btn("跳过", () => edit(item, { category: "ignore" }), "btn sm ghost"));
@@ -687,6 +890,7 @@ function renderStagedReview(batch) {
       actions.appendChild(el("span", { className: "review-meta", text: "更改分类可导入" }));
     }
     return el("tr", {},
+      el("td", { className: "review-col-check" }, checkbox),
       details,
       el("td", {}, el("div", { className: "review-category" }, category, subtype)),
       el("td", {}, result), el("td", {}, actions));
@@ -702,12 +906,65 @@ function renderStagedReview(batch) {
     const pending = groups.conflicts.filter(needsReview).length;
     const writes = all.filter(item => rows.get(item.id)?.action === "write").length;
     const skipped = all.length - writes - groups.conflicts.length;
+
+    if (preview && groups.conflicts.length > 0 && !autoExpandedOnConflict) {
+      detailsExpanded = true;
+      filter = "conflicts";
+      autoExpandedOnConflict = true;
+    }
+
     if (preview) {
-      status.textContent = `新增 ${writes}  ·  替换 ${approved.size}  ·  跳过 ${skipped}  ·  待处理 ${pending}`;
+      status.textContent = pending > 0
+        ? `新增 ${writes} · 替换 ${approved.size} · 跳过 ${skipped} · 待处理 ${pending}`
+        : `新增 ${writes} · 替换 ${approved.size} · 跳过 ${skipped}`;
       status.classList.toggle("review-conflict", pending > 0);
     }
-    commit.disabled = !preview || pending > 0 || !groups.active.length;
-    commit.textContent = approved.size ? `确认导入并替换 ${approved.size} 项` : "确认导入";
+
+    const commitDisabled = !preview || pending > 0 || !groups.active.length;
+    const commitLabel = approved.size ? `确认导入并替换 ${approved.size} 项` : "确认导入";
+    syncCommitButtons(commitDisabled, commitLabel);
+
+    toggleDetails.textContent = detailsExpanded ? "收起文件明细" : `查看文件明细 (${all.length})`;
+    topCancel.classList.toggle("hidden", detailsExpanded);
+    topCommit.classList.toggle("hidden", detailsExpanded);
+    retry.classList.toggle("hidden", !detailsExpanded);
+    detailsWrap.classList.toggle("hidden", !detailsExpanded);
+    commitBar.classList.toggle("hidden", !detailsExpanded);
+
+    if (!detailsExpanded) {
+      clearNode(conflictBatchBar);
+      conflictBatchBar.classList.add("hidden");
+      bulkBar.classList.add("hidden");
+      clearNode(list);
+      return;
+    }
+
+    clearNode(conflictBatchBar);
+    if (groups.conflicts.length > 0) {
+      const replaceable = groups.conflicts.filter(item => rows.get(item.id)?.status === "conflict");
+      conflictBatchBar.classList.remove("hidden");
+      conflictBatchBar.appendChild(el("span", { className: "review-conflict", text: `检测到 ${groups.conflicts.length} 项冲突` }));
+      if (replaceable.length > 0) {
+        conflictBatchBar.appendChild(btn(`全部替换 (${replaceable.length})`, () => {
+          for (const item of replaceable) approveRow(item);
+          render();
+        }, "btn sm danger"));
+      }
+      conflictBatchBar.append(
+        btn("全部跳过冲突", () => {
+          for (const item of groups.conflicts) {
+            approved.delete(item.id);
+            overrides[item.id] = { ...effective(item), category: "ignore" };
+          }
+          selectedIds.clear();
+          void refresh();
+        }, "btn sm ghost"),
+        btn("冲突项放入子目录", () => openSubfolderModal(groups.conflicts, "冲突项放入子目录"), "btn sm"),
+      );
+    } else {
+      conflictBatchBar.classList.add("hidden");
+    }
+
     if (!groups[filter].length && groups.active.length) filter = "active";
     if (!groups.active.length && groups.ignored.length) filter = "ignored";
     clearNode(filters);
@@ -720,18 +977,50 @@ function renderStagedReview(batch) {
       tab.disabled = !groups[id].length;
       filters.appendChild(tab);
     }
-    clearNode(list);
+
     const items = groups[filter];
+    renderBulkBar(items);
+    clearNode(list);
     if (!items.length) return;
+
+    const headCheck = el("input", {
+      type: "checkbox",
+      attrs: { "data-head-check": "1", "aria-label": "全选当前列表" },
+    });
+    const syncHeadCheck = () => {
+      const checkedCount = items.filter(item => selectedIds.has(item.id)).length;
+      headCheck.checked = items.length > 0 && checkedCount === items.length;
+      headCheck.indeterminate = checkedCount > 0 && checkedCount < items.length;
+    };
+    const onSelectionChange = () => {
+      syncHeadCheck();
+      renderBulkBar(items);
+    };
+    headCheck.addEventListener("change", () => {
+      if (headCheck.checked) {
+        for (const item of items) selectedIds.add(item.id);
+      } else {
+        for (const item of items) selectedIds.delete(item.id);
+      }
+      for (const cb of list.querySelectorAll("input[data-row-check]")) {
+        cb.checked = selectedIds.has(cb.dataset.rowCheck);
+      }
+      syncHeadCheck();
+      renderBulkBar(items);
+    });
+    syncHeadCheck();
+
     const body = el("tbody");
     list.appendChild(el("table", { className: "review-table" },
-      el("thead", {}, el("tr", {}, ["目标路径 / 来源", "分类", "检查结果", "操作"].map(text => el("th", { text })))),
+      el("thead", {}, el("tr", {},
+        el("th", { className: "review-col-check" }, headCheck),
+        ...["目标路径 / 来源", "分类", "检查结果", "操作"].map(text => el("th", { text })))),
       body));
     let count = 0;
     const more = btn("", () => { visible += STAGED_PAGE_SIZE; appendRows(); }, "load-more-row");
     function appendRows() {
       const fragment = document.createDocumentFragment();
-      while (count < Math.min(visible, items.length)) fragment.appendChild(renderRow(items[count++]));
+      while (count < Math.min(visible, items.length)) fragment.appendChild(renderRow(items[count++], onSelectionChange));
       body.appendChild(fragment);
       more.textContent = `显示更多（已显示 ${count} / ${items.length}）`;
       more.hidden = count >= items.length;
@@ -743,21 +1032,24 @@ function renderStagedReview(batch) {
   async function refresh() {
     const seq = ++revision;
     state.stagedTargetPackId = target.value;
-    if (approved.size) showToast("预览已更新，请重新确认替换项");
-    approved.clear();
     preview = null;
     rows.clear();
-    commit.disabled = true;
+    syncCommitButtons(true, approved.size ? `确认导入并替换 ${approved.size} 项` : "确认导入");
     status.classList.remove("review-conflict");
     status.textContent = target.value ? "正在比对路径和文件内容…" : "请先选择或新建目标资料包";
     retry.disabled = true;
     list.inert = filters.inert = true;
     try {
       if (target.value) {
-        const data = await apiMutate("POST", endpoint + "/preview", payload());
+        const data = await apiMutate("POST", endpoint + "/preview", payload(false));
         if (seq !== revision) return;
+        const reconciled = reconcileApproved(approved, data.items);
+        approved = reconciled.next;
+        if (reconciled.dropped > 0) showToast(`有 ${reconciled.dropped} 项替换勾选因文件变化已取消`);
         preview = data;
         rows = new Map(data.items.map(row => [row.id, row]));
+      } else {
+        approved.clear();
       }
     } catch (err) {
       if (seq !== revision) return;
@@ -773,20 +1065,41 @@ function renderStagedReview(batch) {
   }
 
   async function submit() {
-    if (!preview || commit.disabled) return;
-    const body = payload();
+    if (!preview || topCommit.disabled) return;
+    const body = payload(true);
     body.confirmations = confirmedImports(review);
     body.previewId = preview.previewId;
     for (const item of all) {
       if (approved.has(item.id)) body.overrides[item.id] = { ...effective(item), replace: true };
     }
     section.inert = true;
-    commit.disabled = true;
-    commit.textContent = "导入中…";
+    syncCommitButtons(true, "导入中…");
     try {
       const result = await apiMutate("POST", endpoint + "/commit", body);
       invalidatePackCache(result.packId);
       if (state.stagedBatch !== batch) return;
+      if (result.remainingBatch) {
+        const remainingIds = new Set([
+          ...result.remainingBatch.items.map(i => i.id),
+          ...result.remainingBatch.ignoredItems.map(i => i.id),
+        ]);
+        const nextOverrides = {};
+        for (const [id, ov] of Object.entries(state.stagedOverrides)) {
+          if (remainingIds.has(id)) nextOverrides[id] = ov;
+        }
+        state.stagedBatch = result.remainingBatch;
+        state.metadataReview = createMetadataReview(result.remainingBatch.metadataGroups);
+        state.stagedOverrides = nextOverrides;
+        showToast(`已导入 ${result.importedCount} 项，剩余 ${result.remainingBatch.items.length} 项可继续导入`, "success");
+        if (result.indexResult.warnings.length) showToast(result.indexResult.warnings.join(" · "), "error");
+        await refreshOverview();
+        if (state.activeView === "pack" && state.activePackId === result.packId) {
+          await openPackView(result.packId);
+        } else {
+          renderAll();
+        }
+        return;
+      }
       state.stagedBatch = null;
       state.metadataReview = null;
       state.stagedOverrides = {};
@@ -803,9 +1116,17 @@ function renderStagedReview(batch) {
     }
   }
 
-  target.addEventListener("change", () => void refresh());
+  target.addEventListener("change", () => {
+    approved.clear();
+    autoExpandedOnConflict = false;
+    void refresh();
+  });
   const createPack = draft => openCreatePackModal("any", id => {
     state.stagedTargetPackId = id;
+    if (state.activeView === "pack" && state.activePackId !== id) {
+      void openPackView(id);
+      return;
+    }
     renderAll();
   }, draft);
   const metadata = renderMetadataPanel(review, {
@@ -816,21 +1137,33 @@ function renderStagedReview(batch) {
     },
     changeScope() {
       all = selection().items;
+      selectedIds.clear();
       filter = "active";
       visible = STAGED_PAGE_SIZE;
+      autoExpandedOnConflict = false;
+      if (!userToggledDetails) detailsExpanded = false;
       void refresh();
     },
   });
-  section.append(
-    el("div", { className: "staged-head" }, el("h2", { className: "section-title", text: "导入预览" }),
+
+  const summaryCard = el("div", { className: "staged-summary-card" },
+    el("div", { className: "staged-head" },
+      el("h2", { className: "section-title", text: "导入预览" }),
       el("div", { className: "commit-target" }, target, btn("+ 新建目标包", () => createPack(), "btn ghost sm"))),
-    metadata || "",
-    el("div", { className: "review-toolbar" }, filters, status, retry),
+    el("div", { className: "staged-summary-bar" },
+      status,
+      el("div", { className: "staged-summary-actions" }, toggleDetails, retry, topCancel, topCommit)));
+
+  detailsWrap.append(
+    conflictBatchBar,
+    el("div", { className: "review-toolbar" }, filters),
+    bulkBar,
+    list,
   );
+
+  section.append(summaryCard, metadata || "");
   if (batch.warnings.length) section.appendChild(el("ul", { className: "warn-list" }, batch.warnings.map(text => el("li", { text }))));
-  section.append(list, el("div", { className: "commit-bar" },
-    el("div", { className: "review-meta", text: "同路径同内容自动跳过。不同路径保留副本，避免破坏 SDK 引用。" }),
-    el("div", { className: "form-row" }, cancel, commit)));
+  section.append(detailsWrap, commitBar);
   void refresh();
   return section;
 }
@@ -856,6 +1189,32 @@ function renderIngestView() {
   const view = el("div", {}, el("div", { className: "page-head" }, el("h1", { className: "page-title", text: "导入资料" })));
   const fileInput = makeFilePicker(false);
   const dirInput = makeFilePicker(true);
+  const desktopBridge = window.embeddedVaultDesktop;
+
+  const localPathInput = el("input", { className: "input mono", type: "text", placeholder: "或输入本地路径导入，如 /Users/.../STM32Cube_FW_F4" });
+  const stageLocalPath = async (rawPath) => {
+    const localPath = (rawPath || "").trim();
+    if (!localPath) return showToast("请输入本地目录或压缩包路径", "error");
+    try {
+      const batch = await apiMutate("POST", "/api/ingest/stage-path", { localPath });
+      setStagedBatch(batch);
+      showToast(`已扫描 ${batch.items.length} 个文件`, "success");
+    } catch (err) {
+      showToast(`扫描失败：${err.message}`, "error");
+    }
+  };
+  const scanLocalPath = () => stageLocalPath(localPathInput.value);
+  const pickDesktopDirectory = async () => {
+    try {
+      const picked = await desktopBridge.pickPath("directory");
+      if (picked) {
+        localPathInput.value = picked;
+        await stageLocalPath(picked);
+      }
+    } catch (err) {
+      showToast(`选择目录失败：${err.message}`, "error");
+    }
+  };
 
   const dropzone = el(
     "div",
@@ -876,26 +1235,27 @@ function renderIngestView() {
     el("div", { className: "dropzone-icon" }, svgIcon("upload", 24)),
     el("div", { className: "dropzone-title", text: "拖入文件、文件夹或 .zip / .tar.gz 压缩包" }),
     el("div", { className: "dropzone-hint", text: "自动分类 SDK、SVD、例程、笔记与 PDF 手册，并过滤构建杂项" }),
-    el("div", { className: "dropzone-actions" }, btn("选择文件", () => fileInput.click()), btn("选择文件夹", () => dirInput.click(), "btn ghost")),
+    el(
+      "div",
+      { className: "dropzone-actions" },
+      btn("选择文件", () => fileInput.click()),
+      btn("选择文件夹", () => (desktopBridge?.pickPath ? void pickDesktopDirectory() : dirInput.click()), "btn ghost"),
+    ),
   );
 
-  const localPathInput = el("input", { className: "input mono", type: "text", placeholder: "或输入本地路径导入，如 /Users/.../STM32Cube_FW_F4" });
-  const scanLocalPath = async () => {
-    const localPath = localPathInput.value.trim();
-    if (!localPath) return showToast("请输入本地目录或压缩包路径", "error");
-    try {
-      const batch = await apiMutate("POST", "/api/ingest/stage-path", { localPath });
-      setStagedBatch(batch);
-      showToast(`已扫描 ${batch.items.length} 个文件`, "success");
-    } catch (err) {
-      showToast(`扫描失败：${err.message}`, "error");
-    }
-  };
   localPathInput.addEventListener("keydown", (e) => { if (e.key === "Enter") void scanLocalPath(); });
+
+  const pathRow = el(
+    "div",
+    { className: "path-row" },
+    localPathInput,
+    desktopBridge?.pickPath ? btn("浏览目录", () => void pickDesktopDirectory(), "btn ghost") : null,
+    btn("导入路径", () => void scanLocalPath()),
+  );
 
   view.append(
     dropzone,
-    el("div", { className: "path-row" }, localPathInput, btn("导入路径", () => void scanLocalPath())),
+    pathRow,
     el("div", { className: "explainer" }, el("p", { text: "公共库放跨项目复用的芯片 SDK、SVD 与器件资料，按需挂载到项目。" }), el("p", { text: "私有项目放本项目专属板级笔记、原理图与工程文件，查询作用域彼此隔离。" })),
   );
   if (state.stagedBatch) view.appendChild(renderStagedReview(state.stagedBatch));
@@ -1169,8 +1529,45 @@ function renderPackView() {
   const entry = findPackEntry(state.activePackId);
   if (!entry) return el("div", { className: "empty-state", text: "未找到选中的知识包。" });
   const { packId, kind, slug, cfg } = entry;
-  const view = el("div");
+  const dropBanner = el("div", { className: "pack-drop-banner hidden", text: `松开以导入到「${cfg.name}」` });
+  let dragDepth = 0;
+  const isFileDrag = (e) => Array.from(e.dataTransfer?.types || []).includes("Files");
+  const clearDropVisual = () => {
+    dragDepth = 0;
+    view.classList.remove("pack-drop-active");
+    dropBanner.classList.add("hidden");
+  };
+  const view = el("div", {
+    className: "pack-view",
+    on: {
+      dragenter: (e) => {
+        if (!isFileDrag(e)) return;
+        e.preventDefault();
+        dragDepth += 1;
+        view.classList.add("pack-drop-active");
+        dropBanner.classList.remove("hidden");
+      },
+      dragover: (e) => {
+        if (!isFileDrag(e)) return;
+        e.preventDefault();
+        if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
+      },
+      dragleave: (e) => {
+        if (!isFileDrag(e)) return;
+        dragDepth = Math.max(0, dragDepth - 1);
+        if (dragDepth === 0) clearDropVisual();
+      },
+      drop: async (e) => {
+        if (!isFileDrag(e)) return;
+        e.preventDefault();
+        clearDropVisual();
+        state.stagedTargetPackId = packId;
+        await uploadStagedFiles(await collectDroppedFiles(e.dataTransfer));
+      },
+    },
+  });
 
+  view.appendChild(dropBanner);
   view.appendChild(
     el(
       "div",
@@ -1189,6 +1586,9 @@ function renderPackView() {
   );
 
   if (kind === "project") view.appendChild(renderMountRow(slug, cfg));
+  if (state.stagedBatch && state.activeView === "pack" && state.stagedTargetPackId === packId) {
+    view.appendChild(renderStagedReview(state.stagedBatch));
+  }
 
   const fileList = el("div", { className: "file-list" });
   fileList.addEventListener("click", (e) => {
@@ -1296,14 +1696,26 @@ function openCreatePackModal(mode, onCreated, draft) {
   const nameInput = el("input", { className: "input", type: "text", placeholder: mode === "project" ? "如 飞控主板" : "如 STM32F407VG" });
   const slugInput = el("input", { className: "input mono", type: "text", placeholder: mode === "project" ? "如 drone-fc" : "如 stm32f407" });
   const descInput = el("input", { className: "input", type: "text", placeholder: "可选简短说明" });
+  const advancedSummary = el("summary", { className: "advanced-summary" });
+  const updateSummary = () => {
+    const slug = slugInput.value.trim();
+    advancedSummary.textContent = slug ? `高级选项 · 标识: ${slug}` : "高级选项 · 标识与简介";
+  };
   if (draft) {
-    nameInput.value = draft.name;
-    slugInput.value = slugifyName(draft.name);
-    descInput.value = draft.description;
+    nameInput.value = draft.name || "";
+    slugInput.value = generatePackSlug(draft.name || "");
+    descInput.value = draft.description || "";
   }
+  updateSummary();
 
-  nameInput.addEventListener("input", () => { if (!slugTouched) slugInput.value = slugifyName(nameInput.value); });
-  slugInput.addEventListener("input", () => { slugTouched = slugInput.value.trim().length > 0; });
+  nameInput.addEventListener("input", () => {
+    if (!slugTouched) slugInput.value = generatePackSlug(nameInput.value);
+    updateSummary();
+  });
+  slugInput.addEventListener("input", () => {
+    slugTouched = slugInput.value.trim().length > 0;
+    updateSummary();
+  });
 
   const form = el("div");
   if (mode === "shared" || mode === "any") {
@@ -1322,11 +1734,18 @@ function openCreatePackModal(mode, onCreated, draft) {
     }
     form.appendChild(field("类型", seg));
   }
-  form.append(field("名称", nameInput), field("标识 (slug)", slugInput), field("简介 (可选)", descInput));
+  const advanced = el(
+    "details",
+    { className: "advanced-fields" },
+    advancedSummary,
+    el("div", { className: "advanced-body" }, field("标识 (slug)", slugInput), field("简介 (可选)", descInput)),
+  );
+  if (draft?.description) advanced.open = true;
+  form.append(field("名称", nameInput), advanced);
 
   const submit = async () => {
     const name = nameInput.value.trim();
-    const slug = slugInput.value.trim();
+    const slug = slugInput.value.trim() || generatePackSlug(name);
     const description = descInput.value.trim();
     if (!name) return showToast("请输入名称", "error");
     if (!/^[a-z0-9][a-z0-9._-]{0,63}$/.test(slug)) return showToast("标识需以小写字母或数字开头，仅含 [a-z0-9._-]", "error");

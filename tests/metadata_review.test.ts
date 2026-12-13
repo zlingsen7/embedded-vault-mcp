@@ -1,8 +1,17 @@
 import { describe, expect, it } from "vitest";
 import { detectMetadata } from "../src/ingest/metadata.js";
 import {
-  confirmedImports, createMetadataReview, matchingChipPack, needsMetadataReview, packFromMetadata,
-  reviewValues, selectImportItems,
+  confirmedImports,
+  createMetadataReview,
+  generatePackSlug,
+  hasBatchMetadata,
+  hasDetectedMetadata,
+  matchingChipPack,
+  needsMetadataReview,
+  packFromMetadata,
+  reconcileApproved,
+  reviewValues,
+  selectImportItems,
 } from "../public/metadata-review.js";
 
 function mixedBatch() {
@@ -16,15 +25,68 @@ function mixedBatch() {
   return { files, groups, review: createMetadataReview(groups) };
 }
 
+function unrecognizedBatch() {
+  const files = [
+    { id: "item-0", relPath: "notes/pinout.md", snippet: "# Board pinout\nPA1 -> LED" },
+    { id: "item-1", relPath: "docs/checklist.txt", snippet: "power rail check" },
+  ];
+  const groups = detectMetadata(files);
+  return { files, groups, review: createMetadataReview(groups) };
+}
+
 describe("panel metadata review", () => {
-  it("submits only explicit confirmations using the original batch group indices", () => {
+  it("auto-adopts unambiguous metadata while keeping conflicted fields blank until resolved", () => {
     const { review, groups } = mixedBatch();
-    expect(confirmedImports(review)).toEqual([]);
-    groups.forEach(group => review.confirmed.set(group, reviewValues(review, group)));
-    expect(confirmedImports(review)).toHaveLength(2);
-    review.index = 1;
+    const cubeIdx = groups.findIndex(g => g.root === "stm32cubef4");
+    const espIdx = groups.findIndex(g => g.root.startsWith("esp-idf"));
+    const auto = confirmedImports(review);
+
+    expect(auto).toHaveLength(2);
+    expect(auto.find(entry => entry.group === cubeIdx)?.values).toEqual(reviewValues(review, groups[cubeIdx]));
+    const espAuto = auto.find(entry => entry.group === espIdx);
+    expect(espAuto?.values.sdk).toBe("ESP-IDF");
+    expect(espAuto?.values.version).toBe("5.3.2");
+    expect(espAuto?.values.model).toBe("");
+
+    review.index = espIdx;
     review.onlyGroup = true;
-    expect(confirmedImports(review)).toEqual([{ group: 1, values: reviewValues(review, groups[1]) }]);
+    expect(confirmedImports(review)).toEqual([{ group: espIdx, values: reviewValues(review, groups[espIdx]) }]);
+  });
+
+  it("suppresses auto-adoption when disabled or dismissed while preserving explicit empty confirmations", () => {
+    const { review, groups } = mixedBatch();
+    const cubeIdx = groups.findIndex(g => g.root === "stm32cubef4");
+    const espIdx = groups.findIndex(g => g.root.startsWith("esp-idf"));
+    const cube = groups[cubeIdx]!;
+    const esp = groups[espIdx]!;
+
+    review.dismissed.add(esp);
+    expect(reviewValues(review, esp)).toEqual({ vendor: "", series: "", model: "", sdk: "", version: "" });
+    expect(confirmedImports(review)).toEqual([{ group: cubeIdx, values: reviewValues(review, cube) }]);
+
+    review.enabled = false;
+    expect(confirmedImports(review)).toEqual([]);
+
+    const cleared = { vendor: "", series: "", model: "", sdk: "", version: "" };
+    review.confirmed.set(cube, cleared);
+    expect(confirmedImports(review)).toEqual([{ group: cubeIdx, values: cleared }]);
+  });
+
+  it("reports whether a group or batch has detected or manually confirmed metadata", () => {
+    const empty = unrecognizedBatch();
+    expect(empty.groups.length).toBeGreaterThan(0);
+    expect(hasDetectedMetadata(empty.groups[0]!)).toBe(false);
+    expect(hasBatchMetadata(empty.review)).toBe(false);
+
+    empty.review.confirmed.set(empty.groups[0]!, {
+      vendor: "ST", series: "STM32F4", model: "", sdk: "", version: "",
+    });
+    expect(hasDetectedMetadata(empty.groups[0]!)).toBe(false);
+    expect(hasBatchMetadata(empty.review)).toBe(true);
+
+    const detected = mixedBatch();
+    expect(detected.groups.every(group => hasDetectedMetadata(group))).toBe(true);
+    expect(hasBatchMetadata(detected.review)).toBe(true);
   });
 
   it("keeps scoped candidates out of pack names and preserves manual corrections for one batch", () => {
@@ -56,22 +118,68 @@ describe("panel metadata review", () => {
     expect(esp.fields.model.candidates).toHaveLength(2);
   });
 
-  it("excludes other groups by ID without losing overrides when restoring all", () => {
+  it("scopes single-group imports via itemIds and keepRemaining without polluting overrides", () => {
     const { review, files, groups } = mixedBatch();
     review.index = groups.findIndex(g => g.root === "stm32cubef4");
     const overrides = {
       "item-0": { category: "sdk", relPath: "renamed.h" },
       "item-2": { category: "note", relPath: "esp.md" },
     };
+
     review.onlyGroup = true;
     const selected = selectImportItems(review, files, overrides);
     expect(selected.items.map((i: { id: string }) => i.id)).toEqual(["item-0", "item-1"]);
-    expect(selected.overrides).toEqual({
-      "item-0": overrides["item-0"], "item-2": { category: "ignore" }, "item-3": { category: "ignore" },
-    });
+    expect(selected.itemIds).toEqual(["item-0", "item-1"]);
+    expect(selected.keepRemaining).toBe(true);
+    expect(selected.overrides).toEqual({ "item-0": overrides["item-0"] });
+    expect("item-2" in selected.overrides).toBe(false);
+    expect("item-3" in selected.overrides).toBe(false);
+
     review.onlyGroup = false;
-    expect(selectImportItems(review, files, overrides)).toEqual({ items: files, overrides });
+    expect(selectImportItems(review, files, overrides)).toEqual({
+      items: files,
+      itemIds: undefined,
+      overrides,
+      keepRemaining: false,
+    });
     expect(overrides["item-2"].relPath).toBe("esp.md");
+  });
+
+  it("reconciles conflict approvals without wiping unaffected items", () => {
+    const approved = new Map([
+      ["item-0", { target: "sdk/a.h", existingHash: "aaa111" }],
+      ["item-1", { target: "sdk/b.h", existingHash: "bbb222" }],
+      ["item-2", { target: "sdk/c.h", existingHash: "ccc333" }],
+      ["item-3", { target: "sdk/d.h", existingHash: "ddd444" }],
+    ]);
+    const previewItems = [
+      { id: "item-0", status: "conflict", target: "sdk/a.h", comparison: { existing: "aaa111" } },
+      { id: "item-1", status: "conflict", target: "sdk/b.h", comparison: { existing: "bbb999" } },
+      { id: "item-2", status: "conflict", target: "sdk/v2/c.h", comparison: { existing: "ccc333" } },
+      { id: "item-3", status: "new", target: "sdk/d.h" },
+    ];
+
+    const { next, dropped } = reconcileApproved(approved, previewItems);
+    expect(dropped).toBe(3);
+    expect(Array.from(next.entries())).toEqual([
+      ["item-0", { target: "sdk/a.h", existingHash: "aaa111" }],
+    ]);
+  });
+
+  it("generates valid deterministic pack slugs for ASCII, mixed, and pure Chinese names", () => {
+    const slugPattern = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+    expect(generatePackSlug("STM32F407VG")).toBe("stm32f407vg");
+    expect(generatePackSlug("  Drone FC_v2.1  ")).toBe("drone-fc_v2.1");
+    expect(generatePackSlug("飞控主板 STM32F4")).toBe("stm32f4");
+
+    const cnSlug1 = generatePackSlug("飞控主板");
+    const cnSlug2 = generatePackSlug("  飞控主板  ");
+    const cnSlugOther = generatePackSlug("电机驱动板");
+    expect(cnSlug1).toMatch(/^pack-[0-9a-f]{6}$/);
+    expect(slugPattern.test(cnSlug1)).toBe(true);
+    expect(cnSlug1).toBe(cnSlug2);
+    expect(cnSlug1).not.toBe(cnSlugOther);
+    expect(generatePackSlug("   ")).toBe("");
   });
 
   it("only offers a unique matching chip pack and never substitutes a family for a specific model", () => {
