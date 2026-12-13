@@ -119,6 +119,7 @@ function createWindow(url) {
     minHeight: 640,
     title: "Embedded Vault",
     backgroundColor: "#f8fafc",
+    ...(process.platform === "linux" ? { icon: path.join(__dirname, "icon.png") } : {}),
     webPreferences: {
       preload: path.join(__dirname, "preload.cjs"),
       contextIsolation: true,

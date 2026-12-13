@@ -259,13 +259,16 @@ function buildMcpClientConfig(
 ): { mcpConfigJson: string; cliCommand: string } {
   const args = [RESOLVED_MCP_BIN, "--vault", vaultDir, ...scopeArgs];
   const windowsApp = process.platform === "win32" && !!process.versions.electron;
-  const command = windowsApp ? process.execPath : "node";
+  const linuxApp =
+    process.platform === "linux" && !!process.versions.electron && !process.env.APPIMAGE;
+  const bundledElectron = windowsApp || linuxApp;
+  const command = bundledElectron ? process.execPath : "node";
   const mcpConfigJson = JSON.stringify(
     {
       mcpServers: {
         "embedded-vault": {
           command,
-          ...(windowsApp ? { env: { ELECTRON_RUN_AS_NODE: "1" } } : {}),
+          ...(bundledElectron ? { env: { ELECTRON_RUN_AS_NODE: "1" } } : {}),
           args,
         },
       },
@@ -275,7 +278,9 @@ function buildMcpClientConfig(
   );
   const cliCommand = windowsApp
     ? `& { $old=$env:ELECTRON_RUN_AS_NODE; try { $env:ELECTRON_RUN_AS_NODE='1'; & ${[command, ...args].map(arg => "'" + arg.replaceAll("'", "''") + "'").join(" ")} } finally { $env:ELECTRON_RUN_AS_NODE=$old } }`
-    : [command, ...args].map(shellArg).join(" ");
+    : linuxApp
+      ? `ELECTRON_RUN_AS_NODE=1 ${[command, ...args].map(shellArg).join(" ")}`
+      : [command, ...args].map(shellArg).join(" ");
   return { mcpConfigJson, cliCommand };
 }
 

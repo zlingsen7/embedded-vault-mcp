@@ -2,7 +2,7 @@
   "name": "embedded-vault-desktop",
   "version": "0.2.0",
   "private": true,
-  "description": "Windows and macOS desktop application for Embedded Vault MCP",
+  "description": "Windows, Linux, and macOS desktop application for Embedded Vault MCP",
   "main": "main.cjs",
   "scripts": {
     "start": "electron .",
