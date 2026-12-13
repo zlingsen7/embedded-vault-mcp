@@ -2,7 +2,7 @@ const path = require("node:path");
 const os = require("node:os");
 const net = require("node:net");
 const { pathToFileURL } = require("node:url");
-const { app, BrowserWindow, Menu, dialog, shell } = require("electron");
+const { app, BrowserWindow, Menu, dialog, ipcMain, shell } = require("electron");
 
 let mainWindow = null;
 let serverHandle = null;
@@ -120,6 +120,7 @@ function createWindow(url) {
     title: "Embedded Vault",
     backgroundColor: "#f8fafc",
     webPreferences: {
+      preload: path.join(__dirname, "preload.cjs"),
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
@@ -147,6 +148,14 @@ function createWindow(url) {
 
 app.whenReady().then(async () => {
   buildAppMenu();
+  ipcMain.handle("vault:pick-path", async (event, mode) => {
+    const properties = mode === "file" ? ["openFile"] : ["openDirectory"];
+    const parentWindow = BrowserWindow.fromWebContents(event.sender) ?? mainWindow;
+    const result = parentWindow
+      ? await dialog.showOpenDialog(parentWindow, { properties })
+      : await dialog.showOpenDialog({ properties });
+    return result.canceled ? null : (result.filePaths[0] ?? null);
+  });
   try {
     const url = await startBackend();
     await createWindow(url);

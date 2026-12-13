@@ -58,6 +58,10 @@ fs.copyFileSync(
   path.join(__dirname, "main.cjs"),
   path.join(stageDir, "main.cjs")
 );
+fs.copyFileSync(
+  path.join(__dirname, "preload.cjs"),
+  path.join(stageDir, "preload.cjs")
+);
 fs.cpSync(path.join(rootDir, "dist"), path.join(stageDir, "dist"), {
   recursive: true,
   filter: file => fs.statSync(file).isDirectory() || file.endsWith(".js"),
@@ -85,7 +89,7 @@ if (windows) {
       // The index worker and MCP stdio process need real filesystem paths.
       asar: false,
       npmRebuild: false,
-      files: ["dist/**", "public/**", "main.cjs", "package.json"],
+      files: ["dist/**", "public/**", "main.cjs", "preload.cjs", "package.json"],
       win: { icon: path.join(__dirname, "icon.ico"), artifactName: base + ".${ext}" },
       nsis: {
         artifactName: base + "-Setup.exe",
