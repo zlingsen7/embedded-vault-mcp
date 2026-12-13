@@ -13,6 +13,7 @@ export interface ClassificationResult {
 
 export interface ClassificationContext {
   exampleProjectRoots?: ReadonlySet<string>;
+  buildOutputDirs?: ReadonlySet<string>;
 }
 
 export interface BatchClassifyInput {
@@ -129,8 +130,6 @@ const IGNORED_DIRS = new Set([
   ".idea",
   ".settings",
   "node_modules",
-  "debug",
-  "release",
   "build",
   "objects",
   "listings",
@@ -138,6 +137,8 @@ const IGNORED_DIRS = new Set([
   "out",
   "rte",
 ]);
+
+const BUILD_OUTPUT_DIRS = new Set(["debug", "release"]);
 
 const IGNORED_FILES = new Set([".ds_store", "thumbs.db"]);
 
@@ -431,17 +432,36 @@ function parsePathSegments(relPath: string): {
   return { normalized, baseName, dirSegments, lowerBase, ext };
 }
 
-function getIgnoredReason(parts: {
-  normalized: string;
-  baseName: string;
-  dirSegments: readonly string[];
-  lowerBase: string;
-  ext: string;
-}): string | null {
+function hasBuildOutputDir(
+  dirSegments: readonly string[],
+  buildOutputDirs?: ReadonlySet<string>,
+): boolean {
+  if (!buildOutputDirs || buildOutputDirs.size === 0 || dirSegments.length === 0) {
+    return false;
+  }
+  for (let len = 1; len <= dirSegments.length; len += 1) {
+    const prefix = dirSegments.slice(0, len).join("/");
+    if (buildOutputDirs.has(prefix) || buildOutputDirs.has(prefix.toLowerCase())) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function getIgnoredReason(
+  parts: {
+    normalized: string;
+    baseName: string;
+    dirSegments: readonly string[];
+    lowerBase: string;
+    ext: string;
+  },
+  buildOutputDirs?: ReadonlySet<string>,
+): string | null {
   if (IGNORED_FILES.has(parts.lowerBase)) {
     return `Ignored OS artifact "${parts.baseName}"`;
   }
-  if (parts.dirSegments.some(isIgnoredDir)) {
+  if (parts.dirSegments.some(isIgnoredDir) || hasBuildOutputDir(parts.dirSegments, buildOutputDirs)) {
     return `Ignored build or VCS directory in "${parts.normalized}"`;
   }
   if (IGNORED_EXTENSIONS.has(parts.ext)) {
@@ -461,7 +481,7 @@ export function classifyFile(
   const parts = parsePathSegments(relPath);
   const { normalized, baseName, dirSegments, lowerBase, ext } = parts;
 
-  const ignoredReason = getIgnoredReason(parts);
+  const ignoredReason = getIgnoredReason(parts, context?.buildOutputDirs);
   if (ignoredReason !== null) {
     return {
       category: "ignore",
@@ -562,11 +582,42 @@ export function classifyFile(
 export function classifyBatch(
   entries: readonly BatchClassifyInput[],
 ): Map<string, ClassificationResult> {
+  const parsedEntries = entries.map((entry) => ({
+    entry,
+    parts: parsePathSegments(entry.relPath),
+  }));
+  const buildOutputDirs = new Set<string>();
+
+  for (const { parts } of parsedEntries) {
+    const { dirSegments, lowerBase, ext } = parts;
+    let deepestBuildDirIndex = -1;
+    let sawIgnoredDir = false;
+    for (let i = 0; i < dirSegments.length; i += 1) {
+      const seg = dirSegments[i]!;
+      if (BUILD_OUTPUT_DIRS.has(seg.toLowerCase())) {
+        deepestBuildDirIndex = i;
+        if (sawIgnoredDir) {
+          buildOutputDirs.add(dirSegments.slice(0, i + 1).join("/").toLowerCase());
+        }
+      }
+      if (isIgnoredDir(seg)) {
+        sawIgnoredDir = true;
+      }
+    }
+    if (
+      deepestBuildDirIndex >= 0 &&
+      (IGNORED_EXTENSIONS.has(ext) || IGNORED_TOOL_JSON_FILES.has(lowerBase))
+    ) {
+      buildOutputDirs.add(
+        dirSegments.slice(0, deepestBuildDirIndex + 1).join("/").toLowerCase(),
+      );
+    }
+  }
+
   const exampleProjectRoots = new Set<string>();
 
-  for (const entry of entries) {
-    const parts = parsePathSegments(entry.relPath);
-    if (getIgnoredReason(parts) !== null) {
+  for (const { entry, parts } of parsedEntries) {
+    if (getIgnoredReason(parts, buildOutputDirs) !== null) {
       continue;
     }
     const { dirSegments, ext } = parts;
@@ -584,7 +635,7 @@ export function classifyBatch(
     }
   }
 
-  const context: ClassificationContext = { exampleProjectRoots };
+  const context: ClassificationContext = { exampleProjectRoots, buildOutputDirs };
   const results = new Map<string, ClassificationResult>();
   for (const entry of entries) {
     results.set(entry.relPath, classifyFile(entry.relPath, entry.snippet, context));

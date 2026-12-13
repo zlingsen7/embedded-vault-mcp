@@ -1168,3 +1168,139 @@ it("requires a fresh preview and explicit consent before replacing a file in a b
   expect(fs.readFileSync(existing, "utf8")).toBe("new");
   expect(db.listAssets({ packIds: ["chip:demo"] })).toHaveLength(2);
 });
+
+it("commits selected itemIds with keepRemaining and lets remaining items commit to another pack", async () => {
+  const { baseUrl, vaultDir, vault, db } = await startTestServer();
+  vault.createSharedPack({ kind: "chip", slug: "stm32f407", name: "STM32F407VG" });
+  vault.createSharedPack({ kind: "component", slug: "mpu6050", name: "MPU6050 IMU" });
+
+  const form = new FormData();
+  form.append(
+    "files",
+    new Blob([
+      zipSync({
+        "package.xml": strToU8('<Package><PackDescription Release="FW.F4.1.28.0"/></Package>'),
+        "Drivers/stm32f4xx_hal_spi.h": strToU8(HAL_SPI_HEADER),
+        "Debug/build.o": strToU8("obj"),
+      }),
+    ]),
+    "STM32Cube_FW_F4_V1.28.0.zip",
+  );
+  form.append(
+    "files",
+    new Blob([Buffer.from("int mpu6050_read_accel(void);\n", "utf8")]),
+    "mpu6050.h",
+  );
+
+  const staged = await fetchJson<StagedBatch>(`${baseUrl}/api/ingest/stage-upload`, {
+    method: "POST",
+    body: form,
+  });
+  expect(staged.status).toBe(200);
+
+  const stmItem = staged.data.items.find((i) => i.relPath === "Drivers/stm32f4xx_hal_spi.h")!;
+  const mpuItem = staged.data.items.find((i) => i.relPath === "mpu6050.h")!;
+  const debugItem = staged.data.ignoredItems.find((i) => i.relPath === "Debug/build.o")!;
+  expect(stmItem).toBeDefined();
+  expect(mpuItem).toBeDefined();
+  expect(debugItem).toBeDefined();
+
+  const endpoint = `${baseUrl}/api/ingest/batches/${staged.data.batchId}`;
+  const post = <T>(route: string, body: unknown) =>
+    fetchJson<T>(endpoint + route, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+
+  const emptyErr = await post<{ error: string }>("/commit", {
+    packKind: "chip",
+    packSlug: "stm32f407",
+    itemIds: [],
+  });
+  expect(emptyErr.status).toBe(400);
+
+  const unknownErr = await post<{ error: string }>("/commit", {
+    packKind: "chip",
+    packSlug: "stm32f407",
+    itemIds: ["item-9999"],
+  });
+  expect(unknownErr.status).toBe(400);
+
+  const scopedPreview = await post<{ items: Array<{ id: string }> }>("/preview", {
+    packKind: "chip",
+    packSlug: "stm32f407",
+    itemIds: [stmItem.id],
+  });
+  expect(scopedPreview.status).toBe(200);
+  expect(scopedPreview.data.items.map((i) => i.id)).toEqual([stmItem.id]);
+
+  const stmGroupIdx = staged.data.metadataGroups.findIndex((g) => g.itemIds.includes(stmItem.id));
+  expect(stmGroupIdx).toBeGreaterThanOrEqual(0);
+
+  const firstCommit = await post<{
+    packId: string;
+    importedCount: number;
+    skippedCount: number;
+    remainingBatch?: StagedBatch;
+  }>("/commit", {
+    packKind: "chip",
+    packSlug: "stm32f407",
+    itemIds: [stmItem.id],
+    keepRemaining: true,
+    confirmations: [
+      {
+        group: stmGroupIdx,
+        values: { vendor: "ST", series: "STM32F4", model: "", sdk: "STM32CubeF4", version: "1.28.0" },
+      },
+    ],
+  });
+  expect(firstCommit.status).toBe(200);
+  expect(firstCommit.data.packId).toBe("chip:stm32f407");
+  expect(firstCommit.data.importedCount).toBe(1);
+  expect(firstCommit.data.skippedCount).toBe(0);
+  expect(firstCommit.data.remainingBatch).toBeDefined();
+  expect(firstCommit.data.remainingBatch!.items.map((i) => i.id)).toEqual([mpuItem.id]);
+  expect(firstCommit.data.remainingBatch!.ignoredItems.map((i) => i.id)).toContain(debugItem.id);
+  expect(
+    firstCommit.data.remainingBatch!.metadataGroups.every(
+      (g) => g.itemIds.length > 0 && !g.itemIds.includes(stmItem.id),
+    ),
+  ).toBe(true);
+
+  const batchDir = path.join(vaultDir, ".staging", staged.data.batchId);
+  expect(fs.existsSync(path.join(batchDir, "batch.json"))).toBe(true);
+  const persistedBatch = JSON.parse(
+    fs.readFileSync(path.join(batchDir, "batch.json"), "utf8"),
+  ) as StagedBatch;
+  expect(persistedBatch.items.map((i) => i.id)).toEqual([mpuItem.id]);
+  expect(fs.existsSync(stmItem.stagedAbsPath)).toBe(false);
+  expect(fs.existsSync(mpuItem.stagedAbsPath)).toBe(true);
+
+  expect(db.getAssetByPath("chip:stm32f407", "sdk/Drivers/stm32f4xx_hal_spi.h")).not.toBeNull();
+  expect(db.getAssetByPath("chip:stm32f407", "sdk/mpu6050.h")).toBeNull();
+  expect(db.getAssetByPath("component:mpu6050", "sdk/mpu6050.h")).toBeNull();
+
+  const remainingIds = [
+    ...firstCommit.data.remainingBatch!.items.map((i) => i.id),
+    ...firstCommit.data.remainingBatch!.ignoredItems.map((i) => i.id),
+  ];
+  const secondCommit = await post<{
+    packId: string;
+    importedCount: number;
+    skippedCount: number;
+    remainingBatch?: StagedBatch;
+  }>("/commit", {
+    packKind: "component",
+    packSlug: "mpu6050",
+    itemIds: remainingIds,
+    keepRemaining: true,
+  });
+  expect(secondCommit.status).toBe(200);
+  expect(secondCommit.data.packId).toBe("component:mpu6050");
+  expect(secondCommit.data.importedCount).toBe(1);
+  expect(secondCommit.data.skippedCount).toBe(remainingIds.length - 1);
+  expect(secondCommit.data.remainingBatch).toBeUndefined();
+  expect(fs.existsSync(batchDir)).toBe(false);
+  expect(db.getAssetByPath("component:mpu6050", "sdk/mpu6050.h")).not.toBeNull();
+});

@@ -160,6 +160,8 @@ const CommitBatchSchema = z.object({
   packKind: PackKindSchema,
   packSlug: PackSlugSchema,
   overrides: z.record(z.string(), BatchOverrideSchema).optional(),
+  itemIds: z.array(z.string().min(1)).min(1).optional(),
+  keepRemaining: z.boolean().optional(),
 });
 
 const UpsertNoteSchema = z.object({

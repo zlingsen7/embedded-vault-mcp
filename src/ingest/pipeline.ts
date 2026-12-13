@@ -115,6 +115,8 @@ export interface CommitBatchOptions {
   packKind: PackKind;
   packSlug: string;
   overrides?: Record<string, BatchItemOverride>;
+  itemIds?: string[];
+  keepRemaining?: boolean;
 }
 
 export interface CommitImportResult {
@@ -122,6 +124,7 @@ export interface CommitImportResult {
   importedCount: number;
   skippedCount: number;
   indexResult: PackIndexResult;
+  remainingBatch?: StagedBatch;
 }
 
 export interface ReclassifyVaultAssetInput {
@@ -867,10 +870,28 @@ export class IngestionManager {
     const batchDir = this.resolveBatchDir(batchId);
     this.assertNoRecovery(batchDir);
     const batch = this.getBatch(batchId);
+    const allItems = [...batch.items, ...batch.ignoredItems];
+    let selectedIds: Set<string> | null = null;
+    if (opts.itemIds !== undefined) {
+      if (opts.itemIds.length === 0) {
+        throw new Error("Invalid itemIds: cannot be empty");
+      }
+      const knownIds = new Set(allItems.map((item) => item.id));
+      selectedIds = new Set<string>();
+      for (const id of opts.itemIds) {
+        if (!knownIds.has(id)) {
+          throw new Error(`Invalid unknown batch item ID "${id}"`);
+        }
+        selectedIds.add(id);
+      }
+    }
+    const activeItems = selectedIds
+      ? allItems.filter((item) => selectedIds.has(item.id))
+      : allItems;
     const targets: ImportTarget[] = [];
     const dirs = new Map<AssetCategory, string>();
     const ignored: string[] = [];
-    for (const item of [...batch.items, ...batch.ignoredItems]) {
+    for (const item of activeItems) {
       const overrides = opts.overrides;
       const override = overrides?.[item.id] ??
         (overrides && !/^item-\d+$/.test(item.relPath) && Object.hasOwn(overrides, item.relPath)
@@ -900,7 +921,7 @@ export class IngestionManager {
       });
     }
     const plan = planImport(batchId, makePackId(kind, slug), root, targets, ignored);
-    return { plan, kind, slug, root, batchDir, batch };
+    return { plan, kind, slug, root, batchDir, batch, selectedIds };
   }
 
   previewBatch(batchId: string, opts: CommitBatchOptions): ImportPreview {
@@ -908,7 +929,7 @@ export class IngestionManager {
   }
 
   commitBatch(batchId: string, opts: CommitBatchOptions): CommitImportResult {
-    const { plan, kind, slug, root, batchDir, batch } = this.prepareBatch(batchId, opts);
+    const { plan, kind, slug, root, batchDir, batch, selectedIds } = this.prepareBatch(batchId, opts);
     validatePlan(plan, opts.previewId);
     const confirmed = new Map<string, ConfirmedValues>();
     for (const { group, values } of ConfirmationSchema.array().parse(opts.confirmations ?? [])) {
@@ -954,16 +975,69 @@ export class IngestionManager {
         }
       }, () => this.indexer.indexPack(kind, slug, { pdfSubtypeOverrides, importedPaths })),
     );
-    try {
-      fs.rmSync(batchDir, { recursive: true, force: true });
-    } catch (err) {
-      indexResult.warnings.push(`Imported successfully, but staging cleanup failed: ${err}`);
+    const remainingItems = selectedIds
+      ? batch.items.filter((item) => !selectedIds.has(item.id))
+      : [];
+    const remainingIgnored = selectedIds
+      ? batch.ignoredItems.filter((item) => !selectedIds.has(item.id))
+      : [];
+    const shouldKeepRemaining =
+      opts.keepRemaining === true &&
+      selectedIds !== null &&
+      (remainingItems.length > 0 || remainingIgnored.length > 0);
+
+    let remainingBatch: StagedBatch | undefined;
+    if (shouldKeepRemaining) {
+      const remainingIdSet = new Set([
+        ...remainingItems.map((item) => item.id),
+        ...remainingIgnored.map((item) => item.id),
+      ]);
+      remainingBatch = {
+        ...batch,
+        items: remainingItems,
+        ignoredItems: remainingIgnored,
+        metadataGroups: batch.metadataGroups
+          .map((group) => ({
+            ...group,
+            itemIds: group.itemIds.filter((id) => remainingIdSet.has(id)),
+          }))
+          .filter((group) => group.itemIds.length > 0),
+      };
+      this.writeBatchManifest(batchDir, remainingBatch);
+
+      const remainingPaths = new Set(
+        [...remainingItems, ...remainingIgnored].map((item) => path.resolve(item.stagedAbsPath)),
+      );
+      try {
+        fs.rmSync(path.join(batchDir, "recovery"), { recursive: true, force: true });
+      } catch (err) {
+        indexResult.warnings.push(`Imported successfully, but recovery cleanup failed: ${err}`);
+      }
+      for (const item of [...batch.items, ...batch.ignoredItems]) {
+        if (!selectedIds.has(item.id)) continue;
+        if (remainingPaths.has(path.resolve(item.stagedAbsPath))) continue;
+        try {
+          const stagedFile = resolveSafePath(batchDir, path.relative(batchDir, item.stagedAbsPath));
+          fs.rmSync(stagedFile, { force: true });
+        } catch (err) {
+          indexResult.warnings.push(
+            `Imported successfully, but staged file cleanup failed for "${item.relPath}": ${err}`,
+          );
+        }
+      }
+    } else {
+      try {
+        fs.rmSync(batchDir, { recursive: true, force: true });
+      } catch (err) {
+        indexResult.warnings.push(`Imported successfully, but staging cleanup failed: ${err}`);
+      }
     }
     return {
       packId: plan.preview.packId,
       importedCount: importedPaths.size,
       skippedCount: plan.preview.items.length - importedPaths.size,
       indexResult,
+      ...(remainingBatch ? { remainingBatch } : {}),
     };
   }
 

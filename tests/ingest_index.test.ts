@@ -481,6 +481,39 @@ describe("rule-based classifier and peripheral detection", () => {
     expect(results.get("ArduinoBlink/blink.cpp")?.category).toBe("example");
     expect(results.get("ArduinoBlink/led.h")?.category).toBe("example");
   });
+
+  it("preserves vendor Release/ materials while ignoring Debug/Release build output dirs", () => {
+    const standalonePdf = classifyFile("Release/STM32_Datasheet.pdf");
+    expect(standalonePdf.category).toBe("pdf");
+    expect(standalonePdf.pdfSubtype).toBe("datasheet");
+    const standaloneObj = classifyFile("Debug/main.o");
+    expect(standaloneObj.category).toBe("ignore");
+    expect(standaloneObj.confidence).toBe("high");
+
+    const results = classifyBatch([
+      { relPath: "Release/STM32_Datasheet.pdf" },
+      { relPath: "Release/Drivers/hal_spi.h", snippet: "void HAL_SPI_Init(void);" },
+      { relPath: "Release/Examples/SPI/main.c", snippet: "int main(void) { return 0; }" },
+      { relPath: "Release/Examples/SPI/Debug/main.o" },
+      { relPath: "Release/Examples/SPI/Debug/generated.c", snippet: "int main(void) { return 0; }" },
+      { relPath: "Debug/main.o" },
+      { relPath: "Debug/auto_gen.c", snippet: "void debug_stub(void) {}" },
+      { relPath: "App/Release/firmware.elf" },
+      { relPath: "App/Release/auto_rel.c", snippet: "void rel_stub(void) {}" },
+    ]);
+
+    expect(results.get("Release/STM32_Datasheet.pdf")?.category).toBe("pdf");
+    expect(results.get("Release/STM32_Datasheet.pdf")?.pdfSubtype).toBe("datasheet");
+    expect(results.get("Release/Drivers/hal_spi.h")?.category).toBe("sdk");
+    expect(results.get("Release/Examples/SPI/main.c")?.category).toBe("example");
+
+    expect(results.get("Release/Examples/SPI/Debug/main.o")?.category).toBe("ignore");
+    expect(results.get("Release/Examples/SPI/Debug/generated.c")?.category).toBe("ignore");
+    expect(results.get("Debug/main.o")?.category).toBe("ignore");
+    expect(results.get("Debug/auto_gen.c")?.category).toBe("ignore");
+    expect(results.get("App/Release/firmware.elf")?.category).toBe("ignore");
+    expect(results.get("App/Release/auto_rel.c")?.category).toBe("ignore");
+  });
 });
 
 describe("structural C, SVD, examples, and note parsers", () => {
