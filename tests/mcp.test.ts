@@ -1112,7 +1112,7 @@ describe("CLI entrypoints and live stdio MCP server integration", () => {
       [DIST_CLI_BIN, "status", "--vault", fixture.vaultDir],
       { encoding: "utf8" },
     );
-    expect(statusOut).toContain("3 chip(s), 1 component(s), 2 project(s)");
+    expect(statusOut).toContain("3 chip(s), 1 component(s), 0 board(s), 2 project(s)");
     expect(statusOut).toContain("chip:stm32f407");
 
     const indexOut = execFileSync(
