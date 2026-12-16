@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import YAML from "yaml";
+import { resolveDefaultInboxDir } from "../runtime_paths.js";
 import {
   AssetCategory,
   AssetCategorySchema,
@@ -71,9 +72,11 @@ function dedupStrings(items: readonly string[]): string[] {
 
 function normalizeUses(uses?: Partial<ProjectUses>): ProjectUses {
   const parsed = ProjectUsesSchema.parse(uses ?? {});
+  const boards = dedupStrings(parsed.boards ?? []);
   return {
     chips: dedupStrings(parsed.chips),
     components: dedupStrings(parsed.components),
+    ...(boards.length > 0 ? { boards } : {}),
   };
 }
 
@@ -150,6 +153,7 @@ export class VaultManager {
   readonly vaultDir: string;
   readonly manifestPath: string;
   readonly dbPath: string;
+  readonly inboxDir: string;
   private layoutEnsured = false;
   private manifestCache: {
     mtimeMs: number;
@@ -167,6 +171,7 @@ export class VaultManager {
     this.vaultDir = path.resolve(rawDir);
     this.manifestPath = path.join(this.vaultDir, MANIFEST_FILENAME);
     this.dbPath = path.join(this.vaultDir, ".index", "vault.db");
+    this.inboxDir = resolveDefaultInboxDir(import.meta.url, this.vaultDir, vaultDir);
   }
 
   ensureLayout(): void {
@@ -176,14 +181,17 @@ export class VaultManager {
 
     fs.mkdirSync(path.join(this.vaultDir, "shared", "chips"), { recursive: true });
     fs.mkdirSync(path.join(this.vaultDir, "shared", "components"), { recursive: true });
+    fs.mkdirSync(path.join(this.vaultDir, "shared", "boards"), { recursive: true });
     fs.mkdirSync(path.join(this.vaultDir, "projects"), { recursive: true });
     fs.mkdirSync(path.join(this.vaultDir, ".index"), { recursive: true });
+    fs.mkdirSync(this.inboxDir, { recursive: true });
 
     if (!fs.existsSync(this.manifestPath)) {
       const empty: VaultManifest = {
         version: 1,
         chips: {},
         components: {},
+        boards: {},
         projects: {},
       };
       writeFileAtomic(this.manifestPath, YAML.stringify(empty));
@@ -229,7 +237,14 @@ export class VaultManager {
     const manifest = this.manifestSnapshot();
     return new Map(packIds.map(id => {
       const { kind, slug } = parsePackId(id);
-      const entries = kind === "chip" ? manifest.chips : kind === "component" ? manifest.components : manifest.projects;
+      const entries =
+        kind === "chip"
+          ? manifest.chips
+          : kind === "component"
+            ? manifest.components
+            : kind === "board"
+              ? manifest.boards
+              : manifest.projects;
       return [id, entries[slug]?.name ?? ""];
     }));
   }
@@ -256,6 +271,8 @@ export class VaultManager {
         return resolveSafePath(this.vaultDir, path.join("shared", "chips", validSlug));
       case "component":
         return resolveSafePath(this.vaultDir, path.join("shared", "components", validSlug));
+      case "board":
+        return resolveSafePath(this.vaultDir, path.join("shared", "boards", validSlug));
       case "project":
         return resolveSafePath(this.vaultDir, path.join("projects", validSlug));
       default: {
@@ -279,6 +296,15 @@ export class VaultManager {
     }
   }
 
+  private sharedBucket(
+    manifest: VaultManifest,
+    kind: SharedPackKind,
+  ): Record<string, SharedPackConfig> {
+    if (kind === "chip") return manifest.chips;
+    if (kind === "component") return manifest.components;
+    return manifest.boards;
+  }
+
   createSharedPack(input: CreateSharedPackInput): SharedPackConfig {
     const kind = SharedPackKindSchema.parse(input.kind);
     const slug = PackSlugSchema.parse(input.slug);
@@ -288,7 +314,7 @@ export class VaultManager {
     }
 
     const manifest = this.readManifest();
-    const bucket = kind === "chip" ? manifest.chips : manifest.components;
+    const bucket = this.sharedBucket(manifest, kind);
     if (bucket[slug]) {
       throw new Error(`Shared ${kind} "${slug}" already exists`);
     }
@@ -313,7 +339,7 @@ export class VaultManager {
     const kind = SharedPackKindSchema.parse(input.kind);
     const slug = PackSlugSchema.parse(input.slug);
     const manifest = this.readManifest();
-    const bucket = kind === "chip" ? manifest.chips : manifest.components;
+    const bucket = this.sharedBucket(manifest, kind);
     const existing = bucket[slug];
     if (!existing) {
       throw new Error(`Shared ${kind} "${slug}" not found`);
@@ -343,7 +369,7 @@ export class VaultManager {
     const validKind = SharedPackKindSchema.parse(kind);
     const validSlug = PackSlugSchema.parse(slug);
     const manifest = this.readManifest();
-    const bucket = validKind === "chip" ? manifest.chips : manifest.components;
+    const bucket = this.sharedBucket(manifest, validKind);
     if (!bucket[validSlug]) {
       return false;
     }
@@ -352,13 +378,22 @@ export class VaultManager {
 
     const now = new Date().toISOString();
     for (const project of Object.values(manifest.projects)) {
-      const list = validKind === "chip" ? project.uses.chips : project.uses.components;
+      const list =
+        validKind === "chip"
+          ? project.uses.chips
+          : validKind === "component"
+            ? project.uses.components
+            : (project.uses.boards ?? []);
       if (list.includes(validSlug)) {
         const filtered = list.filter((s) => s !== validSlug);
         if (validKind === "chip") {
           project.uses.chips = filtered;
-        } else {
+        } else if (validKind === "component") {
           project.uses.components = filtered;
+        } else if (filtered.length > 0) {
+          project.uses.boards = filtered;
+        } else {
+          delete project.uses.boards;
         }
         project.updatedAt = now;
       }
@@ -430,6 +465,7 @@ export class VaultManager {
         ? normalizeUses({
             chips: input.uses.chips ?? existing.uses.chips,
             components: input.uses.components ?? existing.uses.components,
+            boards: input.uses.boards ?? existing.uses.boards,
           })
         : existing.uses,
       workspacePath,
@@ -601,6 +637,7 @@ export class VaultManager {
       uses: normalizeUses({
         chips: [...existing.uses.chips, ...link.uses.chips],
         components: [...existing.uses.components, ...link.uses.components],
+        boards: [...(existing.uses.boards ?? []), ...(link.uses.boards ?? [])],
       }),
       workspacePath: resolvedWs,
       localAssets: normalizeLocalAssets({
@@ -665,7 +702,7 @@ export class VaultManager {
         workspaceDir: project.workspacePath,
         allowedPackIds: collectProjectPackIds(project),
         localAssets: structuredClone(project.localAssets),
-        description: `Scoped to project "${project.slug}" and its mounted shared packs (${project.uses.chips.length} chips, ${project.uses.components.length} components).`,
+        description: `Scoped to project "${project.slug}" and its mounted shared packs (${project.uses.chips.length} chips, ${project.uses.components.length} components${(project.uses.boards?.length ?? 0) > 0 ? `, ${project.uses.boards!.length} boards` : ""}).`,
       };
     }
 
@@ -687,6 +724,7 @@ export class VaultManager {
     const allPackIds: PackId[] = [
       ...Object.keys(manifest.chips).map((s) => makePackId("chip", s)),
       ...Object.keys(manifest.components).map((s) => makePackId("component", s)),
+      ...Object.keys(manifest.boards).map((s) => makePackId("board", s)),
       ...Object.keys(manifest.projects).map((s) => makePackId("project", s)),
     ];
 
@@ -705,6 +743,7 @@ function collectProjectPackIds(project: ProjectConfig): PackId[] {
     makePackId("project", project.slug),
     ...project.uses.chips.map((slug) => makePackId("chip", slug)),
     ...project.uses.components.map((slug) => makePackId("component", slug)),
+    ...(project.uses.boards ?? []).map((slug) => makePackId("board", slug)),
   ];
   return Array.from(new Set(ids));
 }
@@ -743,6 +782,7 @@ export function buildWorkspaceLinkConfig(
     uses: {
       chips: [...project.uses.chips],
       components: [...project.uses.components],
+      ...(project.uses.boards?.length ? { boards: [...project.uses.boards] } : {}),
     },
     ...(workspaceLocalAssets ? { local_assets: workspaceLocalAssets } : {}),
   };

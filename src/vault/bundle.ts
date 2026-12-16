@@ -70,7 +70,9 @@ export const VaultBundleManifestSchema = z
           ? manifest.chips
           : kind === "component"
             ? manifest.components
-            : manifest.projects;
+            : kind === "board"
+              ? manifest.boards
+              : manifest.projects;
       if (!bucket[slug]) {
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
@@ -286,6 +288,8 @@ function packZipPrefix(kind: PackKind, slug: PackSlug): string {
       return `shared/chips/${slug}`;
     case "component":
       return `shared/components/${slug}`;
+    case "board":
+      return `shared/boards/${slug}`;
     case "project":
       return `projects/${slug}`;
   }
@@ -335,6 +339,7 @@ function stripPortableProjectConfig(project: ProjectConfig): ProjectConfig {
     uses: {
       chips: [...project.uses.chips],
       components: [...project.uses.components],
+      ...(project.uses.boards?.length ? { boards: [...project.uses.boards] } : {}),
     },
     localAssets: emptyLocalAssets(),
     createdAt: project.createdAt,
@@ -355,6 +360,7 @@ export function exportVaultBundle(
   const manifest = vault.readManifest();
   const chips: Record<string, SharedPackConfig> = {};
   const components: Record<string, SharedPackConfig> = {};
+  const boards: Record<string, SharedPackConfig> = {};
   const projects: Record<string, ProjectConfig> = {};
   const warnings: string[] = [];
 
@@ -378,6 +384,13 @@ export function exportVaultBundle(
       }
       scope = "pack";
       components[parsed.slug] = structuredClone(comp);
+    } else if (parsed.kind === "board") {
+      const board = manifest.boards[parsed.slug];
+      if (!board) {
+        throw new Error(`Pack "board:${parsed.slug}" not found in vault`);
+      }
+      scope = "pack";
+      boards[parsed.slug] = structuredClone(board);
     } else {
       const project = manifest.projects[parsed.slug];
       if (!project) {
@@ -402,6 +415,14 @@ export function exportVaultBundle(
             warnings.push(`Mounted component "${compSlug}" not found in vault.yaml and omitted`);
           }
         }
+        for (const boardSlug of project.uses.boards ?? []) {
+          const board = manifest.boards[boardSlug];
+          if (board) {
+            boards[boardSlug] = structuredClone(board);
+          } else {
+            warnings.push(`Mounted board "${boardSlug}" not found in vault.yaml and omitted`);
+          }
+        }
       }
     }
   } else {
@@ -410,6 +431,9 @@ export function exportVaultBundle(
     }
     for (const [slug, comp] of Object.entries(manifest.components)) {
       components[slug] = structuredClone(comp);
+    }
+    for (const [slug, board] of Object.entries(manifest.boards)) {
+      boards[slug] = structuredClone(board);
     }
     for (const [slug, project] of Object.entries(manifest.projects)) {
       projects[slug] = stripPortableProjectConfig(project);
@@ -461,6 +485,9 @@ export function exportVaultBundle(
   }
   for (const slug of Object.keys(components).sort()) {
     addPackVaultFiles("component", slug);
+  }
+  for (const slug of Object.keys(boards).sort()) {
+    addPackVaultFiles("board", slug);
   }
   for (const slug of Object.keys(projects).sort()) {
     addPackVaultFiles("project", slug);
@@ -528,6 +555,7 @@ export function exportVaultBundle(
     ...(scope === "project" ? { includeMountedShared } : {}),
     chips,
     components,
+    boards,
     projects,
     ...(Object.keys(confirmed).length ? { confirmed } : {}),
   });
@@ -549,6 +577,7 @@ export function exportVaultBundle(
   const packs: PackId[] = [
     ...Object.keys(chips).sort().map((s) => makePackId("chip", s)),
     ...Object.keys(components).sort().map((s) => makePackId("component", s)),
+    ...Object.keys(boards).sort().map((s) => makePackId("board", s)),
     ...Object.keys(projects).sort().map((s) => makePackId("project", s)),
   ];
 
@@ -589,6 +618,8 @@ function parseBundleAssetPath(
       kind = "chip";
     } else if (parts[1] === "components") {
       kind = "component";
+    } else if (parts[1] === "boards") {
+      kind = "board";
     } else {
       throw new Error(`Invalid bundle shared directory in "${rawRelPath}"`);
     }
@@ -622,7 +653,9 @@ function parseBundleAssetPath(
       ? bundleManifest.chips[slug]
       : kind === "component"
         ? bundleManifest.components[slug]
-        : bundleManifest.projects[slug];
+        : kind === "board"
+          ? bundleManifest.boards[slug]
+          : bundleManifest.projects[slug];
   if (!declared) {
     throw new Error(
       `Bundle entry "${rawRelPath}" belongs to undeclared pack "${makePackId(kind, slug)}"`,
@@ -692,11 +725,11 @@ function parseAndValidateBundleManifest(
 }
 
 function buildBundlePackList(manifest: VaultBundleManifest): Array<
-  | { packId: PackId; kind: "chip" | "component"; slug: PackSlug; entry: SharedPackConfig }
+  | { packId: PackId; kind: "chip" | "component" | "board"; slug: PackSlug; entry: SharedPackConfig }
   | { packId: PackId; kind: "project"; slug: PackSlug; entry: ProjectConfig }
 > {
   const out: Array<
-    | { packId: PackId; kind: "chip" | "component"; slug: PackSlug; entry: SharedPackConfig }
+    | { packId: PackId; kind: "chip" | "component" | "board"; slug: PackSlug; entry: SharedPackConfig }
     | { packId: PackId; kind: "project"; slug: PackSlug; entry: ProjectConfig }
   > = [];
   for (const slug of Object.keys(manifest.chips).sort()) {
@@ -713,6 +746,14 @@ function buildBundlePackList(manifest: VaultBundleManifest): Array<
       kind: "component",
       slug,
       entry: manifest.components[slug]!,
+    });
+  }
+  for (const slug of Object.keys(manifest.boards).sort()) {
+    out.push({
+      packId: makePackId("board", slug),
+      kind: "board",
+      slug,
+      entry: manifest.boards[slug]!,
     });
   }
   for (const slug of Object.keys(manifest.projects).sort()) {
@@ -778,7 +819,9 @@ export async function inspectVaultBundle(
           ? Boolean(existingManifest.chips[item.slug])
           : item.kind === "component"
             ? Boolean(existingManifest.components[item.slug])
-            : Boolean(existingManifest.projects[item.slug]);
+            : item.kind === "board"
+              ? Boolean(existingManifest.boards[item.slug])
+              : Boolean(existingManifest.projects[item.slug]);
       return {
         packId: item.packId,
         kind: item.kind,
@@ -887,7 +930,9 @@ export async function importVaultBundle(
           ? Boolean(manifest.chips[item.slug])
           : item.kind === "component"
             ? Boolean(manifest.components[item.slug])
-            : Boolean(manifest.projects[item.slug]);
+            : item.kind === "board"
+              ? Boolean(manifest.boards[item.slug])
+              : Boolean(manifest.projects[item.slug]);
 
       if (existsInVault && conflictStrategy === "skip") {
         skippedPacks.push(item.packId);
@@ -907,6 +952,9 @@ export async function importVaultBundle(
       if (item.kind === "project") {
         const existing = manifest.projects[item.slug];
         if (existing && conflictStrategy === "merge") {
+          const mergedBoards = Array.from(
+            new Set([...(existing.uses.boards ?? []), ...(item.entry.uses.boards ?? [])]),
+          );
           manifest.projects[item.slug] = {
             ...existing,
             description: existing.description || item.entry.description,
@@ -915,6 +963,7 @@ export async function importVaultBundle(
               components: Array.from(
                 new Set([...existing.uses.components, ...item.entry.uses.components]),
               ),
+              ...(mergedBoards.length > 0 ? { boards: mergedBoards } : {}),
             },
             updatedAt: now,
           };
@@ -927,6 +976,7 @@ export async function importVaultBundle(
             uses: {
               chips: [...item.entry.uses.chips],
               components: [...item.entry.uses.components],
+              ...(item.entry.uses.boards?.length ? { boards: [...item.entry.uses.boards] } : {}),
             },
             localAssets: emptyLocalAssets(),
             createdAt: item.entry.createdAt,
@@ -934,7 +984,12 @@ export async function importVaultBundle(
           };
         }
       } else {
-        const bucket = item.kind === "chip" ? manifest.chips : manifest.components;
+        const bucket =
+          item.kind === "chip"
+            ? manifest.chips
+            : item.kind === "component"
+              ? manifest.components
+              : manifest.boards;
         const existing = bucket[item.slug];
         if (existing && conflictStrategy === "merge") {
           bucket[item.slug] = {

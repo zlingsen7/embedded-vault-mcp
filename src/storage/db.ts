@@ -52,6 +52,7 @@ export interface SourceRef extends CodeRef {
 }
 
 const CURRENT_SCHEMA_VERSION = 6;
+const VALID_SYMBOL_KINDS: ReadonlySet<string> = new Set(SymbolKindSchema.options);
 
 // LIKE prefix searches and register lookups use SQLite's ASCII case folding.
 const MIGRATION_V5_SQL = `
@@ -961,10 +962,10 @@ export class VaultDb {
     return new Set(rows.map(row => row.id as number));
   }
 
-  replaceCodeRefs(assetId: number, packId: PackId, refs: CodeRef[]): void {
+  replaceCodeRefs(assetId: number, packId: PackId, refs: CodeRef[], skipDelete = false): void {
     this.runInTransaction(() => {
       this.prepare("INSERT OR IGNORE INTO code_ref_files(asset_id) VALUES (?)").run(assetId);
-      this.prepare("DELETE FROM code_refs WHERE asset_id = ?").run(assetId);
+      if (!skipDelete) this.prepare("DELETE FROM code_refs WHERE asset_id = ?").run(assetId);
       const put = this.prepare(`INSERT OR IGNORE INTO code_refs(asset_id, pack_id, line, kind, target, peripheral, owner)
         VALUES (?, ?, ?, ?, ?, ?, ?)`);
       for (const ref of refs) put.run(assetId, packId, ref.line, ref.kind, ref.target, ref.peripheral, ref.owner);
@@ -1065,22 +1066,24 @@ export class VaultDb {
     }));
   }
 
-  replaceSymbolsForAsset(assetId: number, packId: string, symbols: SymbolInput[]): number {
+  replaceSymbolsForAsset(assetId: number, packId: string, symbols: SymbolInput[], skipDelete = false): number {
     const validPackId = PackIdSchema.parse(packId);
     return this.runInTransaction(() => {
-      this.prepare("DELETE FROM symbols WHERE asset_id = ?").run(assetId);
+      if (!skipDelete) this.prepare("DELETE FROM symbols WHERE asset_id = ?").run(assetId);
       const insertStmt = this.prepare(
         `INSERT INTO symbols (
           pack_id, asset_id, name, kind, peripheral, signature, doc_comment, body_preview, rel_path, start_line, end_line
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       );
       for (const sym of symbols) {
-        const kind = SymbolKindSchema.parse(sym.kind);
+        if (!VALID_SYMBOL_KINDS.has(sym.kind)) {
+          throw new Error(`Invalid symbol kind "${String(sym.kind)}"`);
+        }
         insertStmt.run(
           validPackId,
           assetId,
           sym.name,
-          kind,
+          sym.kind,
           sym.peripheral ?? null,
           sym.signature,
           sym.docComment ?? null,
@@ -1099,17 +1102,18 @@ export class VaultDb {
     assetId: number,
     packId: string,
     registers: RegisterInput[],
+    skipDelete = false,
   ): number {
     const validPackId = PackIdSchema.parse(packId);
     return this.runInTransaction(() => {
-      this.prepare("DELETE FROM registers WHERE asset_id = ?").run(assetId);
+      if (!skipDelete) this.prepare("DELETE FROM registers WHERE asset_id = ?").run(assetId);
       const insertStmt = this.prepare(
         `INSERT INTO registers (
           pack_id, asset_id, peripheral, register_name, address_offset, reset_value, size_bits, access, description, fields_json
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       );
       for (const reg of registers) {
-        const fields = RegisterFieldsArraySchema.parse(reg.fields);
+        const fields = Array.isArray(reg.fields) ? reg.fields : [];
         insertStmt.run(
           validPackId,
           assetId,
@@ -1608,8 +1612,8 @@ export class VaultDb {
     metadata?: MetadataFilter;
     limit?: number;
   }): NoteSectionRecord[] {
-    const ftsQuery = sanitizeFtsQuery(opts.query);
-    if (!ftsQuery) {
+    const trimmed = opts.query.trim();
+    if (!trimmed) {
       return [];
     }
     const filter = packFilterClause("n.pack_id", opts.packIds, opts.metadata, "child");
@@ -1617,23 +1621,90 @@ export class VaultDb {
       return [];
     }
 
-    const conditions = ["note_sections_fts MATCH ?"];
-    const params: SQLInputValue[] = [ftsQuery];
+    const limit = clampLimit(opts.limit);
+    const out: NoteSectionRecord[] = [];
+    const seenIds = new Set<number>();
 
-    if (filter.clause) {
-      conditions.push(filter.clause);
-      params.push(...filter.params);
+    const ftsQuery = sanitizeFtsQuery(trimmed);
+    if (ftsQuery) {
+      const conditions = ["note_sections_fts MATCH ?"];
+      const params: SQLInputValue[] = [ftsQuery];
+      if (filter.clause) {
+        conditions.push(filter.clause);
+        params.push(...filter.params);
+      }
+      params.push(limit);
+      const ftsRows = this.prepare(
+        `SELECT n.* FROM note_sections_fts
+         JOIN note_sections n ON n.id = note_sections_fts.rowid
+         WHERE ${conditions.join(" AND ")}
+         ORDER BY bm25(note_sections_fts), n.id ASC
+         LIMIT ?`,
+      ).all(...params);
+      for (const row of ftsRows) {
+        const rec = decodeNoteSectionRow(row);
+        out.push(rec);
+        seenIds.add(rec.id);
+      }
     }
 
-    params.push(clampLimit(opts.limit));
-    const rows = this.prepare(
-      `SELECT n.* FROM note_sections_fts
-       JOIN note_sections n ON n.id = note_sections_fts.rowid
-       WHERE ${conditions.join(" AND ")}
-       ORDER BY bm25(note_sections_fts), n.id ASC
-       LIMIT ?`,
-    ).all(...params);
-    return rows.map((row) => decodeNoteSectionRow(row));
+    if (out.length > 0) {
+      return out;
+    }
+
+    // Fallback when FTS5 returns 0 hits (e.g. CJK substrings under unicode61 or multi-keyword queries).
+    const tokens = Array.from(
+      new Set(
+        trimmed
+          .toLowerCase()
+          .split(/[\s,，、;；/+|]+/)
+          .filter((t) => t.length > 0),
+      ),
+    );
+    if (tokens.length === 0) {
+      return out;
+    }
+
+    const whereSql = filter.clause ? `WHERE ${filter.clause}` : "";
+    const allRows = this.prepare(
+      `SELECT n.* FROM note_sections n ${whereSql} ORDER BY n.id ASC`,
+    ).all(...filter.params);
+
+    const scored: Array<{ rec: NoteSectionRecord; matched: number; headingHits: number }> = [];
+    for (const rawRow of allRows) {
+      const id = rawRow.id as number;
+      if (seenIds.has(id)) continue;
+      const headingLower = String(rawRow.heading ?? "").toLowerCase();
+      const contentLower = String(rawRow.content ?? "").toLowerCase();
+      let matched = 0;
+      let headingHits = 0;
+      for (const token of tokens) {
+        const inHeading = headingLower.includes(token);
+        if (inHeading) {
+          matched += 1;
+          headingHits += 1;
+        } else if (contentLower.includes(token)) {
+          matched += 1;
+        }
+      }
+      if (matched > 0) {
+        scored.push({ rec: decodeNoteSectionRow(rawRow), matched, headingHits });
+      }
+    }
+
+    const allMatched = scored.filter((item) => item.matched === tokens.length);
+    const pool = allMatched.length > 0 ? allMatched : scored;
+    pool.sort((a, b) => {
+      if (b.matched !== a.matched) return b.matched - a.matched;
+      if (b.headingHits !== a.headingHits) return b.headingHits - a.headingHits;
+      return a.rec.id - b.rec.id;
+    });
+
+    for (const item of pool) {
+      if (out.length >= limit) break;
+      out.push(item.rec);
+    }
+    return out;
   }
 
   getStats(packIds?: string[], metadata?: MetadataFilter): VaultStats {

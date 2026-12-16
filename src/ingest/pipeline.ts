@@ -260,7 +260,9 @@ function assertPackExists(vault: VaultManager, kind: PackKind, slug: string): vo
       ? Boolean(manifest.chips[slug])
       : kind === "component"
         ? Boolean(manifest.components[slug])
-        : Boolean(manifest.projects[slug]);
+        : kind === "board"
+          ? Boolean(manifest.boards[slug])
+          : Boolean(manifest.projects[slug]);
   if (!exists) {
     throw new Error(`Target pack "${makePackId(kind, slug)}" does not exist in vault`);
   }

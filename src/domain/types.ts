@@ -1,9 +1,9 @@
 import { z } from "zod";
 
-export const SharedPackKindSchema = z.enum(["chip", "component"]);
+export const SharedPackKindSchema = z.enum(["chip", "component", "board"]);
 export type SharedPackKind = z.infer<typeof SharedPackKindSchema>;
 
-export const PackKindSchema = z.enum(["chip", "component", "project"]);
+export const PackKindSchema = z.enum(["chip", "component", "board", "project"]);
 export type PackKind = z.infer<typeof PackKindSchema>;
 
 export const AssetCategorySchema = z.enum(["sdk", "svd", "example", "note", "pdf"]);
@@ -85,6 +85,7 @@ export type SharedPackConfig = z.infer<typeof SharedPackConfigSchema>;
 export const ProjectUsesSchema = z.object({
   chips: z.array(PackSlugSchema).default([]),
   components: z.array(PackSlugSchema).default([]),
+  boards: z.array(PackSlugSchema).optional(),
 });
 export type ProjectUses = z.infer<typeof ProjectUsesSchema>;
 
@@ -123,6 +124,7 @@ export type ProjectConfig = z.infer<typeof ProjectConfigSchema>;
 export const ManifestPacksSchema = z.object({
   chips: z.record(PackSlugSchema, SharedPackConfigSchema).default({}),
   components: z.record(PackSlugSchema, SharedPackConfigSchema).default({}),
+  boards: z.record(PackSlugSchema, SharedPackConfigSchema).default({}),
   projects: z.record(PackSlugSchema, ProjectConfigSchema).default({}),
 });
 
@@ -142,6 +144,15 @@ export function validateManifestPacks(manifest: z.infer<typeof ManifestPacksSche
         code: z.ZodIssueCode.custom,
         path: ["components", key],
         message: `Component entry "${key}" must have kind "component" and slug "${key}"`,
+      });
+    }
+  }
+  for (const [key, entry] of Object.entries(manifest.boards)) {
+    if (entry.kind !== "board" || entry.slug !== key) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["boards", key],
+        message: `Board entry "${key}" must have kind "board" and slug "${key}"`,
       });
     }
   }

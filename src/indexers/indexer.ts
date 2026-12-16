@@ -222,6 +222,10 @@ export class VaultIndexer {
       if (!manifest.components[validSlug]) {
         throw new Error(`Component pack "${validSlug}" not found in vault manifest`);
       }
+    } else if (validKind === "board") {
+      if (!manifest.boards[validSlug]) {
+        throw new Error(`Board pack "${validSlug}" not found in vault manifest`);
+      }
     } else {
       projectConfig = manifest.projects[validSlug];
       if (!projectConfig) {
@@ -362,6 +366,7 @@ export class VaultIndexer {
           origin: candidate.origin,
         });
 
+        const isNewAsset = !existing;
         try {
           if (isCodeCategory) {
             const refs: CodeRef[] = [];
@@ -381,7 +386,7 @@ export class VaultIndexer {
 
               if (shouldParseC && !isBinary) {
                 const symbols = parseCSymbols(text, candidate.relPath, refs);
-                symbolsIndexed += this.db.replaceSymbolsForAsset(asset.id, packId, symbols);
+                symbolsIndexed += this.db.replaceSymbolsForAsset(asset.id, packId, symbols, isNewAsset);
               } else if (existing) {
                 this.db.replaceSymbolsForAsset(asset.id, packId, []);
               }
@@ -389,12 +394,12 @@ export class VaultIndexer {
               this.db.deleteCodeContentForAsset(asset.id);
               this.db.replaceSymbolsForAsset(asset.id, packId, []);
             }
-            this.db.replaceCodeRefs(asset.id, packId, refs);
+            this.db.replaceCodeRefs(asset.id, packId, refs, isNewAsset);
           } else if (candidate.category === "svd") {
             if (SVD_EXTENSIONS.has(ext)) {
               const text = (buf ?? fs.readFileSync(candidate.absPath)).toString("utf8");
               const registers = parseSvdRegisters(text);
-              registersIndexed += this.db.replaceRegistersForAsset(asset.id, packId, registers);
+              registersIndexed += this.db.replaceRegistersForAsset(asset.id, packId, registers, isNewAsset);
             }
           } else if (candidate.category === "note") {
             const text = (buf ?? fs.readFileSync(candidate.absPath)).toString("utf8");
@@ -505,6 +510,7 @@ export class VaultIndexer {
 
     indexGroup("chip", Object.keys(manifest.chips));
     indexGroup("component", Object.keys(manifest.components));
+    indexGroup("board", Object.keys(manifest.boards));
     indexGroup("project", Object.keys(manifest.projects));
 
     return {

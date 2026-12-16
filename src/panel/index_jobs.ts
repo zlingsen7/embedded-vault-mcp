@@ -1,6 +1,8 @@
+import { pathToFileURL } from "node:url";
 import { Worker } from "node:worker_threads";
 import { ZodError } from "zod";
 import { ImportConflictError } from "../ingest/import_plan.js";
+import { resolveWorkerPath } from "../runtime_paths.js";
 import type { IndexTask } from "./index_worker.js";
 
 // One writer per panel. Keep the HTTP thread and its SQLite reader available during long imports.
@@ -59,7 +61,7 @@ export class IndexJobs {
   }
 
   private start() {
-    const worker = new Worker(new URL("../../dist/panel/index_worker.js", import.meta.url), {
+    const worker = new Worker(pathToFileURL(resolveWorkerPath(import.meta.url)), {
       workerData: { vaultDir: this.vaultDir }, execArgv: [],
     });
     const reset = () => { if (this.worker === worker) this.worker = undefined; };

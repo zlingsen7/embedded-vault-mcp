@@ -727,7 +727,7 @@ describe("Vault bundle export, inspection, and import", () => {
       [DIST_CLI_BIN, "status", "--vault", dstVaultDir],
       { encoding: "utf8" },
     );
-    expect(dstStatusOut).toContain("2 chip(s), 1 component(s), 1 project(s)");
+    expect(dstStatusOut).toContain("2 chip(s), 1 component(s), 0 board(s), 1 project(s)");
     expect(dstStatusOut).toContain("chip:stm32f407");
     expect(dstStatusOut).toContain("project:drone-fc");
   });
