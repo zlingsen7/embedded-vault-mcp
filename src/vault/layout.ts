@@ -223,6 +223,17 @@ export class VaultManager {
     return validated;
   }
 
+  exists(): boolean {
+    return fs.existsSync(this.manifestPath);
+  }
+
+  readExistingManifest(): VaultManifest | null {
+    if (!fs.existsSync(this.manifestPath)) {
+      return null;
+    }
+    return structuredClone(this.manifestSnapshot());
+  }
+
   readManifest(): VaultManifest {
     return structuredClone(this.manifestSnapshot());
   }

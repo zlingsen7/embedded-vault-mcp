@@ -4,8 +4,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { zipSync, strToU8 } from "fflate";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 import { copyAssetIntoPack, executeCleanIngestPlan } from "../src/clean/ingest_plan.js";
+import { cleanupExpiredScanDirs } from "../src/clean/scanner.js";
 import { buildAllMcpClientConfigs } from "../src/clean/setup.js";
 import { parseCSymbols } from "../src/indexers/c_parser.js";
 import { collectBodyRefs, type CodeRef } from "../src/indexers/code_refs.js";
@@ -490,5 +492,112 @@ struct SensorCfg {
     const tmpVault = makeTempDir("cli-scan-vault-");
     const scanHelp = runCli(["scan", "--vault", tmpVault, "--help"]);
     expect(scanHelp.status).toBe(0);
+  });
+
+  it("cleans expired scan temp dirs, blocks read-only CLI vault auto-creation, indexes suffix queries, and expands SVD dim/derivedFrom", () => {
+    const fakeTmp = makeTempDir("scan-ttl-");
+    const staleDir = path.join(fakeTmp, "emb-vault-scan-deadbeef");
+    const freshDir = path.join(fakeTmp, "emb-vault-scan-12345678");
+    const unrelatedDir = path.join(fakeTmp, "keep-me");
+    fs.mkdirSync(staleDir);
+    fs.mkdirSync(freshDir);
+    fs.mkdirSync(unrelatedDir);
+    const oldTime = new Date(Date.now() - 48 * 60 * 60 * 1000);
+    fs.utimesSync(staleDir, oldTime, oldTime);
+
+    expect(cleanupExpiredScanDirs(fakeTmp, 24 * 60 * 60 * 1000)).toBe(1);
+    expect(fs.existsSync(staleDir)).toBe(false);
+    expect(fs.existsSync(freshDir)).toBe(true);
+    expect(fs.existsSync(unrelatedDir)).toBe(true);
+
+    const missingVault = path.join(makeTempDir("missing-vault-parent-"), "typo-vault");
+    for (const args of [
+      ["status", "--vault", missingVault],
+      ["pack", "list", "--vault", missingVault],
+      ["project", "list", "--vault", missingVault],
+      ["export", "--vault", missingVault],
+    ]) {
+      const res = runCli(args);
+      expect(res.status).not.toBe(0);
+      expect(res.stderr).toMatch(/not initialized/i);
+      expect(fs.existsSync(missingVault)).toBe(false);
+    }
+
+    const vaultDir = makeTempDir("suffix-index-vault-");
+    const vault = new VaultManager(vaultDir);
+    vault.ensureLayout();
+    vault.createSharedPack({ kind: "chip", slug: "stm32f4", name: "STM32F4" });
+    const db = new VaultDb(vault.dbPath);
+    cleanups.push(() => db.close());
+    db.upsertAsset({
+      packId: "chip:stm32f4",
+      category: "sdk",
+      relPath: "sdk/drivers/spi.c",
+      absPath: path.join(vault.categoryDir("chip", "stm32f4", "sdk"), "drivers", "spi.c"),
+      sizeBytes: 100,
+      mtimeMs: 1000,
+      contentHash: "abc123",
+      origin: "vault",
+    });
+    expect(db.findSourceAssets(["chip:stm32f4"], "drivers/spi.c", true)).toHaveLength(1);
+    expect(db.findSourceAssets(["chip:stm32f4"], "other/spi.c", true)).toEqual([]);
+
+    const rawDb = new DatabaseSync(vault.dbPath);
+    try {
+      const plan = rawDb
+        .prepare(
+          "EXPLAIN QUERY PLAN SELECT * FROM assets WHERE pack_id IN (?) AND basename = ? AND substr(rel_path, -length(?)) = ?",
+        )
+        .all("chip:stm32f4", "spi.c", "/drivers/spi.c", "/drivers/spi.c") as Array<{ detail?: string }>;
+      expect(plan.map((r) => r.detail).join(" ")).toContain("idx_assets_pack_basename");
+    } finally {
+      rawDb.close();
+    }
+
+    const dimSvd = `<?xml version="1.0"?>
+<device><peripherals>
+  <peripheral>
+    <name>DMA1</name>
+    <registers>
+      <register>
+        <name>CH%s_CR</name>
+        <dim>3</dim>
+        <dimIncrement>0x14</dimIncrement>
+        <addressOffset>0x08</addressOffset>
+        <access>read-write</access>
+        <fields>
+          <field><name>EN%s</name><dim>2</dim><dimIncrement>1</dimIncrement><bitOffset>0</bitOffset><bitWidth>1</bitWidth></field>
+        </fields>
+      </register>
+      <register derivedFrom="CH%s_CR">
+        <name>CH_SHADOW</name>
+        <addressOffset>0x80</addressOffset>
+      </register>
+      <cluster>
+        <name>BANK[%s]</name>
+        <dim>2</dim>
+        <dimIncrement>0x10</dimIncrement>
+        <dimIndex>A-B</dimIndex>
+        <addressOffset>0x100</addressOffset>
+        <register><name>DATA</name><addressOffset>0x04</addressOffset></register>
+      </cluster>
+    </registers>
+  </peripheral>
+</peripherals></device>`;
+    const parsedRegs = parseSvdRegisters(dimSvd);
+    expect(parsedRegs.map((r) => [r.registerName, r.addressOffset])).toEqual([
+      ["CH0_CR", "0x08"],
+      ["CH1_CR", "0x1C"],
+      ["CH2_CR", "0x30"],
+      ["CH_SHADOW", "0x80"],
+      ["BANKA_DATA", "0x104"],
+      ["BANKB_DATA", "0x114"],
+    ]);
+    expect(parsedRegs[0]?.fields.map((f) => [f.name, f.bitOffset])).toEqual([
+      ["EN0", 0],
+      ["EN1", 1],
+    ]);
+    expect(parsedRegs[3]?.fields).toHaveLength(2);
+    expect(parsedRegs[3]?.access).toBe("read-write");
   });
 });

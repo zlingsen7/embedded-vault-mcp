@@ -104,10 +104,37 @@ function metadataSummaryForGroup(
   return out;
 }
 
+const DEFAULT_SCAN_TEMP_TTL_MS = 24 * 60 * 60 * 1000;
+const SCAN_TEMP_DIR_RE = /^emb-vault-scan-[a-z0-9-]+$/i;
+
+export function cleanupExpiredScanDirs(
+  tmpRoot: string = os.tmpdir(),
+  ttlMs: number = DEFAULT_SCAN_TEMP_TTL_MS,
+): number {
+  if (!fs.existsSync(tmpRoot)) return 0;
+  const cutoff = Date.now() - ttlMs;
+  let removed = 0;
+  for (const entry of fs.readdirSync(tmpRoot, { withFileTypes: true })) {
+    if (!entry.isDirectory() || entry.isSymbolicLink() || !SCAN_TEMP_DIR_RE.test(entry.name)) {
+      continue;
+    }
+    const dirPath = path.join(tmpRoot, entry.name);
+    const stat = fs.lstatSync(dirPath, { throwIfNoEntry: false });
+    if (stat && stat.isDirectory() && !stat.isSymbolicLink() && stat.mtimeMs < cutoff) {
+      fs.rmSync(dirPath, { recursive: true, force: true });
+      removed += 1;
+    }
+  }
+  return removed;
+}
+
 export async function scanRawSource(
   sourcePath: string,
   opts?: ScanSourceOptions,
 ): Promise<ScanSourceReport> {
+  if (!opts?.extractDir) {
+    cleanupExpiredScanDirs();
+  }
   const resolvedSource = path.resolve(sourcePath);
   if (!fs.existsSync(resolvedSource)) {
     throw new Error(`Source path not found: "${resolvedSource}"`);

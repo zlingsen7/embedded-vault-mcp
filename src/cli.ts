@@ -137,6 +137,16 @@ function runIndexCommand(argv: readonly string[]): void {
   }
 }
 
+function requireExistingVault(vault: VaultManager): ReturnType<VaultManager["readManifest"]> {
+  const manifest = vault.readExistingManifest();
+  if (!manifest) {
+    throw new Error(
+      `Vault not initialized at "${vault.vaultDir}". Run "emb-vault setup" first or check --vault.`,
+    );
+  }
+  return manifest;
+}
+
 function runStatusCommand(argv: readonly string[]): void {
   const { values } = parseOpts(argv, { vault: { type: "string" } });
   if (values.help) {
@@ -144,7 +154,7 @@ function runStatusCommand(argv: readonly string[]): void {
     return;
   }
   const vault = new VaultManager(resolveVaultDir(values.vault as string | undefined));
-  const manifest = vault.readManifest();
+  const manifest = requireExistingVault(vault);
   const db = new VaultDb(vault.dbPath);
   try {
     const stats = db.getStats();
@@ -218,6 +228,7 @@ function runExportCommand(argv: readonly string[]): void {
     return;
   }
   const vault = new VaultManager(resolveVaultDir(values.vault as string | undefined));
+  requireExistingVault(vault);
   const packArg = values.pack as string | undefined;
   const result = exportVaultBundle(vault, {
     ...(packArg ? { packId: packArg } : {}),
@@ -427,7 +438,7 @@ function runPackCommand(argv: readonly string[]): void {
       return;
     }
     const vault = new VaultManager(resolveVaultDir(values.vault as string | undefined));
-    const manifest = vault.readManifest();
+    const manifest = requireExistingVault(vault);
     if (values.json) return console.log(JSON.stringify(manifest, null, 2));
     for (const [label, bucket] of [
       ["Chips", manifest.chips],
@@ -546,7 +557,7 @@ function runProjectCommand(argv: readonly string[]): void {
       return;
     }
     const vault = new VaultManager(resolveVaultDir(values.vault as string | undefined));
-    const manifest = vault.readManifest();
+    const manifest = requireExistingVault(vault);
     for (const [slug, proj] of Object.entries(manifest.projects).sort((a, b) => a[0].localeCompare(b[0]))) {
       const mounts = [
         ...proj.uses.chips.map((s) => `chip:${s}`),

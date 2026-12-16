@@ -225,12 +225,14 @@ export class VaultDb {
         ? PdfSubtypeSchema.parse(input.pdfSubtype)
         : null;
 
+    const basename = path.posix.basename(input.relPath);
     const row = this.prepare(
       `INSERT INTO assets (
-        pack_id, category, rel_path, abs_path, size_bytes, mtime_ms, content_hash, pdf_subtype, summary, origin
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        pack_id, category, rel_path, basename, abs_path, size_bytes, mtime_ms, content_hash, pdf_subtype, summary, origin
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(pack_id, rel_path) DO UPDATE SET
         category = excluded.category,
+        basename = excluded.basename,
         abs_path = excluded.abs_path,
         size_bytes = excluded.size_bytes,
         mtime_ms = excluded.mtime_ms,
@@ -243,6 +245,7 @@ export class VaultDb {
       packId,
       category,
       input.relPath,
+      basename,
       input.absPath,
       input.sizeBytes,
       input.mtimeMs,
@@ -402,11 +405,14 @@ export class VaultDb {
   findSourceAssets(packIds: PackId[], relPath: string, suffix = false): AssetRecord[] {
     const filter = packFilterClause("pack_id", packIds);
     if (!filter) return [];
-    // Match a complete path segment, with literal case, underscores and percent signs.
-    const pathTest = suffix ? "substr(rel_path, -length(?)) = ?" : "rel_path = ?";
-    const params = suffix ? ["/" + relPath, "/" + relPath] : [relPath];
-    return this.prepare(`SELECT * FROM assets WHERE ${filter.clause} AND ${pathTest}
-      ORDER BY pack_id, rel_path LIMIT 4`).all(...filter.params, ...params).map(decodeAssetRow);
+    if (!suffix) {
+      return this.prepare(`SELECT * FROM assets WHERE ${filter.clause} AND rel_path = ?
+        ORDER BY pack_id, rel_path LIMIT 4`).all(...filter.params, relPath).map(decodeAssetRow);
+    }
+    const base = path.posix.basename(relPath);
+    const suffixNeedle = "/" + relPath;
+    return this.prepare(`SELECT * FROM assets WHERE ${filter.clause} AND basename = ? AND substr(rel_path, -length(?)) = ?
+      ORDER BY pack_id, rel_path LIMIT 4`).all(...filter.params, base, suffixNeedle, suffixNeedle).map(decodeAssetRow);
   }
 
   listAssets(opts?: { packIds?: string[]; metadata?: MetadataFilter; category?: AssetCategory }): AssetRecord[] {

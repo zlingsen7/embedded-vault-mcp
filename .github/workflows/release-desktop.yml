@@ -71,6 +71,8 @@ jobs:
           }
           $tmpVault = Join-Path $env:TEMP ("emb-vault-smoke-" + [guid]::NewGuid().ToString("N"))
           try {
+            node (Join-Path $stage "dist/cli.js") pack ensure --kind chip --slug smoke-chip --name "Smoke Chip" --vault $tmpVault
+            if ($LASTEXITCODE -ne 0) { throw "Staged CLI pack ensure failed" }
             node (Join-Path $stage "dist/cli.js") status --vault $tmpVault
             if ($LASTEXITCODE -ne 0) { throw "Staged CLI status failed" }
           } finally {

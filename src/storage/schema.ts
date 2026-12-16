@@ -1,6 +1,7 @@
+import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 
-export const CURRENT_SCHEMA_VERSION = 7;
+export const CURRENT_SCHEMA_VERSION = 8;
 
 export const MIGRATION_V7_SQL = `
 CREATE INDEX IF NOT EXISTS idx_registers_pack_periph_nocase ON registers(pack_id, peripheral COLLATE NOCASE);
@@ -288,6 +289,20 @@ export function applyMigrations(connection: DatabaseSync): number {
       connection.exec("INSERT OR REPLACE INTO schema_meta VALUES ('generation', hex(randomblob(16)))");
     }
     if (currentVersion < 7) connection.exec(MIGRATION_V7_SQL);
+    if (currentVersion < 8) {
+      const cols = connection.prepare("PRAGMA table_info(assets)").all() as Array<{ name?: string }>;
+      if (!cols.some((c) => c.name === "basename")) {
+        connection.exec("ALTER TABLE assets ADD COLUMN basename TEXT NOT NULL DEFAULT ''");
+      }
+      const existingRows = connection
+        .prepare("SELECT id, rel_path FROM assets")
+        .all() as Array<{ id: number; rel_path: string }>;
+      const updateStmt = connection.prepare("UPDATE assets SET basename = ? WHERE id = ?");
+      for (const row of existingRows) {
+        updateStmt.run(path.posix.basename(row.rel_path), row.id);
+      }
+      connection.exec("CREATE INDEX IF NOT EXISTS idx_assets_pack_basename ON assets(pack_id, basename)");
+    }
     connection
       .prepare(
         "INSERT INTO schema_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
