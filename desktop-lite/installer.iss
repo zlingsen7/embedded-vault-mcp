@@ -1,6 +1,6 @@
 ﻿; Embedded Vault Lite Windows Installer (Inno Setup 6)
 #ifndef AppVersion
-  #define AppVersion "0.3.1"
+  #define AppVersion "0.3.2"
 #endif
 #ifndef SourceDir
   #define SourceDir "..\release\Embedded-Vault-lite-win-x64"
@@ -9,7 +9,7 @@
   #define OutputDir "..\release"
 #endif
 #ifndef OutputBaseFilename
-  #define OutputBaseFilename "Embedded-Vault-0.3.1-lite-win-x64-Setup"
+  #define OutputBaseFilename "Embedded-Vault-0.3.2-lite-win-x64-Setup"
 #endif
 
 [Setup]
