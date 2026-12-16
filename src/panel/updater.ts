@@ -166,12 +166,14 @@ export function compareSemver(a: string, b: string): number {
 }
 
 export function isTrustedGitHubUrl(rawUrl: string): boolean {
-  if (/[\r\n\0&|^%<>!`]/.test(rawUrl)) {
+  if (/[\x00-\x1f\x7f|^<>!`\s]/.test(rawUrl) || /%(?![0-9a-fA-F]{2})/.test(rawUrl)) {
     return false;
   }
   try {
     const parsed = new URL(rawUrl);
     if (parsed.protocol !== "https:") return false;
+    if (parsed.username || parsed.password || parsed.port) return false;
+    if (parsed.pathname.includes("&")) return false;
     return TRUSTED_GITHUB_HOSTS.has(parsed.hostname.toLowerCase());
   } catch {
     return false;
@@ -628,8 +630,16 @@ export class UpdateManager {
           if (ok) {
             resolve();
           } else {
-            writeStream.once("drain", resolve);
-            writeStream.once("error", reject);
+            const onDrain = (): void => {
+              writeStream.off("error", onError);
+              resolve();
+            };
+            const onError = (err: Error): void => {
+              writeStream.off("drain", onDrain);
+              reject(err);
+            };
+            writeStream.once("drain", onDrain);
+            writeStream.once("error", onError);
           }
         });
 

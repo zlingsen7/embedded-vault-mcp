@@ -48,8 +48,15 @@ describe("GitHub release updater", () => {
     expect(isTrustedGitHubUrl("https://api.github.com/repos/a/b/releases/latest")).toBe(true);
     expect(isTrustedGitHubUrl("https://github.com/a/b/releases/download/v0.3.0/app.exe")).toBe(true);
     expect(isTrustedGitHubUrl("https://objects.githubusercontent.com/file.exe")).toBe(true);
+    expect(
+      isTrustedGitHubUrl(
+        "https://release-assets.githubusercontent.com/github-production-release-asset/1493078970/5087908d-bbd9-4638-9728-38726ace392f?sp=r&sv=2018-11-09&se=2026-12-16T13%3A04%3A01Z&rscd=attachment%3B+filename%3DEmbedded-Vault-0.3.2-lite-win-x64-Setup.exe&sig=abc%2Bdef%3D",
+      ),
+    ).toBe(true);
     expect(isTrustedGitHubUrl("http://github.com/a/b")).toBe(false);
     expect(isTrustedGitHubUrl("https://evil.example.com/Setup.exe")).toBe(false);
+    expect(isTrustedGitHubUrl("https://user:pass@github.com/a/b")).toBe(false);
+    expect(isTrustedGitHubUrl("https://github.com:8443/a/b")).toBe(false);
     expect(isTrustedGitHubUrl("file:///C:/Windows/calc.exe")).toBe(false);
   });
 
