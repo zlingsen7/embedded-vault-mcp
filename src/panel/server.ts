@@ -193,7 +193,7 @@ async function getSchemaTokenEstimate(vault: VaultManager, db: VaultDb): Promise
   }
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   const mcpServer = createEmbeddedMcpServer({ vault, db });
-  const client = new Client({ name: "panel-schema-probe", version: "0.3.0" });
+  const client = new Client({ name: "panel-schema-probe", version: "0.3.1" });
   try {
     await mcpServer.connect(serverTransport);
     await client.connect(clientTransport);

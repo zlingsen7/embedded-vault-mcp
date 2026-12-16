@@ -181,7 +181,7 @@ export async function executeVaultQuery(qs: QueryService, args: VaultQueryArgs, 
 
 export function createEmbeddedMcpServer(opts: EmbeddedMcpServerOptions): McpServer {
   const server = new McpServer(
-    { name: "embedded-vault-mcp", version: "0.3.0" },
+    { name: "embedded-vault-mcp", version: "0.3.1" },
     { instructions: MCP_SERVER_INSTRUCTIONS },
   );
 
