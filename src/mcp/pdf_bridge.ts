@@ -4,6 +4,7 @@ import path from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { z } from "zod";
+import { openPdfSession, type OpenedPdfSession, type PdfOutlineItem } from "../clean/pdf_extract.js";
 import type { AssetRecord } from "../domain/types.js";
 
 type Tool = "server_info" | "pdf_info" | "pdf_search" | "pdf_read_pages";
@@ -29,16 +30,219 @@ const readSchema = z.object({ pages: z.array(z.object({
 export function localPdfCommand(setting = process.env.EMB_PDF_MCP?.trim()) {
   if (setting === "off") return null;
   if (setting === "uvx") return { command: "uvx", args: ["--offline", "pdf-mcp"] };
-  const command = setting || path.join(os.homedir(), ".local", "bin",
-    process.platform === "win32" ? "pdf-mcp.exe" : "pdf-mcp");
-  if (!path.isAbsolute(command) || /^[/\\]{2}/.test(command) || !fs.existsSync(command)) return null;
-  return { command, args: [] };
+  if (!setting || setting === "builtin") return { command: "builtin", args: [] };
+  if (!path.isAbsolute(setting) || /^[/\\]{2}/.test(setting) || !fs.existsSync(setting)) return null;
+  return { command: setting, args: [] };
+}
+
+const CJK_CHAR_RE = /[\u3400-\u9fff]/;
+
+function buildTermRegex(term: string): RegExp {
+  const escaped = term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  if (CJK_CHAR_RE.test(term)) {
+    // Allow optional kerning spaces between CJK chars and avoid ASCII word-boundary mismatch on CJK.
+    const pattern = Array.from(escaped)
+      .map((ch) => (CJK_CHAR_RE.test(ch) ? `${ch}\\s*` : ch))
+      .join("")
+      .replace(/\s+/g, "\\s+");
+    return new RegExp(pattern, "i");
+  }
+  const normalized = escaped.replace(/\s+/g, "\\s+");
+  return new RegExp(`(?<![a-z0-9_])${normalized}(?![a-z0-9_])`, "i");
+}
+
+function outlineSections(outline: readonly PdfOutlineItem[], pageCount: number) {
+  const out: Array<{ title: string; start_page: number; end_page: number; title_source: "toc" }> = [];
+  for (let i = 0; i < outline.length; i += 1) {
+    const cur = outline[i]!;
+    if (cur.page === null || cur.page < 1 || cur.page > pageCount) continue;
+    let endPage = pageCount;
+    for (let j = i + 1; j < outline.length; j += 1) {
+      const next = outline[j]!;
+      if (next.page !== null && next.page >= cur.page && next.level <= cur.level) {
+        endPage = Math.max(cur.page, next.page - 1);
+        break;
+      }
+    }
+    out.push({ title: cur.title, start_page: cur.page, end_page: endPage, title_source: "toc" });
+  }
+  return out;
+}
+
+interface CachedBuiltinPdf {
+  handle: OpenedPdfSession;
+  mtimeMs: number;
+  sizeBytes: number;
+  timer?: NodeJS.Timeout;
+}
+
+const MAX_BUILTIN_POOL = 4;
+
+async function runBuiltinPdfSession(
+  work: (call: PdfCall) => Promise<void>,
+  signal: AbortSignal,
+  pool?: Map<string, CachedBuiltinPdf>,
+  idleMs = 0,
+): Promise<void> {
+  const ephemeral = new Map<string, OpenedPdfSession>();
+  const getSession = async (pdfPath: string): Promise<OpenedPdfSession> => {
+    signal.throwIfAborted();
+    if (pool) {
+      const stat = fs.statSync(pdfPath);
+      const cached = pool.get(pdfPath);
+      if (cached) {
+        if (cached.timer) clearTimeout(cached.timer);
+        if (cached.mtimeMs === stat.mtimeMs && cached.sizeBytes === stat.size) {
+          pool.delete(pdfPath);
+          pool.set(pdfPath, cached);
+          return cached.handle;
+        }
+        pool.delete(pdfPath);
+        await cached.handle.close().catch(() => {});
+      }
+      const handle = await openPdfSession(pdfPath);
+      if (pool.size >= MAX_BUILTIN_POOL) {
+        const oldestKey = pool.keys().next().value;
+        if (oldestKey !== undefined) {
+          const old = pool.get(oldestKey);
+          pool.delete(oldestKey);
+          if (old?.timer) clearTimeout(old.timer);
+          await old?.handle.close().catch(() => {});
+        }
+      }
+      pool.set(pdfPath, { handle, mtimeMs: stat.mtimeMs, sizeBytes: stat.size });
+      return handle;
+    }
+
+    let handle = ephemeral.get(pdfPath);
+    if (!handle) {
+      handle = await openPdfSession(pdfPath);
+      ephemeral.set(pdfPath, handle);
+    }
+    return handle;
+  };
+
+  try {
+    await work(async (name, args) => {
+      signal.throwIfAborted();
+      if (name === "server_info") {
+        return { features: { extraction: { ocr: { available: false } } } };
+      }
+      const pdfPath = typeof args.path === "string" ? args.path : "";
+      if (!pdfPath) throw new PdfFailure("缺少 PDF 路径");
+      const handle = await getSession(pdfPath);
+
+      if (name === "pdf_info") {
+        let pagesWithText = 0;
+        const probes = [1, 2, Math.min(handle.pageCount, Math.ceil(handle.pageCount / 2))];
+        for (const p of new Set(probes)) {
+          signal.throwIfAborted();
+          const text = await handle.getPageText(p);
+          if (text.replace(/\s+/g, "").length >= 20) {
+            pagesWithText = 1;
+            break;
+          }
+        }
+        return {
+          page_count: handle.pageCount,
+          text_coverage: { summary: { pages_with_text: pagesWithText } },
+        };
+      }
+
+      if (name === "pdf_search") {
+        const query = typeof args.query === "string" ? args.query.trim() : "";
+        if (!query) return args.granularity === "section" ? { sections: [] } : { matches: [] };
+        const termRe = buildTermRegex(query);
+        const outline = await handle.getOutline();
+        const sections = outlineSections(outline, handle.pageCount);
+
+        if (args.granularity === "section") {
+          return {
+            sections: sections
+              .filter((s) => !contents.test(s.title) && termRe.test(s.title))
+              .slice(0, 6),
+          };
+        }
+
+        const requestedMax = typeof args.max_results === "number" ? args.max_results : 3;
+        // tryPage already checks evidence(); stop on the first verified body page unless lookup needs extra CR1 disambiguation.
+        const targetHits = query.endsWith(" control register") ? requestedMax : 1;
+        const matches: Array<{ page: number; section_path?: string[] }> = [];
+        const checked = new Set<number>();
+
+        const tryPage = async (pageNum: number): Promise<boolean> => {
+          if (pageNum < 1 || pageNum > handle.pageCount || checked.has(pageNum)) return false;
+          checked.add(pageNum);
+          signal.throwIfAborted();
+          const text = await handle.getPageText(pageNum);
+          if (!text || !evidence(text, query)) return false;
+          const sec = sections.find((s) => s.start_page <= pageNum && s.end_page >= pageNum && !contents.test(s.title));
+          matches.push({
+            page: pageNum,
+            ...(sec ? { section_path: [sec.title] } : {}),
+          });
+          return matches.length >= targetHits;
+        };
+
+        // 1. Fast path: inspect pages referenced by matching TOC/outline headings first.
+        for (const sec of sections) {
+          if (contents.test(sec.title) || !termRe.test(sec.title)) continue;
+          for (let p = sec.start_page; p <= Math.min(sec.end_page, sec.start_page + 2); p += 1) {
+            if (await tryPage(p)) return { matches };
+          }
+        }
+
+        // 2. Fallback: linear scan across remaining pages, stopping as soon as verified body hits reach targetHits.
+        for (let p = 1; p <= handle.pageCount; p += 1) {
+          if (await tryPage(p)) break;
+        }
+        return { matches };
+      }
+
+      if (name === "pdf_read_pages") {
+        const rawPages = typeof args.pages === "string" ? args.pages : "";
+        const pageNums = rawPages
+          .split(",")
+          .map((s) => Number.parseInt(s.trim(), 10))
+          .filter((n) => Number.isInteger(n) && n >= 1 && n <= handle.pageCount);
+        const pages: Array<{ page: number; text: string }> = [];
+        for (const p of pageNums) {
+          signal.throwIfAborted();
+          pages.push({ page: p, text: await handle.getPageText(p) });
+        }
+        return { pages };
+      }
+
+      throw new PdfFailure(`不支持的工具: ${name}`);
+    });
+  } finally {
+    if (pool && idleMs > 0) {
+      for (const [key, entry] of pool) {
+        if (entry.timer) clearTimeout(entry.timer);
+        entry.timer = setTimeout(() => {
+          if (pool.get(key) === entry) {
+            pool.delete(key);
+            void entry.handle.close().catch(() => {});
+          }
+        }, idleMs).unref();
+      }
+    } else if (pool) {
+      const entries = [...pool.values()];
+      pool.clear();
+      await Promise.allSettled(entries.map((e) => {
+        if (e.timer) clearTimeout(e.timer);
+        return e.handle.close();
+      }));
+    }
+    await Promise.allSettled(Array.from(ephemeral.values()).map((s) => s.close()));
+  }
 }
 
 // Each server keeps at most one idle child. Concurrent requests never share cancellation or a busy client.
 export class LocalPdfSessions {
   private idle?: { client: Client; key: string; timer: NodeJS.Timeout };
   private readonly active = new Set<Client>();
+  private readonly builtinPool = new Map<string, CachedBuiltinPdf>();
   private closed = false;
 
   constructor(private readonly idleMs = 30_000) {}
@@ -55,7 +259,15 @@ export class LocalPdfSessions {
     const idle = this.takeIdle();
     const clients = [...this.active];
     if (idle) clients.push(idle.client);
-    await Promise.allSettled(clients.map(client => client.close()));
+    const builtinEntries = [...this.builtinPool.values()];
+    this.builtinPool.clear();
+    await Promise.allSettled([
+      ...clients.map(client => client.close()),
+      ...builtinEntries.map(entry => {
+        if (entry.timer) clearTimeout(entry.timer);
+        return entry.handle.close();
+      }),
+    ]);
   }
 
   readonly run: PdfSession = async (work, signal) => {
@@ -65,6 +277,10 @@ export class LocalPdfSessions {
     const idle = this.takeIdle();
     if (idle && idle.key !== key) await idle.client.close();
     if (!command || this.closed) throw new PdfFailure("PDF-MCP 未启用或未安装");
+    if (command.command === "builtin") {
+      await runBuiltinPdfSession(work, signal, this.idleMs > 0 ? this.builtinPool : undefined, this.idleMs);
+      return;
+    }
     const reuse = idle?.key === key;
     const client = reuse ? idle.client : new Client({ name: "embedded-vault", version: "0.2.0" });
     this.active.add(client);
@@ -126,8 +342,7 @@ const clean = (text: string) => text.replace(/[\u0000-\u001f\u007f\s]+/g, " ").t
 
 function evidence(text: string, term: string) {
   if (contents.test(text.trim())) return;
-  const escaped = term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/\s+/g, "\\s+");
-  const exact = new RegExp(`(?<![a-z0-9_])${escaped}(?![a-z0-9_])`, "i");
+  const exact = buildTermRegex(term);
   const lines = text.split(/\r?\n/);
   const line = lines.find(l => exact.test(l) && !/(?:\.{3,}|…+|·{3,})\s*\d+\s*$/.test(l));
   if (!line) return;

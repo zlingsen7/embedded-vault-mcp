@@ -749,8 +749,43 @@ export class QueryService {
         lines.push(line);
       }
     }
-    lines.push("", "## PDF Catalog (for pdf-mcp)");
-    // Leave room for the notes heading and truncation marker after the last path.
+    lines.push("", "## Cleaned Knowledge Cards & Notes");
+    if (noteSections.length === 0) {
+      lines.push("(no indexed notes in scope)");
+    } else {
+      const grouped = new Map<string, { packId: PackId; relPath: string; headings: string[] }>();
+      for (const sec of noteSections) {
+        const key = `${sec.packId}:${sec.relPath}`;
+        let group = grouped.get(key);
+        if (!group) {
+          group = { packId: sec.packId, relPath: sec.relPath, headings: [] };
+          grouped.set(key, group);
+        }
+        if (group.headings.length < 6) {
+          group.headings.push(sec.heading);
+        }
+      }
+      const orderedGroups = Array.from(grouped.values()).sort((a, b) => {
+        const privDiff = Number(isPrivatePack(b.packId)) - Number(isPrivatePack(a.packId));
+        if (privDiff !== 0) return privDiff;
+        return `${a.packId}:${a.relPath}`.localeCompare(`${b.packId}:${b.relPath}`);
+      });
+      let notesRemaining = 1400;
+      let shownGroups = 0;
+      for (const group of orderedGroups) {
+        const row = `- ${group.packId}:${group.relPath}: ${group.headings.join("; ")}`;
+        if (shownGroups > 0 && row.length + 1 > notesRemaining) {
+          lines.push(`... +${orderedGroups.length - shownGroups} more note file(s). Use vault_query(action="notes").`);
+          break;
+        }
+        lines.push(row);
+        notesRemaining -= row.length + 1;
+        shownGroups += 1;
+      }
+    }
+
+    lines.push("", "## PDF Catalog");
+    // Leave room for the truncation marker after the last path.
     const catalogBudget = OVERVIEW_CHAR_BUDGET - lines.join("\n").length - 64;
     const pdfRows = pdfAssets.length <= OVERVIEW_PDF_COLLAPSE_THRESHOLD
       ? pdfAssets.map(formatPdfRow)
@@ -773,32 +808,6 @@ export class QueryService {
         `Collapsed ${pdfAssets.length} PDFs by subtype: ${breakdown}.`,
         'Use vault_query(action="overview", query="datasheet") to find paths by pack, subtype or filename.',
       );
-    }
-
-    lines.push("", "## Notes Outline");
-    if (noteSections.length === 0) {
-      lines.push("(no indexed notes in scope)");
-    } else {
-      const grouped = new Map<string, { packId: PackId; relPath: string; headings: string[] }>();
-      for (const sec of noteSections) {
-        const key = `${sec.packId}:${sec.relPath}`;
-        let group = grouped.get(key);
-        if (!group) {
-          group = { packId: sec.packId, relPath: sec.relPath, headings: [] };
-          grouped.set(key, group);
-        }
-        if (group.headings.length < 6) {
-          group.headings.push(sec.heading);
-        }
-      }
-      const orderedGroups = Array.from(grouped.values()).sort((a, b) => {
-        const privDiff = Number(isPrivatePack(b.packId)) - Number(isPrivatePack(a.packId));
-        if (privDiff !== 0) return privDiff;
-        return `${a.packId}:${a.relPath}`.localeCompare(`${b.packId}:${b.relPath}`);
-      });
-      for (const group of orderedGroups) {
-        lines.push(`- ${group.packId}:${group.relPath}: ${group.headings.join("; ")}`);
-      }
     }
 
     const result = this.buildResult(
@@ -1362,6 +1371,14 @@ export class QueryService {
 
   getBoardNotes(opts?: GetBoardNotesOptions): QueryResult {
     const scope = this.resolveCallScope(opts);
+    return this.db.queryCache.compute(
+      ["notes", scope, opts],
+      () => this.findBoardNotes(scope, opts),
+      (r) => r.meta.resultCount > 0,
+    );
+  }
+
+  private findBoardNotes(scope: ResolvedScope, opts?: GetBoardNotesOptions): QueryResult {
     const topic = opts?.topic?.trim() || undefined;
 
     if (topic) {
@@ -1462,7 +1479,7 @@ export class QueryService {
       const packId = scope.allowedPackIds[0];
       if (!packId || !isPrivatePack(packId)) {
         throw new Error(
-          "Write denied: shared chip/component packs are read-only; notes may only be written to a private project.",
+          "Write denied: shared chip/component/board packs are read-only; notes may only be written to a private project.",
         );
       }
     }

@@ -31,6 +31,18 @@ function desiredType(query: string, reg: string): PdfSubtype {
   return reg || /register|寄存器|参考手册|reference manual/i.test(query) ? "reference_manual" : "general";
 }
 
+function splitTopicTerms(topic: string): string[] {
+  const cleaned = topic.trim();
+  if (!cleaned) return [];
+  const parts = cleaned
+    .split(/[\s,，、;；/+|]+/)
+    .map((t) => t.trim())
+    .filter((t) => t.length > 0);
+  if (parts.length <= 1) return [cleaned];
+  // Prioritize concise technical/acronym terms (e.g. PWC, VDD, POR) and CJK keywords.
+  return Array.from(new Set(parts)).slice(0, 6);
+}
+
 export function manualHints(opts: ManualRequest) {
   const query = opts.query?.replace(/\s+/g, " ").trim().slice(0, 240) ?? "";
   const doc = query.match(docNumber)?.[1]?.toUpperCase();
@@ -45,12 +57,25 @@ export function manualHints(opts: ManualRequest) {
   const words = register && family
     ? [family + "_" + register, peripheral + "_" + register,
       register === "CR1" ? family + " control register" : ""]
-    : [register || topic || peripheral];
+    : register
+      ? [register]
+      : topic
+        ? splitTopicTerms(topic)
+        : [peripheral];
   return {
     doc, chip, topic, subtype: desiredType(query, register || peripheral),
     terms: [...new Set(words.filter(Boolean).map(word => word.slice(0, 100)))],
   };
 }
+
+const DEFAULT_SUBTYPE_PRIORITY: Record<PdfSubtype, number> = {
+  reference_manual: 12,
+  datasheet: 10,
+  errata: 5,
+  schematic: 4,
+  app_note: 2,
+  general: 0,
+};
 
 export function rankManuals(
   pdfs: AssetRecord[], confirmed: Map<number, ConfirmedValues>, packNames: Map<string, string>,
@@ -99,6 +124,11 @@ export function rankManuals(
     }
     if (subtype !== "general" && asset.pdfSubtype === subtype) {
       score += 40;
+    } else if (subtype === "general") {
+      score += DEFAULT_SUBTYPE_PRIORITY[asset.pdfSubtype ?? "general"];
+      if (asset.packId.startsWith("chip:")) {
+        score += 6;
+      }
     }
     if (subtype === "schematic" && asset.packId.startsWith("project:")) {
       score += 12;
