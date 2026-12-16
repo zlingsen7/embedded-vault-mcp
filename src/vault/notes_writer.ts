@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import {
@@ -11,7 +12,7 @@ import {
 } from "../domain/types.js";
 import { PackIndexResult, VaultIndexer } from "../indexers/indexer.js";
 import { VaultDb } from "../storage/db.js";
-import { stripCategoryPrefix, writeFileAtomic } from "./fs_utils.js";
+import { stripCategoryPrefix, withFileLockSync, writeFileAtomic } from "./fs_utils.js";
 import { VaultManager, resolveSafePath } from "./layout.js";
 
 export const MAX_PROJECT_NOTE_BYTES = 256 * 1024;
@@ -146,57 +147,61 @@ export function writeVaultNote(opts: WriteVaultNoteOptions): WriteVaultNoteResul
   const notesDir = opts.vault.categoryDir(validKind, validSlug, "note");
   fs.mkdirSync(notesDir, { recursive: true });
   const targetAbs = resolveSafePath(notesDir, subRel);
-
-  let existingContent: string | undefined;
-  if (fs.existsSync(targetAbs)) {
-    const stat = fs.lstatSync(targetAbs);
-    if (stat.isSymbolicLink()) {
-      throw new Error(`Symlink traversal rejected: "${subRel}" is a symbolic link`);
-    }
-    if (!stat.isFile()) {
-      throw new Error(`Invalid note path "${subRel}": target exists and is not a regular file`);
-    }
-    if (mode === "append") {
-      existingContent = fs.readFileSync(targetAbs, "utf8");
-    }
-  }
-
-  const finalContent = computeNextNoteContent({
-    rawContent: opts.content,
-    mode,
-    heading: opts.heading,
-    existingContent,
-  });
-
+  const lockDigest = crypto.createHash("sha256").update(`${packId}:${subRel}`).digest("hex").slice(0, 16);
+  const lockPath = path.join(opts.vault.vaultDir, ".index", `${lockDigest}.note.lock`);
   const maxBytes = opts.maxBytes ?? MAX_PROJECT_NOTE_BYTES;
-  const sizeBytes = Buffer.byteLength(finalContent, "utf8");
-  if (sizeBytes > maxBytes) {
-    throw new Error(
-      `Note size (${sizeBytes} bytes) exceeds maximum allowed limit of ${maxBytes} bytes`,
-    );
-  }
-
-  fs.mkdirSync(path.dirname(targetAbs), { recursive: true });
-  resolveSafePath(notesDir, subRel);
-  writeFileAtomic(targetAbs, finalContent);
-
   const packRelPath = `notes/${subRel}`;
-  const indexResult = new VaultIndexer(opts.vault, opts.db).indexSingleNote(
-    validKind,
-    validSlug,
-    packRelPath,
-  );
-  const asset = opts.db.getAssetByPath(packId, packRelPath);
-  const noteSections = asset ? opts.db.listNoteSectionsByAsset(asset.id) : [];
 
-  return {
-    packId,
-    relPath: packRelPath,
-    absPath: targetAbs,
-    sizeBytes,
-    mode,
-    asset,
-    indexResult,
-    noteSections,
-  };
+  return withFileLockSync(lockPath, () => {
+    let existingContent: string | undefined;
+    if (fs.existsSync(targetAbs)) {
+      const stat = fs.lstatSync(targetAbs);
+      if (stat.isSymbolicLink()) {
+        throw new Error(`Symlink traversal rejected: "${subRel}" is a symbolic link`);
+      }
+      if (!stat.isFile()) {
+        throw new Error(`Invalid note path "${subRel}": target exists and is not a regular file`);
+      }
+      if (mode === "append") {
+        existingContent = fs.readFileSync(targetAbs, "utf8");
+      }
+    }
+
+    const finalContent = computeNextNoteContent({
+      rawContent: opts.content,
+      mode,
+      heading: opts.heading,
+      existingContent,
+    });
+
+    const sizeBytes = Buffer.byteLength(finalContent, "utf8");
+    if (sizeBytes > maxBytes) {
+      throw new Error(
+        `Note size (${sizeBytes} bytes) exceeds maximum allowed limit of ${maxBytes} bytes`,
+      );
+    }
+
+    fs.mkdirSync(path.dirname(targetAbs), { recursive: true });
+    resolveSafePath(notesDir, subRel);
+    writeFileAtomic(targetAbs, finalContent);
+
+    const indexResult = new VaultIndexer(opts.vault, opts.db).indexSingleNote(
+      validKind,
+      validSlug,
+      packRelPath,
+    );
+    const asset = opts.db.getAssetByPath(packId, packRelPath);
+    const noteSections = asset ? opts.db.listNoteSectionsByAsset(asset.id) : [];
+
+    return {
+      packId,
+      relPath: packRelPath,
+      absPath: targetAbs,
+      sizeBytes,
+      mode,
+      asset,
+      indexResult,
+      noteSections,
+    };
+  });
 }

@@ -1,8 +1,9 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { zipSync, strToU8 } from "fflate";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
@@ -25,6 +26,7 @@ import {
 } from "../src/panel/updater.js";
 import { VaultDb } from "../src/storage/db.js";
 import { VaultManager, resolveSafePath } from "../src/vault/layout.js";
+import { withFileLockSync } from "../src/vault/fs_utils.js";
 import { writeVaultNote } from "../src/vault/notes_writer.js";
 
 const tempDirs: string[] = [];
@@ -600,4 +602,84 @@ struct SensorCfg {
     expect(parsedRegs[3]?.fields).toHaveLength(2);
     expect(parsedRegs[3]?.access).toBe("read-write");
   });
+
+  it("serializes concurrent cross-process append writes via withFileLockSync and breaks dead-PID locks", async () => {
+    const lockDir = makeTempDir("note-lock-test-");
+    const staleLock = path.join(lockDir, "stale.lock");
+    fs.writeFileSync(
+      staleLock,
+      JSON.stringify({ pid: 999_999_99, token: "dead", createdAt: Date.now() }),
+      "utf8",
+    );
+    const ran = withFileLockSync(staleLock, () => "recovered", { timeoutMs: 1000 });
+    expect(ran).toBe("recovered");
+    expect(fs.existsSync(staleLock)).toBe(false);
+
+    const vaultDir = makeTempDir("concurrent-append-vault-");
+    const vault = new VaultManager(vaultDir);
+    vault.ensureLayout();
+    vault.createProject({ slug: "p1", name: "P1" });
+
+    const distNotesUrl = pathToFileURL(path.resolve(import.meta.dirname, "../dist/vault/notes_writer.js")).href;
+    const distLayoutUrl = pathToFileURL(path.resolve(import.meta.dirname, "../dist/vault/layout.js")).href;
+    const distDbUrl = pathToFileURL(path.resolve(import.meta.dirname, "../dist/storage/db.js")).href;
+
+    const workerScript = `
+      import { writeVaultNote } from ${JSON.stringify(distNotesUrl)};
+      import { VaultManager } from ${JSON.stringify(distLayoutUrl)};
+      import { VaultDb } from ${JSON.stringify(distDbUrl)};
+      const [vaultDir, idx] = process.argv.slice(1);
+      const vault = new VaultManager(vaultDir);
+      const db = new VaultDb(vault.dbPath);
+      try {
+        writeVaultNote({
+          vault,
+          db,
+          kind: "project",
+          slug: "p1",
+          relPath: "shared-log.md",
+          heading: "Entry " + idx,
+          content: "MARKER_" + idx + "_VALUE",
+          mode: "append",
+        });
+      } finally {
+        db.close();
+      }
+    `;
+
+    const children = Array.from({ length: 4 }, (_, idx) =>
+      new Promise<void>((resolve, reject) => {
+        const child = spawn(
+          process.execPath,
+          ["--input-type=module", "-e", workerScript, vaultDir, String(idx)],
+          { stdio: ["ignore", "pipe", "pipe"] },
+        );
+        let stderr = "";
+        child.stderr.on("data", (d) => {
+          stderr += d.toString();
+        });
+        child.once("error", reject);
+        child.once("exit", (code) => {
+          if (code === 0) resolve();
+          else reject(new Error(`Worker ${idx} exited with ${code}: ${stderr}`));
+        });
+      }),
+    );
+
+    await Promise.all(children);
+
+    const notePath = path.join(vault.categoryDir("project", "p1", "note"), "shared-log.md");
+    const content = fs.readFileSync(notePath, "utf8");
+    for (let idx = 0; idx < 4; idx += 1) {
+      expect(content).toContain(`MARKER_${idx}_VALUE`);
+    }
+
+    const db = new VaultDb(vault.dbPath);
+    try {
+      const sections = db.listNoteSections({ packIds: ["project:p1"] });
+      expect(sections).toHaveLength(4);
+    } finally {
+      db.close();
+    }
+  }, 15000);
 });

@@ -22,13 +22,117 @@ export function toPosix(p: string): string {
   return p.replace(/\\/g, "/");
 }
 
+const SLEEP_SIGNAL = new Int32Array(new SharedArrayBuffer(4));
+
+function sleepSyncMs(ms: number): void {
+  if (ms > 0) {
+    Atomics.wait(SLEEP_SIGNAL, 0, 0, ms);
+  }
+}
+
+function renameWithRetrySync(srcPath: string, destPath: string): void {
+  const maxAttempts = process.platform === "win32" ? 4 : 1;
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    try {
+      fs.renameSync(srcPath, destPath);
+      return;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (attempt < maxAttempts - 1 && (code === "EPERM" || code === "EBUSY")) {
+        sleepSyncMs(15);
+        continue;
+      }
+      throw err;
+    }
+  }
+}
+
+function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code !== "ESRCH";
+  }
+}
+
+export function withFileLockSync<T>(
+  lockPath: string,
+  fn: () => T,
+  opts?: { timeoutMs?: number; staleMs?: number },
+): T {
+  const timeoutMs = opts?.timeoutMs ?? 5000;
+  const staleMs = opts?.staleMs ?? 30_000;
+  const deadline = Date.now() + timeoutMs;
+  const token = crypto.randomUUID();
+  fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+
+  for (;;) {
+    try {
+      const fd = fs.openSync(lockPath, "wx");
+      try {
+        fs.writeFileSync(
+          fd,
+          JSON.stringify({ pid: process.pid, token, createdAt: Date.now() }),
+          "utf8",
+        );
+      } finally {
+        fs.closeSync(fd);
+      }
+      break;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code !== "EEXIST") {
+        throw err;
+      }
+      try {
+        const raw = fs.readFileSync(lockPath, "utf8");
+        const meta = JSON.parse(raw) as { pid?: number; createdAt?: number };
+        const expired =
+          typeof meta.createdAt === "number" && Date.now() - meta.createdAt > staleMs;
+        const deadOwner =
+          typeof meta.pid === "number" && meta.pid !== process.pid && !isPidAlive(meta.pid);
+        if (expired || deadOwner) {
+          fs.rmSync(lockPath, { force: true });
+          continue;
+        }
+      } catch {
+        const stat = fs.lstatSync(lockPath, { throwIfNoEntry: false });
+        if (!stat) continue;
+        if (Date.now() - stat.mtimeMs > staleMs) {
+          fs.rmSync(lockPath, { force: true });
+          continue;
+        }
+      }
+      if (Date.now() >= deadline) {
+        throw new Error(`Timed out waiting for file lock "${lockPath}"`);
+      }
+      sleepSyncMs(15);
+    }
+  }
+
+  try {
+    return fn();
+  } finally {
+    try {
+      const current = fs.readFileSync(lockPath, "utf8");
+      if (current.includes(token)) {
+        fs.rmSync(lockPath, { force: true });
+      }
+    } catch {
+      // Lock already removed or unreadable; nothing left to release.
+    }
+  }
+}
+
 export function writeFileAtomic(targetPath: string, content: string): void {
   const dir = path.dirname(targetPath);
   fs.mkdirSync(dir, { recursive: true });
   const tmpPath = path.join(dir, `.${path.basename(targetPath)}.tmp.${process.pid}.${crypto.randomUUID()}`);
   try {
     fs.writeFileSync(tmpPath, content, { encoding: "utf8", flag: "wx" });
-    fs.renameSync(tmpPath, targetPath);
+    renameWithRetrySync(tmpPath, targetPath);
   } finally {
     fs.rmSync(tmpPath, { force: true });
   }
@@ -40,7 +144,7 @@ export function copyFileAtomicReplace(srcAbs: string, destAbs: string): void {
   const tmpPath = path.join(dir, `.${path.basename(destAbs)}.tmp.${process.pid}.${crypto.randomUUID()}`);
   try {
     fs.copyFileSync(srcAbs, tmpPath, fs.constants.COPYFILE_EXCL);
-    fs.renameSync(tmpPath, destAbs);
+    renameWithRetrySync(tmpPath, destAbs);
   } finally {
     fs.rmSync(tmpPath, { force: true });
   }
