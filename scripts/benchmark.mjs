@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { VaultManager } from "../dist/vault/layout.js";
 import { VaultDb } from "../dist/storage/db.js";
-import { IngestionManager } from "../dist/ingest/pipeline.js";
+import { copyAssetIntoPack } from "../dist/clean/ingest_plan.js";
 import { VaultIndexer } from "../dist/indexers/indexer.js";
 import { QueryService } from "../dist/mcp/query_service.js";
 import { executeVaultQuery } from "../dist/mcp/server.js";
@@ -36,15 +36,27 @@ try {
   vault.createSharedPack({kind:"chip", slug:"f407", name:"F407"});
   vault.createProject({slug:"demo", name:"Demo", uses:{chips:["f407"],components:[]}});
   const dir = category => vault.categoryDir("chip","f407",category);
-  const sdk = Array.from({length:n}, (_, i) => ({
-    name: "driver/hal_" + i + ".c",
-    content: Buffer.from(repeat(30, j => "void Driver_" + i + "_" + j + "(void) { CommonProbe(); }") +
-      (i === 0 ? "\nvoid HAL_SPI_Transfer(void) { SPI1->CR1 = 1; }" : "")),
-  }));
-  const importer = new IngestionManager(vault,db);
-  const staged = await timed("stage", () => importer.stageFiles(sdk));
-  const imported = await timed("commit+index", () => importer.commitBatch(staged.batchId, { packKind:"chip", packSlug:"f407" }));
-  assert.equal(imported.importedCount,n);
+  const stageDir = fs.mkdtempSync(path.join(os.tmpdir(), "vault-bench-src-"));
+  try {
+    fs.mkdirSync(path.join(stageDir, "driver"), { recursive: true });
+    for (let i = 0; i < n; i++) {
+      fs.writeFileSync(
+        path.join(stageDir, "driver", "hal_" + i + ".c"),
+        repeat(30, j => "void Driver_" + i + "_" + j + "(void) { CommonProbe(); }") +
+          (i === 0 ? "\nvoid HAL_SPI_Transfer(void) { SPI1->CR1 = 1; }" : ""),
+      );
+    }
+    const imported = await timed("copy+index", () =>
+      copyAssetIntoPack(vault, db, {
+        kind: "chip",
+        slug: "f407",
+        entry: { source: path.join(stageDir, "driver"), category: "sdk", targetRel: "driver" },
+      }),
+    );
+    assert.equal(imported.copied, n);
+  } finally {
+    fs.rmSync(stageDir, { recursive: true, force: true });
+  }
   fs.mkdirSync(path.join(dir("example"), "SPI"));
   fs.writeFileSync(path.join(dir("example"),"SPI/main.c"), "int main(void) { HAL_SPI_Transfer(); }");
   fs.writeFileSync(path.join(dir("svd"),"demo.svd"), "<device><name>Demo</name><peripherals>" +

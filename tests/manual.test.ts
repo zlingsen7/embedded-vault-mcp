@@ -4,8 +4,8 @@ import path from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { copyAssetIntoPack } from "../src/clean/ingest_plan.js";
 import { VaultIndexer } from "../src/indexers/indexer.js";
-import { IngestionManager } from "../src/ingest/pipeline.js";
 import { manualHints } from "../src/mcp/manual.js";
 import * as bridge from "../src/mcp/pdf_bridge.js";
 import { localPdfCommand, type PdfCall, type PdfSession } from "../src/mcp/pdf_bridge.js";
@@ -156,10 +156,22 @@ describe("scoped manual search", () => {
   });
 
   it("uses confirmed model and SDK filters without treating SDK version as manual revision", async () => {
-    const ingest = new IngestionManager(vault, db);
-    const staged = await ingest.stageFiles([{ name: "generic.pdf", content: fs.readFileSync(sample("B")) }]);
-    ingest.commitBatch(staged.batchId, { packKind: "chip", packSlug: "stm32f407",
-      confirmations: [{ group: 0, values: { vendor: "", series: "", model: "STM32F407", sdk: "", version: "7.3" } }] });
+    const tmpSrc = fs.mkdtempSync(path.join(os.tmpdir(), "manual-confirmed-"));
+    try {
+      const pdfFile = path.join(tmpSrc, "generic.pdf");
+      fs.copyFileSync(sample("B"), pdfFile);
+      copyAssetIntoPack(vault, db, {
+        kind: "chip",
+        slug: "stm32f407",
+        entry: {
+          source: pdfFile,
+          category: "pdf",
+          metadata: { vendor: "", series: "", model: "STM32F407", sdk: "", version: "7.3" },
+        },
+      });
+    } finally {
+      fs.rmSync(tmpSrc, { recursive: true, force: true });
+    }
     const result = await service().lookupManual({ ...request, limit: 1 });
     expect(result.text).toContain("generic.pdf");
     expect(result.text).toContain("修订版 未知");

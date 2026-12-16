@@ -18,6 +18,7 @@ import { isJunkArchivePath } from "../ingest/archive.js";
 import { classifyPdfSubtype } from "../ingest/classifier.js";
 import { VaultDb } from "../storage/db.js";
 import { readConfirmed } from "../vault/confirmed.js";
+import { toPosix } from "../vault/fs_utils.js";
 import { resolveSafePath, VaultManager } from "../vault/layout.js";
 import { parseCSymbols } from "./c_parser.js";
 import type { CodeRef } from "./code_refs.js";
@@ -74,10 +75,6 @@ const C_PARSE_EXTENSIONS = new Set([
 const SVD_EXTENSIONS = new Set([".svd", ".xml"]);
 const MAX_CODE_FTS_FILE_BYTES = 2 * 1024 * 1024;
 const MAX_HASH_BUFFER_BYTES = 16 * 1024 * 1024;
-
-function toPosix(p: string): string {
-  return p.replace(/\\/g, "/");
-}
 
 export function sha256File(absPath: string): string {
   const hash = crypto.createHash("sha256");

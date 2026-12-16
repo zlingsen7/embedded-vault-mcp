@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import { QueryCache } from "./query_cache.js";
 import path from "node:path";
-import { DatabaseSync, StatementSync, type SQLInputValue, type SQLOutputValue } from "node:sqlite";
+import { DatabaseSync, StatementSync, type SQLInputValue } from "node:sqlite";
 import { z } from "zod";
 import {
   AssetCategory,
@@ -22,6 +22,20 @@ import {
 
 import { ConfirmedFiles, ConfirmedValues, fileKey, MetadataFilter, metadataKeys } from "../vault/confirmed.js";
 import type { CodeRef } from "../indexers/code_refs.js";
+import { applyMigrations } from "./schema.js";
+import {
+  clampLimit,
+  decodeAssetRow,
+  decodeExampleRow,
+  decodeNoteSectionRow,
+  decodeRegisterRow,
+  decodeSymbolRow,
+  escapeSqlLikePrefix,
+  packFilterClause,
+  sanitizeFtsQuery,
+} from "./db_codecs.js";
+
+export { sanitizeFtsQuery } from "./db_codecs.js";
 
 export interface RefScope {
   packIds: PackId[];
@@ -50,343 +64,13 @@ export interface SourceRef extends CodeRef {
   version: string;
 }
 
-const CURRENT_SCHEMA_VERSION = 7;
 const VALID_SYMBOL_KINDS: ReadonlySet<string> = new Set(SymbolKindSchema.options);
-
-const MIGRATION_V7_SQL = `
-CREATE INDEX IF NOT EXISTS idx_registers_pack_periph_nocase ON registers(pack_id, peripheral COLLATE NOCASE);
-CREATE INDEX IF NOT EXISTS idx_confirmed_meta_sdk_ver ON confirmed_metadata(sdk COLLATE NOCASE, version COLLATE NOCASE);
-CREATE INDEX IF NOT EXISTS idx_confirmed_meta_model ON confirmed_metadata(model COLLATE NOCASE);
-`;
-
-// LIKE prefix searches and register lookups use SQLite's ASCII case folding.
-const MIGRATION_V5_SQL = `
-CREATE INDEX IF NOT EXISTS idx_symbol_prefix ON symbols(pack_id, name COLLATE NOCASE);
-CREATE INDEX IF NOT EXISTS idx_register_lookup ON registers(pack_id, register_name COLLATE NOCASE, peripheral COLLATE NOCASE);
-CREATE INDEX IF NOT EXISTS idx_asset_size ON assets(pack_id, category, size_bytes);
-`;
-
-const MIGRATION_V4_SQL = `
-CREATE TABLE IF NOT EXISTS code_ref_files (
-  asset_id INTEGER PRIMARY KEY REFERENCES assets(id) ON DELETE CASCADE,
-  example_dir TEXT
-);
-CREATE TABLE IF NOT EXISTS code_refs (
-  asset_id INTEGER NOT NULL REFERENCES code_ref_files(asset_id) ON DELETE CASCADE,
-  pack_id TEXT NOT NULL,
-  line INTEGER NOT NULL,
-  kind TEXT NOT NULL,
-  target TEXT NOT NULL,
-  peripheral TEXT NOT NULL,
-  owner TEXT NOT NULL,
-  PRIMARY KEY(asset_id, line, kind, target, peripheral, owner)
-) WITHOUT ROWID;
-CREATE INDEX IF NOT EXISTS idx_refs_target ON code_refs(pack_id, target, kind);
-CREATE INDEX IF NOT EXISTS idx_refs_owner ON code_refs(pack_id, owner, kind);
-CREATE INDEX IF NOT EXISTS idx_refs_peripheral ON code_refs(pack_id, peripheral, kind);
-CREATE INDEX IF NOT EXISTS idx_ref_examples ON code_ref_files(example_dir);
-`;
-
-const MIGRATION_V1_SQL = `
-CREATE TABLE IF NOT EXISTS assets (
-  id INTEGER PRIMARY KEY,
-  pack_id TEXT NOT NULL,
-  category TEXT NOT NULL,
-  rel_path TEXT NOT NULL,
-  abs_path TEXT NOT NULL,
-  size_bytes INTEGER NOT NULL,
-  mtime_ms INTEGER NOT NULL,
-  content_hash TEXT NOT NULL,
-  pdf_subtype TEXT,
-  summary TEXT,
-  origin TEXT NOT NULL,
-  UNIQUE(pack_id, rel_path)
-);
-
-CREATE INDEX IF NOT EXISTS idx_assets_pack_category ON assets(pack_id, category);
-
-CREATE TABLE IF NOT EXISTS symbols (
-  id INTEGER PRIMARY KEY,
-  pack_id TEXT NOT NULL,
-  asset_id INTEGER NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
-  name TEXT NOT NULL,
-  kind TEXT NOT NULL,
-  peripheral TEXT,
-  signature TEXT NOT NULL,
-  doc_comment TEXT,
-  body_preview TEXT,
-  rel_path TEXT NOT NULL,
-  start_line INTEGER NOT NULL,
-  end_line INTEGER NOT NULL
-);
-
-CREATE INDEX IF NOT EXISTS idx_symbols_pack_name ON symbols(pack_id, name);
-CREATE INDEX IF NOT EXISTS idx_symbols_asset ON symbols(asset_id);
-
-CREATE VIRTUAL TABLE IF NOT EXISTS symbols_fts USING fts5(
-  name,
-  peripheral,
-  signature,
-  doc_comment,
-  content='symbols',
-  content_rowid='id'
-);
-
-CREATE TRIGGER IF NOT EXISTS symbols_ai AFTER INSERT ON symbols BEGIN
-  INSERT INTO symbols_fts(rowid, name, peripheral, signature, doc_comment)
-  VALUES (new.id, new.name, new.peripheral, new.signature, new.doc_comment);
-END;
-
-CREATE TRIGGER IF NOT EXISTS symbols_ad AFTER DELETE ON symbols BEGIN
-  INSERT INTO symbols_fts(symbols_fts, rowid, name, peripheral, signature, doc_comment)
-  VALUES ('delete', old.id, old.name, old.peripheral, old.signature, old.doc_comment);
-END;
-
-CREATE TRIGGER IF NOT EXISTS symbols_au AFTER UPDATE ON symbols BEGIN
-  INSERT INTO symbols_fts(symbols_fts, rowid, name, peripheral, signature, doc_comment)
-  VALUES ('delete', old.id, old.name, old.peripheral, old.signature, old.doc_comment);
-  INSERT INTO symbols_fts(rowid, name, peripheral, signature, doc_comment)
-  VALUES (new.id, new.name, new.peripheral, new.signature, new.doc_comment);
-END;
-
-CREATE TABLE IF NOT EXISTS registers (
-  id INTEGER PRIMARY KEY,
-  pack_id TEXT NOT NULL,
-  asset_id INTEGER NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
-  peripheral TEXT NOT NULL,
-  register_name TEXT NOT NULL,
-  address_offset TEXT NOT NULL,
-  reset_value TEXT,
-  size_bits INTEGER,
-  access TEXT,
-  description TEXT,
-  fields_json TEXT NOT NULL
-);
-
-CREATE INDEX IF NOT EXISTS idx_registers_pack_periph ON registers(pack_id, peripheral, register_name);
-CREATE INDEX IF NOT EXISTS idx_registers_asset ON registers(asset_id);
-
-CREATE VIRTUAL TABLE IF NOT EXISTS registers_fts USING fts5(
-  peripheral,
-  register_name,
-  description,
-  fields_json,
-  content='registers',
-  content_rowid='id'
-);
-
-CREATE TRIGGER IF NOT EXISTS registers_ai AFTER INSERT ON registers BEGIN
-  INSERT INTO registers_fts(rowid, peripheral, register_name, description, fields_json)
-  VALUES (new.id, new.peripheral, new.register_name, new.description, new.fields_json);
-END;
-
-CREATE TRIGGER IF NOT EXISTS registers_ad AFTER DELETE ON registers BEGIN
-  INSERT INTO registers_fts(registers_fts, rowid, peripheral, register_name, description, fields_json)
-  VALUES ('delete', old.id, old.peripheral, old.register_name, old.description, old.fields_json);
-END;
-
-CREATE TRIGGER IF NOT EXISTS registers_au AFTER UPDATE ON registers BEGIN
-  INSERT INTO registers_fts(registers_fts, rowid, peripheral, register_name, description, fields_json)
-  VALUES ('delete', old.id, old.peripheral, old.register_name, old.description, old.fields_json);
-  INSERT INTO registers_fts(rowid, peripheral, register_name, description, fields_json)
-  VALUES (new.id, new.peripheral, new.register_name, new.description, new.fields_json);
-END;
-
-CREATE TABLE IF NOT EXISTS examples (
-  id INTEGER PRIMARY KEY,
-  pack_id TEXT NOT NULL,
-  name TEXT NOT NULL,
-  rel_dir TEXT NOT NULL,
-  peripheral TEXT,
-  summary TEXT NOT NULL,
-  key_files_json TEXT NOT NULL,
-  tags_json TEXT NOT NULL,
-  UNIQUE(pack_id, rel_dir)
-);
-
-CREATE INDEX IF NOT EXISTS idx_examples_pack ON examples(pack_id);
-
-CREATE VIRTUAL TABLE IF NOT EXISTS examples_fts USING fts5(
-  name,
-  peripheral,
-  summary,
-  tags_json,
-  content='examples',
-  content_rowid='id'
-);
-
-CREATE TRIGGER IF NOT EXISTS examples_ai AFTER INSERT ON examples BEGIN
-  INSERT INTO examples_fts(rowid, name, peripheral, summary, tags_json)
-  VALUES (new.id, new.name, new.peripheral, new.summary, new.tags_json);
-END;
-
-CREATE TRIGGER IF NOT EXISTS examples_ad AFTER DELETE ON examples BEGIN
-  INSERT INTO examples_fts(examples_fts, rowid, name, peripheral, summary, tags_json)
-  VALUES ('delete', old.id, old.name, old.peripheral, old.summary, old.tags_json);
-END;
-
-CREATE TRIGGER IF NOT EXISTS examples_au AFTER UPDATE ON examples BEGIN
-  INSERT INTO examples_fts(examples_fts, rowid, name, peripheral, summary, tags_json)
-  VALUES ('delete', old.id, old.name, old.peripheral, old.summary, old.tags_json);
-  INSERT INTO examples_fts(rowid, name, peripheral, summary, tags_json)
-  VALUES (new.id, new.name, new.peripheral, new.summary, new.tags_json);
-END;
-
-CREATE TABLE IF NOT EXISTS note_sections (
-  id INTEGER PRIMARY KEY,
-  pack_id TEXT NOT NULL,
-  asset_id INTEGER NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
-  rel_path TEXT NOT NULL,
-  heading TEXT NOT NULL,
-  level INTEGER NOT NULL,
-  content TEXT NOT NULL,
-  start_line INTEGER NOT NULL,
-  end_line INTEGER NOT NULL
-);
-
-CREATE INDEX IF NOT EXISTS idx_note_sections_pack ON note_sections(pack_id);
-CREATE INDEX IF NOT EXISTS idx_note_sections_asset ON note_sections(asset_id);
-
-CREATE VIRTUAL TABLE IF NOT EXISTS note_sections_fts USING fts5(
-  heading,
-  content,
-  rel_path,
-  content='note_sections',
-  content_rowid='id'
-);
-
-CREATE TRIGGER IF NOT EXISTS note_sections_ai AFTER INSERT ON note_sections BEGIN
-  INSERT INTO note_sections_fts(rowid, heading, content, rel_path)
-  VALUES (new.id, new.heading, new.content, new.rel_path);
-END;
-
-CREATE TRIGGER IF NOT EXISTS note_sections_ad AFTER DELETE ON note_sections BEGIN
-  INSERT INTO note_sections_fts(note_sections_fts, rowid, heading, content, rel_path)
-  VALUES ('delete', old.id, old.heading, old.content, old.rel_path);
-END;
-
-CREATE TRIGGER IF NOT EXISTS note_sections_au AFTER UPDATE ON note_sections BEGIN
-  INSERT INTO note_sections_fts(note_sections_fts, rowid, heading, content, rel_path)
-  VALUES ('delete', old.id, old.heading, old.content, old.rel_path);
-  INSERT INTO note_sections_fts(rowid, heading, content, rel_path)
-  VALUES (new.id, new.heading, new.content, new.rel_path);
-END;
-`;
-
-const MIGRATION_V2_SQL = `
-CREATE VIRTUAL TABLE IF NOT EXISTS code_fts USING fts5(
-  content,
-  asset_id UNINDEXED,
-  pack_id UNINDEXED,
-  category UNINDEXED,
-  tokenize='trigram'
-);
-`;
-
 const StringArraySchema = z.array(z.string());
-
-type SqlRow = Record<string, SQLOutputValue>;
-
-function decodeAssetRow(r: SqlRow): AssetRecord {
-  return {
-    id: r.id as number,
-    packId: r.pack_id as PackId,
-    category: r.category as AssetCategory,
-    relPath: r.rel_path as string,
-    absPath: r.abs_path as string,
-    sizeBytes: r.size_bytes as number,
-    mtimeMs: r.mtime_ms as number,
-    contentHash: r.content_hash as string,
-    pdfSubtype: (r.pdf_subtype as PdfSubtype | null) ?? null,
-    summary: (r.summary as string | null) ?? null,
-    origin: r.origin as string,
-  };
-}
-
-function decodeSymbolRow(r: SqlRow): SymbolRecord {
-  return {
-    id: r.id as number,
-    packId: r.pack_id as PackId,
-    assetId: r.asset_id as number,
-    name: r.name as string,
-    kind: r.kind as SymbolKind,
-    peripheral: (r.peripheral as string | null) ?? null,
-    signature: r.signature as string,
-    docComment: (r.doc_comment as string | null) ?? null,
-    bodyPreview: (r.body_preview as string | null) ?? null,
-    relPath: r.rel_path as string,
-    startLine: r.start_line as number,
-    endLine: r.end_line as number,
-  };
-}
-
-function decodeRegisterRow(r: SqlRow): RegisterRecord {
-  return {
-    id: r.id as number,
-    packId: r.pack_id as PackId,
-    assetId: r.asset_id as number,
-    peripheral: r.peripheral as string,
-    registerName: r.register_name as string,
-    addressOffset: r.address_offset as string,
-    resetValue: (r.reset_value as string | null) ?? null,
-    sizeBits: (r.size_bits as number | null) ?? null,
-    access: (r.access as string | null) ?? null,
-    description: (r.description as string | null) ?? null,
-    fields: JSON.parse(r.fields_json as string) as RegisterField[],
-  };
-}
-
-function decodeExampleRow(r: SqlRow): ExampleRecord {
-  return {
-    id: r.id as number,
-    packId: r.pack_id as PackId,
-    name: r.name as string,
-    relDir: r.rel_dir as string,
-    peripheral: (r.peripheral as string | null) ?? null,
-    summary: r.summary as string,
-    keyFiles: JSON.parse(r.key_files_json as string) as string[],
-    tags: JSON.parse(r.tags_json as string) as string[],
-  };
-}
-
-function decodeNoteSectionRow(r: SqlRow): NoteSectionRecord {
-  return {
-    id: r.id as number,
-    packId: r.pack_id as PackId,
-    assetId: r.asset_id as number,
-    relPath: r.rel_path as string,
-    heading: r.heading as string,
-    level: r.level as number,
-    content: r.content as string,
-    startLine: r.start_line as number,
-    endLine: r.end_line as number,
-  };
-}
 
 export interface AssetIndexCounts {
   symbols: number;
   registers: number;
   noteSections: number;
-}
-
-function escapeSqlLikePrefix(raw: string): string {
-  return `${raw.replace(/[\\%_]/g, (ch) => `\\${ch}`)}%`;
-}
-
-export function sanitizeFtsQuery(raw: string): string {
-  const tokens = raw.match(/[\p{L}\p{N}_]+\*?/gu);
-  if (!tokens || tokens.length === 0) {
-    return "";
-  }
-  return tokens
-    .map((token) => {
-      if (token.endsWith("*")) {
-        const stem = token.slice(0, -1);
-        return `"${stem}"*`;
-      }
-      return `"${token}"`;
-    })
-    .join(" ");
 }
 
 export interface UpsertAssetInput {
@@ -456,47 +140,6 @@ export interface VaultStats extends PackStats {
   packs: Record<string, PackStats>;
 }
 
-function clampLimit(limit?: number): number {
-  if (limit === undefined) {
-    return 20;
-  }
-  return Math.max(1, Math.min(200, Math.floor(limit)));
-}
-
-function packFilterClause(
-  column: string,
-  packIds?: string[],
-  metadata?: MetadataFilter,
-  source: "asset" | "child" | "example" = "child",
-): { clause: string; params: SQLInputValue[] } | null {
-  if (packIds?.length === 0) return null;
-  const conditions = packIds ? [`${column} IN (${packIds.map(() => "?").join(", ")})`] : [];
-  const params: SQLInputValue[] = [...(packIds ?? [])];
-  const keys = metadataKeys.filter(key => metadata?.[key] !== undefined);
-  if (keys.length) {
-    const predicate = keys.map(key => `m.${key} = ? COLLATE NOCASE`).join(" AND ");
-    params.push(...keys.map(key => metadata![key]!.trim()));
-    const prefix = column.slice(0, column.lastIndexOf(".") + 1);
-    if (source === "example") {
-      // A card can summarize multiple files. Require every key file to match.
-      const ex = prefix || "examples.";
-      conditions.push(`json_array_length(${ex}key_files_json) > 0 AND NOT EXISTS (
-        SELECT 1 FROM json_each(${ex}key_files_json) k
-        WHERE NOT EXISTS (
-          SELECT 1 FROM assets a JOIN confirmed_metadata m ON m.asset_id = a.id
-          WHERE a.pack_id = ${ex}pack_id AND a.category = 'example'
-          AND a.rel_path = 'examples/' || CASE
-            WHEN ${ex}rel_dir IN ('.', k.value) THEN k.value
-            ELSE ${ex}rel_dir || '/' || k.value END AND ${predicate}
-        ))`);
-    } else {
-      const id = source === "asset" ? "id" : "asset_id";
-      conditions.push(`${prefix}${id} IN (SELECT m.asset_id FROM confirmed_metadata m WHERE ${predicate})`);
-    }
-  }
-  return { clause: conditions.join(" AND "), params };
-}
-
 export class VaultDb {
   readonly queryCache: QueryCache;
   private readonly db: DatabaseSync;
@@ -519,7 +162,7 @@ export class VaultDb {
     this.db.exec("PRAGMA synchronous = NORMAL;");
     this.db.exec("PRAGMA cache_size = -16000;");
     this.db.exec("PRAGMA temp_store = MEMORY;");
-    this.migrate();
+    applyMigrations(this.db);
     this.queryCache = new QueryCache(dbPath === ":memory:" ? dbPath : dbPath + ".queries", () =>
       this.inTransaction ? undefined : this.prepare("SELECT value FROM schema_meta WHERE key='generation'").get()?.value as string);
   }
@@ -546,66 +189,6 @@ export class VaultDb {
     this.queryCache.close();
     this.stmtCache.clear();
     this.db.close();
-  }
-
-  private migrate(): void {
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS schema_meta (
-        key TEXT PRIMARY KEY,
-        value TEXT NOT NULL
-      );
-    `);
-
-    const readVersion = (): number => {
-      const row = this.db
-        .prepare("SELECT value FROM schema_meta WHERE key = ?")
-        .get("schema_version");
-      return row && typeof row.value === "string" ? Number.parseInt(row.value, 10) : 0;
-    };
-
-    const initialVersion = readVersion();
-    if (initialVersion === CURRENT_SCHEMA_VERSION) {
-      return;
-    }
-    if (initialVersion > CURRENT_SCHEMA_VERSION) {
-      throw new Error(
-        `Unsupported database schema version ${initialVersion} (expected <= ${CURRENT_SCHEMA_VERSION})`,
-      );
-    }
-
-    this.runInTransaction(() => {
-      const currentVersion = readVersion();
-      if (currentVersion === CURRENT_SCHEMA_VERSION) {
-        return;
-      }
-      if (currentVersion > CURRENT_SCHEMA_VERSION) {
-        throw new Error(
-          `Unsupported database schema version ${currentVersion} (expected <= ${CURRENT_SCHEMA_VERSION})`,
-        );
-      }
-      if (currentVersion < 1) {
-        this.db.exec(MIGRATION_V1_SQL);
-      }
-      if (currentVersion < 2) {
-        this.db.exec(MIGRATION_V2_SQL);
-      }
-      if (currentVersion < 3) {
-        this.db.exec(`CREATE TABLE IF NOT EXISTS confirmed_metadata (
-          asset_id INTEGER PRIMARY KEY REFERENCES assets(id) ON DELETE CASCADE,
-          vendor TEXT NOT NULL, series TEXT NOT NULL, model TEXT NOT NULL,
-          sdk TEXT NOT NULL, version TEXT NOT NULL
-        )`);
-      }
-      if (currentVersion < 4) this.db.exec(MIGRATION_V4_SQL);
-      if (currentVersion < 5) this.db.exec(MIGRATION_V5_SQL);
-      if (currentVersion < 6) this.db.exec("INSERT OR REPLACE INTO schema_meta VALUES ('generation', hex(randomblob(16)))");
-      if (currentVersion < 7) this.db.exec(MIGRATION_V7_SQL);
-      this.db
-        .prepare(
-          "INSERT INTO schema_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-        )
-        .run("schema_version", String(CURRENT_SCHEMA_VERSION));
-    });
   }
 
   runInTransaction<T>(fn: () => T): T {

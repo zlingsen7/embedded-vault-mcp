@@ -5,8 +5,8 @@ import path from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { afterEach, describe, expect, it } from "vitest";
+import { copyAssetIntoPack } from "../src/clean/ingest_plan.js";
 import { VaultIndexer } from "../src/indexers/indexer.js";
-import { IngestionManager } from "../src/ingest/pipeline.js";
 import {
   OVERVIEW_PDF_COLLAPSE_THRESHOLD,
   capTextBudget,
@@ -1173,14 +1173,23 @@ describe("CLI entrypoints and live stdio MCP server integration", () => {
 
   it("serves 3 consolidated tools over live stdio JSON-RPC with hidden pinned scope and lean token footprint", async () => {
     const fixture = buildRichFixtureVault({ pdfCount: OVERVIEW_PDF_COLLAPSE_THRESHOLD + 3 });
-    const manager = new IngestionManager(fixture.vault, fixture.db);
-    for (const packSlug of ["stm32f407", "esp32s3"]) {
-      const batch = await manager.stageFiles([{ name: "release.h", content: Buffer.from("int ReleaseProbe(void);") }]);
-      manager.commitBatch(batch.batchId, {
-        packKind: "chip", packSlug, confirmations: [{ group: 0, values: {
-          vendor: "", series: "", model: packSlug, sdk: "ExampleSDK", version: "2.1",
-        } }],
-      });
+    const srcDir = fs.mkdtempSync(path.join(os.tmpdir(), "mcp-release-src-"));
+    try {
+      const releaseHeader = path.join(srcDir, "release.h");
+      fs.writeFileSync(releaseHeader, "int ReleaseProbe(void);", "utf8");
+      for (const packSlug of ["stm32f407", "esp32s3"]) {
+        copyAssetIntoPack(fixture.vault, fixture.db, {
+          kind: "chip",
+          slug: packSlug,
+          entry: {
+            source: releaseHeader,
+            category: "sdk",
+            metadata: { vendor: "", series: "", model: packSlug, sdk: "ExampleSDK", version: "2.1" },
+          },
+        });
+      }
+    } finally {
+      fs.rmSync(srcDir, { recursive: true, force: true });
     }
     fixture.db.close();
 

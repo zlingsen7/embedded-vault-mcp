@@ -15,13 +15,9 @@ import {
 } from "../ingest/archive.js";
 import { BatchClassifyInput, classifyBatch, classifyFile } from "../ingest/classifier.js";
 import { detectMetadata, MetadataGroup } from "../ingest/metadata.js";
+import { readTextSnippet, toPosix } from "../vault/fs_utils.js";
 import { resolveSafePath } from "../vault/layout.js";
 
-const SNIPPET_BYTES = 16 * 1024;
-const TEXT_SNIPPET_EXTENSIONS = new Set([
-  ".h", ".hpp", ".hh", ".hxx", ".c", ".cpp", ".cc", ".cxx", ".inc", ".s",
-  ".xml", ".svd", ".md", ".markdown", ".txt", ".csv", ".tsv", ".yaml", ".yml", ".json", ".ioc",
-]);
 const NOTABLE_OTHER_EXTENSIONS = new Set([
   ".ioc", ".dts", ".dtsi", ".csv", ".tsv", ".xlsx", ".xls", ".docx", ".doc",
   ".schdoc", ".pcbdoc", ".kicad_sch", ".kicad_pcb", ".asc", ".net", ".bom",
@@ -72,35 +68,8 @@ interface RawEntry {
   topGroup: string;
 }
 
-function toPosix(p: string): string {
-  return p.replace(/\\/g, "/");
-}
-
 function joinPosix(prefix: string, rel: string): string {
   return prefix ? `${prefix}/${rel}` : rel;
-}
-
-function readSnippetSafe(relPath: string, absPath: string): string | undefined {
-  const ext = path.extname(relPath).toLowerCase();
-  const base = path.basename(relPath);
-  if (
-    !TEXT_SNIPPET_EXTENSIONS.has(ext) &&
-    !/^(?:sdkconfig(?:\.defaults(?:\.[\w-]+)?)?|version\.cmake|readme(?:\.\w+)?)$/i.test(base)
-  ) {
-    return undefined;
-  }
-  try {
-    const fd = fs.openSync(absPath, "r");
-    const buf = Buffer.allocUnsafe(SNIPPET_BYTES);
-    try {
-      const n = fs.readSync(fd, buf, 0, buf.length, 0);
-      return buf.subarray(0, n).toString("utf8");
-    } finally {
-      fs.closeSync(fd);
-    }
-  } catch {
-    return undefined;
-  }
 }
 
 function summarizeDirectories(relPaths: readonly string[], maxDirs = 20): string[] {
@@ -299,7 +268,7 @@ export async function scanRawSource(
 
   const batchInputs: BatchClassifyInput[] = rawEntries.map((entry) => ({
     relPath: entry.relPath,
-    snippet: readSnippetSafe(entry.relPath, entry.absPath),
+    snippet: readTextSnippet(entry.relPath, entry.absPath),
   }));
   const classifications = classifyBatch(batchInputs);
   const metadataGroups = detectMetadata(

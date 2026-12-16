@@ -1,9 +1,9 @@
-import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import YAML from "yaml";
 import { resolveDefaultInboxDir } from "../runtime_paths.js";
+import { writeFileAtomic } from "./fs_utils.js";
 import {
   AssetCategory,
   AssetCategorySchema,
@@ -97,20 +97,6 @@ function normalizeLocalAssets(bindings?: Partial<LocalAssetBindings>): LocalAsse
     notes: dedupStrings(parsed.notes),
     pdfs: dedupStrings(parsed.pdfs),
   };
-}
-
-function writeFileAtomic(targetPath: string, content: string): void {
-  const dir = path.dirname(targetPath);
-  fs.mkdirSync(dir, { recursive: true });
-  const tmpPath = path.join(dir, `.${path.basename(targetPath)}.tmp.${process.pid}.${crypto.randomUUID()}`);
-  try {
-    fs.writeFileSync(tmpPath, content, "utf8");
-    fs.renameSync(tmpPath, targetPath);
-  } finally {
-    if (fs.existsSync(tmpPath)) {
-      fs.rmSync(tmpPath, { force: true });
-    }
-  }
 }
 
 export interface CreateSharedPackInput {

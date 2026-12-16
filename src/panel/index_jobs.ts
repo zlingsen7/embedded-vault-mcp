@@ -1,7 +1,6 @@
 import { pathToFileURL } from "node:url";
 import { Worker } from "node:worker_threads";
 import { ZodError } from "zod";
-import { ImportConflictError } from "../ingest/import_plan.js";
 import { resolveWorkerPath } from "../runtime_paths.js";
 import type { IndexTask } from "./index_worker.js";
 
@@ -46,10 +45,9 @@ export class IndexJobs {
         };
         const error = (err: Error) => { cleanup(); reject(err); };
         const exit = (code: number) => error(new Error("Index worker exited with code " + code));
-        const message = (reply: { ok: boolean; result?: unknown; message: string; preview?: ImportConflictError["preview"]; issues?: ZodError["issues"] }) => {
+        const message = (reply: { ok: boolean; result?: unknown; message: string; issues?: ZodError["issues"] }) => {
           cleanup();
           if (reply.ok) resolve(reply.result);
-          else if (reply.preview) reject(new ImportConflictError(reply.message, reply.preview));
           else if (reply.issues) reject(new ZodError(reply.issues));
           else reject(new Error(reply.message));
         };

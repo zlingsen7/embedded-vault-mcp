@@ -1,11 +1,9 @@
-import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { z } from "zod";
 import {
   AssetCategory,
   AssetCategorySchema,
-  CATEGORY_SUBDIRS,
   PackId,
   PackKind,
   PackKindSchema,
@@ -16,10 +14,18 @@ import {
   makePackId,
 } from "../domain/types.js";
 import { PackIndexResult, sha256File, VaultIndexer } from "../indexers/indexer.js";
-import { isJunkArchivePath, validateArchiveEntryPath } from "../ingest/archive.js";
+import { isJunkArchivePath } from "../ingest/archive.js";
 import { classifyBatch } from "../ingest/classifier.js";
 import { VaultDb } from "../storage/db.js";
 import { ConfirmedValues, ConfirmedValuesSchema, fileKey, updateConfirmed } from "../vault/confirmed.js";
+import {
+  assertValidWindowsTargetPath,
+  copyFileAtomicReplace,
+  inspectSafeTargetPath,
+  moveFileAcrossDevices,
+  stripCategoryPrefix,
+  toPosix,
+} from "../vault/fs_utils.js";
 import { resolveSafePath, VaultManager } from "../vault/layout.js";
 
 const CleanNoteEntrySchema = z
@@ -95,21 +101,6 @@ export interface CleanIngestResult {
   projects: Array<{ slug: string; created: boolean; syncedWorkspace?: string }>;
   archived: Array<{ from: string; to: string }>;
   warnings: string[];
-}
-
-function toPosix(p: string): string {
-  return p.replace(/\\/g, "/");
-}
-
-function stripCategoryPrefix(relPath: string, category: AssetCategory): string {
-  const clean = validateArchiveEntryPath(relPath);
-  const parts = clean.split("/").filter(Boolean);
-  const first = parts[0]?.toLowerCase();
-  const subdir = CATEGORY_SUBDIRS[category];
-  if (parts.length >= 2 && (first === subdir || first === category)) {
-    return parts.slice(1).join("/");
-  }
-  return clean;
 }
 
 const MAX_CLEAN_NOTE_BYTES = 1024 * 1024;
@@ -339,22 +330,23 @@ export function copyAssetIntoPack(
   const hasNewMetadata = hasConfirmedValues(opts.entry.metadata);
 
   for (const item of copyItems) {
+    assertValidWindowsTargetPath(item.subRel);
     const destAbs = resolveSafePath(catDir, item.subRel);
     const relPath = toPosix(path.relative(packRoot, destAbs));
-    const srcHash = sha256File(item.srcAbs);
+    const targetState = inspectSafeTargetPath(packRoot, relPath);
+    if (targetState === "blocked") {
+      conflicted += 1;
+      warnings.push(`Destination "${relPath}" is blocked or not a regular file; skipped.`);
+      continue;
+    }
 
-    if (fs.existsSync(destAbs)) {
-      const existingStat = fs.lstatSync(destAbs);
-      if (!existingStat.isFile()) {
-        conflicted += 1;
-        warnings.push(`Destination "${relPath}" is not a regular file; skipped.`);
-        continue;
-      }
+    const srcHash = sha256File(item.srcAbs);
+    if (targetState === "file") {
       const dstHash = sha256File(destAbs);
       if (dstHash === srcHash) {
         skipped += 1;
       } else if (replace) {
-        fs.copyFileSync(item.srcAbs, destAbs);
+        copyFileAtomicReplace(item.srcAbs, destAbs);
         copied += 1;
         if (!hasNewMetadata) {
           clearedMetadataPaths.push(relPath);
@@ -367,8 +359,7 @@ export function copyAssetIntoPack(
         continue;
       }
     } else {
-      fs.mkdirSync(path.dirname(destAbs), { recursive: true });
-      fs.copyFileSync(item.srcAbs, destAbs);
+      copyFileAtomicReplace(item.srcAbs, destAbs);
       copied += 1;
     }
 
@@ -431,17 +422,6 @@ function formatLocalDateStamp(now = new Date()): string {
   const m = String(now.getMonth() + 1).padStart(2, "0");
   const d = String(now.getDate()).padStart(2, "0");
   return `${y}-${m}-${d}`;
-}
-
-function moveEntrySafe(srcAbs: string, destAbs: string): void {
-  fs.mkdirSync(path.dirname(destAbs), { recursive: true });
-  try {
-    fs.renameSync(srcAbs, destAbs);
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== "EXDEV") throw err;
-    fs.cpSync(srcAbs, destAbs, { recursive: true });
-    fs.rmSync(srcAbs, { recursive: true, force: true });
-  }
 }
 
 function pickUniqueArchiveDest(dir: string, baseName: string): string {
@@ -513,7 +493,7 @@ function archiveInboxEntries(
     const lstat = fs.lstatSync(srcAbs, { throwIfNoEntry: false });
     if (!lstat || lstat.isSymbolicLink()) continue;
     const destAbs = pickUniqueArchiveDest(targetDir, path.basename(srcAbs));
-    moveEntrySafe(srcAbs, destAbs);
+    moveFileAcrossDevices(srcAbs, destAbs);
     archived.push({ from: srcAbs, to: destAbs });
   }
   return archived;

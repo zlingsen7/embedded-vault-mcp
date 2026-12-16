@@ -4,8 +4,8 @@ import os from "node:os";
 import path from "node:path";
 import { strFromU8, strToU8, unzipSync, zipSync } from "fflate";
 import { afterEach, describe, expect, it } from "vitest";
+import { copyAssetIntoPack } from "../src/clean/ingest_plan.js";
 import { VaultIndexer } from "../src/indexers/indexer.js";
-import { IngestionManager } from "../src/ingest/pipeline.js";
 import { VaultDb } from "../src/storage/db.js";
 import {
   VAULT_BUNDLE_FORMAT,
@@ -219,11 +219,15 @@ describe("Vault bundle export, inspection, and import", () => {
     const db = new VaultDb(dst.dbPath);
     const packId = "chip:stm32f407";
     try {
-      const manager = new IngestionManager(src.vault, src.db);
-      const batch = await manager.stageFiles([{ name: "v2/driver.h", content: Buffer.from(CHIP_HAL_H) }]);
+      const tmpSrc = makeTempDir("bundle-confirmed-src-");
+      const srcFile = path.join(tmpSrc, "driver.h");
+      fs.writeFileSync(srcFile, CHIP_HAL_H, "utf8");
       const values = { vendor: "ST", series: "STM32F4", model: "", sdk: "CubeF4", version: "1.28.2" };
-      manager.commitBatch(batch.batchId, { packKind: "chip", packSlug: "stm32f407",
-        confirmations: [{ group: 0, values }] });
+      copyAssetIntoPack(src.vault, src.db, {
+        kind: "chip",
+        slug: "stm32f407",
+        entry: { source: srcFile, category: "sdk", targetRel: "v2/driver.h", metadata: values },
+      });
       const { buffer } = exportVaultBundle(src.vault, { packId });
       const raw = unzipSync(buffer);
       const json = strFromU8(raw["bundle.json"]);

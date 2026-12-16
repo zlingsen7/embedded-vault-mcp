@@ -1,4 +1,3 @@
-import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import {
@@ -12,6 +11,7 @@ import {
 } from "../domain/types.js";
 import { PackIndexResult, VaultIndexer } from "../indexers/indexer.js";
 import { VaultDb } from "../storage/db.js";
+import { stripCategoryPrefix, writeFileAtomic } from "./fs_utils.js";
 import { VaultManager, resolveSafePath } from "./layout.js";
 
 export const MAX_PROJECT_NOTE_BYTES = 256 * 1024;
@@ -78,13 +78,7 @@ export function normalizeNoteSubPath(rawRelPath: string): string {
     }
   }
 
-  const first = cleanParts[0]?.toLowerCase();
-  const subParts =
-    cleanParts.length >= 2 && (first === "notes" || first === "note")
-      ? cleanParts.slice(1)
-      : cleanParts;
-
-  const subRel = subParts.join("/");
+  const subRel = stripCategoryPrefix(cleanParts.join("/"), "note");
   if (!subRel) {
     throw new Error("Note path cannot be empty");
   }
@@ -123,23 +117,6 @@ function computeNextNoteContent(opts: {
   }
 
   return opts.rawContent;
-}
-
-function writeFileAtomicSync(targetPath: string, content: string): void {
-  const dir = path.dirname(targetPath);
-  fs.mkdirSync(dir, { recursive: true });
-  const tmpPath = path.join(
-    dir,
-    `.${path.basename(targetPath)}.tmp.${process.pid}.${crypto.randomUUID()}`,
-  );
-  try {
-    fs.writeFileSync(tmpPath, content, "utf8");
-    fs.renameSync(tmpPath, targetPath);
-  } finally {
-    if (fs.existsSync(tmpPath)) {
-      fs.rmSync(tmpPath, { force: true });
-    }
-  }
 }
 
 function assertPackInManifest(vault: VaultManager, kind: PackKind, slug: string): void {
@@ -201,7 +178,7 @@ export function writeVaultNote(opts: WriteVaultNoteOptions): WriteVaultNoteResul
 
   fs.mkdirSync(path.dirname(targetAbs), { recursive: true });
   resolveSafePath(notesDir, subRel);
-  writeFileAtomicSync(targetAbs, finalContent);
+  writeFileAtomic(targetAbs, finalContent);
 
   const packRelPath = `notes/${subRel}`;
   const indexResult = new VaultIndexer(opts.vault, opts.db).indexSingleNote(

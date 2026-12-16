@@ -23,10 +23,7 @@ import {
   parsePackId,
 } from "../domain/types.js";
 import { IndexJobs } from "./index_jobs.js";
-import { ImportConflictError } from "../ingest/import_plan.js";
-import { IngestionManager } from "../ingest/pipeline.js";
 import { estimateTokens } from "../mcp/anti_bloat.js";
-import { ConfirmationSchema } from "../vault/confirmed.js";
 import { QueryResult, QueryService } from "../mcp/query_service.js";
 import { LocalPdfSessions } from "../mcp/pdf_bridge.js";
 import {
@@ -41,7 +38,6 @@ import {
   ConflictStrategySchema,
   exportVaultBundle,
   inspectVaultBundle,
-  isVaultBundleZip,
 } from "../vault/bundle.js";
 import { VaultManager, buildWorkspaceLinkConfig, resolveSafePath } from "../vault/layout.js";
 import { buildAllMcpClientConfigs } from "../clean/setup.js";
@@ -60,7 +56,9 @@ const STATIC_ASSETS: Record<string, { file: string; mime: string }> = {
   "/index.html": { file: "index.html", mime: "text/html; charset=utf-8" },
   "/styles.css": { file: "styles.css", mime: "text/css; charset=utf-8" },
   "/app.js": { file: "app.js", mime: "application/javascript; charset=utf-8" },
-  "/metadata-review.js": { file: "metadata-review.js", mime: "application/javascript; charset=utf-8" },
+  "/ui.js": { file: "ui.js", mime: "application/javascript; charset=utf-8" },
+  "/pack-view.js": { file: "pack-view.js", mime: "application/javascript; charset=utf-8" },
+  "/modals.js": { file: "modals.js", mime: "application/javascript; charset=utf-8" },
 };
 
 class HttpError extends Error {
@@ -135,38 +133,6 @@ const UpdateProjectSchema = z.object({
 const SyncWorkspaceBodySchema = z.object({
   workspaceDir: z.string().trim().min(1).optional(),
   direction: z.enum(["read", "write"]).optional(),
-});
-
-const JsonUploadSchema = z.object({
-  files: z
-    .array(
-      z.object({
-        name: z.string().min(1),
-        contentBase64: z.string(),
-      }),
-    )
-    .min(1),
-});
-
-const StagePathSchema = z.object({
-  localPath: z.string().trim().min(1),
-});
-
-const BatchOverrideSchema = z.object({
-  replace: z.boolean().optional(),
-  category: z.union([AssetCategorySchema, z.literal("ignore")]),
-  relPath: z.string().min(1).optional(),
-  pdfSubtype: PdfSubtypeSchema.optional(),
-});
-
-const CommitBatchSchema = z.object({
-  confirmations: z.array(ConfirmationSchema).optional(),
-  previewId: z.string().min(1).optional(),
-  packKind: PackKindSchema,
-  packSlug: PackSlugSchema,
-  overrides: z.record(z.string(), BatchOverrideSchema).optional(),
-  itemIds: z.array(z.string().min(1)).min(1).optional(),
-  keepRemaining: z.boolean().optional(),
 });
 
 const UpsertNoteSchema = z.object({
@@ -484,9 +450,24 @@ async function readMultipartUploadedFiles(
   return inputs;
 }
 
+const BUNDLE_STAGING_TTL_MS = 24 * 60 * 60 * 1000;
+
+function cleanupExpiredStagedBundles(stagingRoot: string): void {
+  if (!fs.existsSync(stagingRoot)) return;
+  const cutoff = Date.now() - BUNDLE_STAGING_TTL_MS;
+  for (const entry of fs.readdirSync(stagingRoot, { withFileTypes: true })) {
+    if (!entry.isFile() || !/^bundle-.*\.zip$/i.test(entry.name)) continue;
+    const filePath = path.join(stagingRoot, entry.name);
+    const stat = fs.statSync(filePath, { throwIfNoEntry: false });
+    if (stat && stat.mtimeMs < cutoff) {
+      fs.rmSync(filePath, { force: true });
+    }
+  }
+}
+
 async function stageInspectedBundle(
   vault: VaultManager,
-  ingestion: IngestionManager,
+  stagingRoot: string,
   zipBuffer: Buffer,
 ) {
   const inspectResult = await inspectVaultBundle(zipBuffer, vault);
@@ -494,10 +475,10 @@ async function stageInspectedBundle(
     return null;
   }
   vault.ensureLayout();
-  ingestion.cleanupExpiredBatches();
-  fs.mkdirSync(ingestion.stagingRoot, { recursive: true });
+  cleanupExpiredStagedBundles(stagingRoot);
+  fs.mkdirSync(stagingRoot, { recursive: true });
   const bundleId = crypto.randomUUID();
-  const stagedPath = resolveSafePath(ingestion.stagingRoot, `bundle-${bundleId}.zip`);
+  const stagedPath = resolveSafePath(stagingRoot, `bundle-${bundleId}.zip`);
   fs.writeFileSync(stagedPath, zipBuffer);
   return { bundleId, ...inspectResult };
 }
@@ -612,10 +593,6 @@ function getManifestStatKey(vault: VaultManager): string {
 }
 
 function sendError(res: http.ServerResponse, err: unknown): void {
-  if (err instanceof ImportConflictError) {
-    sendJson(res, 409, { error: err.message, preview: err.preview });
-    return;
-  }
   if (err instanceof HttpError) {
     sendJson(res, err.statusCode, {
       error: err.message,
@@ -729,7 +706,7 @@ export function createPanelServer(opts: PanelServerOptions): PanelServerHandle {
   const openDir = opts.openDir ?? openFolderInFileManager;
   const updater = opts.updater ?? new UpdateManager();
   const jobs = new IndexJobs(vault.vaultDir);
-  const ingestion = new IngestionManager(vault, db);
+  const stagingRoot = path.join(vault.vaultDir, ".staging");
   const pdf = new LocalPdfSessions();
   const queryService = new QueryService(vault, db, undefined, pdf);
   const staticCache = new Map<string, StaticAssetCacheEntry>();
@@ -989,7 +966,7 @@ export function createPanelServer(opts: PanelServerOptions): PanelServerHandle {
         zipBuffer = Buffer.from(parsed.contentBase64, "base64");
       }
 
-      const staged = await stageInspectedBundle(vault, ingestion, zipBuffer);
+      const staged = await stageInspectedBundle(vault, stagingRoot, zipBuffer);
       if (!staged) {
         throw new HttpError(
           400,
@@ -1001,7 +978,7 @@ export function createPanelServer(opts: PanelServerOptions): PanelServerHandle {
 
     compileRoute("POST", "/api/bundle/import", async ({ req, res }) => {
       const body = BundleImportSchema.parse(await readJsonBody(req));
-      const stagedPath = resolveSafePath(ingestion.stagingRoot, `bundle-${body.bundleId}.zip`);
+      const stagedPath = resolveSafePath(stagingRoot, `bundle-${body.bundleId}.zip`);
       if (!fs.existsSync(stagedPath)) {
         throw new HttpError(404, `Staged bundle "${body.bundleId}" not found`);
       }
@@ -1012,65 +989,9 @@ export function createPanelServer(opts: PanelServerOptions): PanelServerHandle {
 
     compileRoute("DELETE", "/api/bundle/:bundleId", ({ res, params }) => {
       const bundleId = BundleIdSchema.parse(params.bundleId ?? "");
-      const stagedPath = resolveSafePath(ingestion.stagingRoot, `bundle-${bundleId}.zip`);
+      const stagedPath = resolveSafePath(stagingRoot, `bundle-${bundleId}.zip`);
       fs.rmSync(stagedPath, { force: true });
       sendJson(res, 200, { discarded: true, bundleId });
-    }),
-
-    compileRoute("POST", "/api/ingest/stage-upload", async ({ req, res }) => {
-      const contentType = req.headers["content-type"] ?? "";
-      let inputs: Array<{ name: string; content: Buffer }> = [];
-
-      if (contentType.toLowerCase().includes("multipart/form-data")) {
-        inputs = await readMultipartUploadedFiles(req, "/api/ingest/stage-upload");
-      } else {
-        const parsed = JsonUploadSchema.parse(
-          await readJsonBody(req, { maxBytes: MAX_UPLOAD_BODY_LIMIT }),
-        );
-        inputs = parsed.files.map((f) => ({
-          name: f.name,
-          content: Buffer.from(f.contentBase64, "base64"),
-        }));
-      }
-
-      if (
-        inputs.length === 1 &&
-        inputs[0]!.name.trim().toLowerCase().endsWith(".zip") &&
-        isVaultBundleZip(inputs[0]!.content)
-      ) {
-        const detectedBundle = await stageInspectedBundle(vault, ingestion, inputs[0]!.content);
-        if (detectedBundle) {
-          sendJson(res, 200, { detectedBundle });
-          return;
-        }
-      }
-
-      const batch = await jobs.run({ op: "upload", files: inputs });
-      sendJson(res, 200, batch);
-    }),
-
-    compileRoute("POST", "/api/ingest/stage-path", async ({ req, res }) => {
-      const body = StagePathSchema.parse(await readJsonBody(req));
-      const batch = await jobs.run({ op: "stage", path: body.localPath });
-      sendJson(res, 200, batch);
-    }),
-
-    compileRoute("POST", "/api/ingest/batches/:batchId/preview", async ({ req, res, params }) => {
-      const body = CommitBatchSchema.parse(await readJsonBody(req));
-      sendJson(res, 200, await jobs.run({ op: "preview", batchId: params.batchId ?? "", options: body }));
-    }),
-
-    compileRoute("POST", "/api/ingest/batches/:batchId/commit", async ({ req, res, params }) => {
-      const batchId = params.batchId ?? "";
-      const body = CommitBatchSchema.parse(await readJsonBody(req));
-      const result = await jobs.run({ op: "commit", batchId, options: body });
-      sendJson(res, 200, result);
-    }),
-
-    compileRoute("DELETE", "/api/ingest/batches/:batchId", ({ res, params }) => {
-      const batchId = params.batchId ?? "";
-      ingestion.discardBatch(batchId);
-      sendJson(res, 200, { discarded: true, batchId });
     }),
 
     compileRoute("GET", "/api/packs/:packId/assets", ({ req, res, params, url }) => {

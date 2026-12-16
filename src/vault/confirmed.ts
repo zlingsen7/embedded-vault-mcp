@@ -1,7 +1,7 @@
-import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { z } from "zod";
+import { writeFileAtomic } from "./fs_utils.js";
 
 export const metadataKeys = ["vendor", "series", "model", "sdk", "version"] as const;
 const field = z.string().trim().max(100).regex(/^[^\\/\x00-\x1f\x7f]*$/, "Expected a label, not a path");
@@ -67,13 +67,7 @@ function save(root: string, files: ConfirmedFiles) {
     return;
   }
   const data = documentSchema.parse({ version: 1, groups: groupFiles(files) });
-  const temp = path.join(root, `.${crypto.randomUUID()}.tmp`);
-  try {
-    fs.writeFileSync(temp, JSON.stringify(data), { flag: "wx" });
-    fs.renameSync(temp, file);
-  } finally {
-    fs.rmSync(temp, { force: true });
-  }
+  writeFileAtomic(file, JSON.stringify(data));
 }
 
 // Keep sidecars and the index in step, including both packs of a move.

@@ -3,8 +3,8 @@ import path from "node:path";
 import os from "node:os";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { copyAssetIntoPack } from "../src/clean/ingest_plan.js";
 import { VaultIndexer } from "../src/indexers/indexer.js";
-import { IngestionManager } from "../src/ingest/pipeline.js";
 import { VaultDb } from "../src/storage/db.js";
 import { VaultManager } from "../src/vault/layout.js";
 import { QueryService } from "../src/mcp/query_service.js";
@@ -213,14 +213,26 @@ it("treats expired, corrupted and locked persistent cache entries as optional", 
 });
 
 it("groups versions before applying limits and keeps confirmed filters on links", async () => {
-  const manager = new IngestionManager(vault, db);
-  for (const version of ["1.27.0", "1.28.2"]) {
-    const staged = await manager.stageFiles([
-      { name: version + "/lib.c", content: Buffer.from("void SameName(void) {}") },
-      { name: version + "/test.c", content: Buffer.from("void test(void) { SameName(); }") },
-    ]);
-    manager.commitBatch(staged.batchId, { packKind: "chip", packSlug: "f407",
-      confirmations: [{ group: 0, values: { vendor: "ST", sdk: "Cube", series: "", model: "", version } }] });
+  const srcRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ev-rel-ver-"));
+  try {
+    for (const version of ["1.27.0", "1.28.2"]) {
+      const dir = path.join(srcRoot, version);
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, "lib.c"), "void SameName(void) {}");
+      fs.writeFileSync(path.join(dir, "test.c"), "void test(void) { SameName(); }");
+      copyAssetIntoPack(vault, db, {
+        kind: "chip",
+        slug: "f407",
+        entry: {
+          source: dir,
+          category: "sdk",
+          targetRel: version,
+          metadata: { vendor: "ST", sdk: "Cube", series: "", model: "", version },
+        },
+      });
+    }
+  } finally {
+    fs.rmSync(srcRoot, { recursive: true, force: true });
   }
   const both = await ask({ query: "SameName" });
   expect(both.text).toContain("请指定");

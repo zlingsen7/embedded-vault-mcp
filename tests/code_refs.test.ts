@@ -6,7 +6,7 @@ import { afterEach, beforeEach, expect, it } from "vitest";
 import { parseCSymbols } from "../src/indexers/c_parser.js";
 import type { CodeRef } from "../src/indexers/code_refs.js";
 import { VaultIndexer } from "../src/indexers/indexer.js";
-import { IngestionManager } from "../src/ingest/pipeline.js";
+import { deleteVaultAsset, reclassifyVaultAsset } from "../src/vault/asset_ops.js";
 import { VaultDb, type RefScope } from "../src/storage/db.js";
 import { VaultManager } from "../src/vault/layout.js";
 import { exportVaultBundle, importVaultBundle } from "../src/vault/bundle.js";
@@ -98,11 +98,10 @@ it("backfills a v3 database once and tracks edits, exact example boundaries, mov
   fs.writeFileSync(path.join(dir, "SPI", "main.c"), "int main(void) { OtherCall(); }");
   indexer.indexAll();
   expect(db.findCodeRefs(scope, { target: "Kick" })).toHaveLength(1);
-  const ingest = new IngestionManager(vault, db);
-  ingest.reclassifyAsset({ packId: "chip:test", relPath: "examples/SPI/main.c",
+  reclassifyVaultAsset(vault, db, { packId: "chip:test", relPath: "examples/SPI/main.c",
     targetCategory: "sdk", targetRelPath: "moved.c" });
   expect(db.findCodeRefs(scope, { target: "OtherCall" })).toMatchObject([{ relPath: "sdk/moved.c", exampleDir: null }]);
-  ingest.deleteAsset({ packId: "chip:test", relPath: "sdk/moved.c" });
+  deleteVaultAsset(vault, db, { packId: "chip:test", relPath: "sdk/moved.c" });
   expect(db.findCodeRefs(scope, { target: "OtherCall" })).toEqual([]);
   const bundle = exportVaultBundle(vault);
   db.deletePackData("chip:test");

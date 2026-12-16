@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { detectPeripheral, isIgnoredDir } from "../ingest/classifier.js";
 import { UpsertExampleInput } from "../storage/db.js";
+import { toPosix } from "../vault/fs_utils.js";
 
 const SOURCE_EXTENSIONS = new Set([".c", ".cpp", ".cc", ".cxx", ".h", ".hpp", ".hh"]);
 const C_ENTRY_FILES = new Set(["main.c", "main.cpp", "app_main.c", "app_main.cpp"]);
@@ -31,10 +32,6 @@ const TAG_RULES: readonly { tag: string; pattern: RegExp }[] = [
     pattern: /\b(?:low[_\s-]?power|stop[_\s-]?mode|standby|deep[_\s-]?sleep|light[_\s-]?sleep|PWR_Enter)\b/i,
   },
 ];
-
-function toPosix(p: string): string {
-  return p.replace(/\\/g, "/");
-}
 
 function collectFilesRecursive(dir: string): string[] {
   const out: string[] = [];

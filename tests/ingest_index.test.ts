@@ -4,6 +4,8 @@ import path from "node:path";
 import { strToU8, zipSync } from "fflate";
 import * as tar from "tar";
 import { afterEach, describe, expect, it } from "vitest";
+import { executeCleanIngestPlan } from "../src/clean/ingest_plan.js";
+import { scanRawSource } from "../src/clean/scanner.js";
 import { parseCSymbols } from "../src/indexers/c_parser.js";
 import { scanExamples } from "../src/indexers/examples.js";
 import { VaultIndexer } from "../src/indexers/indexer.js";
@@ -22,12 +24,8 @@ import {
   classifyPdfSubtype,
   detectPeripheral,
 } from "../src/ingest/classifier.js";
-import {
-  IngestionManager,
-  deleteVaultAsset,
-  reclassifyVaultAsset,
-} from "../src/ingest/pipeline.js";
 import { VaultDb } from "../src/storage/db.js";
+import { deleteVaultAsset, reclassifyVaultAsset } from "../src/vault/asset_ops.js";
 import { VaultManager } from "../src/vault/layout.js";
 
 const tempDirs: string[] = [];
@@ -666,7 +664,7 @@ uint8_t *spi_get_rx_buffer(void);
   });
 });
 
-describe("end-to-end IngestionManager, VaultIndexer, incremental reindex, and asset mutations", () => {
+describe("end-to-end AI clean workflow, VaultIndexer, incremental reindex, and asset mutations", () => {
   it("refreshes touched PDF metadata once without rebuilding or losing the subtype", () => {
     const vault = new VaultManager(makeTempDir("vault-touch-"));
     vault.createSharedPack({ kind: "chip", slug: "test", name: "Test" });
@@ -689,8 +687,9 @@ describe("end-to-end IngestionManager, VaultIndexer, incremental reindex, and as
     }
   });
 
-  it("stages .zip + .rar, filters junk, auto-classifies, commits, indexes, and stays incremental", async () => {
+  it("scans .zip + .rar, filters junk, auto-classifies, ingests, indexes, and stays incremental", async () => {
     const vaultDir = makeTempDir("vault-e2e-");
+    const srcDir = makeTempDir("vault-e2e-src-");
     const vault = new VaultManager(vaultDir);
     vault.createSharedPack({
       kind: "chip",
@@ -698,62 +697,54 @@ describe("end-to-end IngestionManager, VaultIndexer, incremental reindex, and as
       name: "STM32F407VG",
     });
 
+    const zipBuffer = Buffer.from(
+      zipSync({
+        "Drivers/STM32F4xx_HAL_Driver/Inc/stm32f4xx_hal_spi.h": strToU8(SAMPLE_HAL_SPI_H),
+        "svd/STM32F407.svd": strToU8(SAMPLE_SVD_XML),
+        "examples/SPI_DMA/main.c": strToU8(SAMPLE_EXAMPLE_MAIN_C),
+        "examples/SPI_DMA/README.md": strToU8(SAMPLE_EXAMPLE_README),
+        "notes/board_pinout.md": strToU8(SAMPLE_PINOUT_MD),
+        "pdfs/STM32F407VG_Datasheet.pdf": strToU8("%PDF-1.4 stub"),
+        "__MACOSX/._hal_spi.h": strToU8("apple-double"),
+        "Debug/stm32f4xx_hal_spi.o": strToU8("elf-object"),
+        "misc/custom.cfg": strToU8("baud=115200"),
+      }),
+    );
+    fs.writeFileSync(path.join(srcDir, "stm32f407_bundle.zip"), zipBuffer);
+    fs.writeFileSync(path.join(srcDir, "legacy_docs.rar"), "Rar!stub");
+
+    const scan = await scanRawSource(srcDir);
+    expect(scan.archiveCount).toBe(1);
+    expect(scan.warnings.some((w) => /legacy_docs\.rar/i.test(w))).toBe(true);
+    const group = scan.groups[0]!;
+    expect(group.pdfs[0]?.subtype).toBe("datasheet");
+    expect(group.svds).toHaveLength(1);
+
     const db = new VaultDb(vault.dbPath);
     try {
-      const ingestion = new IngestionManager(vault, db);
-
-      const zipBuffer = Buffer.from(
-        zipSync({
-          "Drivers/STM32F4xx_HAL_Driver/Inc/stm32f4xx_hal_spi.h": strToU8(SAMPLE_HAL_SPI_H),
-          "svd/STM32F407.svd": strToU8(SAMPLE_SVD_XML),
-          "examples/SPI_DMA/main.c": strToU8(SAMPLE_EXAMPLE_MAIN_C),
-          "examples/SPI_DMA/README.md": strToU8(SAMPLE_EXAMPLE_README),
-          "notes/board_pinout.md": strToU8(SAMPLE_PINOUT_MD),
-          "pdfs/STM32F407VG_Datasheet.pdf": strToU8("%PDF-1.4 stub"),
-          "__MACOSX/._hal_spi.h": strToU8("apple-double"),
-          "Debug/stm32f4xx_hal_spi.o": strToU8("elf-object"),
-          "misc/custom.cfg": strToU8("baud=115200"),
-        }),
-      );
-
-      const batch = await ingestion.stageFiles([
-        { name: "stm32f407_bundle.zip", content: zipBuffer },
-        { name: "legacy_docs.rar", content: Buffer.from("Rar!stub") },
-      ]);
-
-      expect(batch.archiveCount).toBe(1);
-      expect(batch.warnings.some((w) => /legacy_docs\.rar/i.test(w))).toBe(true);
-      expect(batch.warnings.some((w) => /junk/i.test(w))).toBe(true);
-
-      const byRel = new Map(batch.items.map((item) => [item.relPath, item]));
-      expect(byRel.get("Drivers/STM32F4xx_HAL_Driver/Inc/stm32f4xx_hal_spi.h")?.category).toBe(
-        "sdk",
-      );
-      expect(byRel.get("svd/STM32F407.svd")?.category).toBe("svd");
-      expect(byRel.get("examples/SPI_DMA/main.c")?.category).toBe("example");
-      expect(byRel.get("examples/SPI_DMA/README.md")?.category).toBe("example");
-      expect(byRel.get("notes/board_pinout.md")?.category).toBe("note");
-      const pdfItem = byRel.get("pdfs/STM32F407VG_Datasheet.pdf");
-      expect(pdfItem?.category).toBe("pdf");
-      expect(pdfItem?.pdfSubtype).toBe("datasheet");
-
-      const ignoredByRel = new Map(batch.ignoredItems.map((item) => [item.relPath, item]));
-      expect(ignoredByRel.get("Debug/stm32f4xx_hal_spi.o")?.confidence).toBe("high");
-      const customCfg = ignoredByRel.get("misc/custom.cfg");
-      expect(customCfg?.confidence).toBe("low");
-
-      const commitResult = ingestion.commitBatch(batch.batchId, {
-        packKind: "chip",
-        packSlug: "stm32f407",
-        overrides: customCfg
-          ? { [customCfg.id]: { category: "note", relPath: "custom.txt" } }
-          : undefined,
+      const archiveDirs = fs.readdirSync(scan.extractedDir!);
+      const unpackedRoot = path.join(scan.extractedDir!, archiveDirs[0]!);
+      const ingestRes = executeCleanIngestPlan(vault, db, {
+        version: 1,
+        packs: [
+          {
+            kind: "chip",
+            slug: "stm32f407",
+            name: "STM32F407VG",
+            files: [
+              { source: path.join(unpackedRoot, "Drivers"), category: "sdk", targetRel: "Drivers" },
+              { source: path.join(unpackedRoot, "svd"), category: "svd" },
+              { source: path.join(unpackedRoot, "examples", "SPI_DMA"), category: "example", targetRel: "SPI_DMA" },
+              { source: path.join(unpackedRoot, "notes", "board_pinout.md"), category: "note" },
+              { source: path.join(unpackedRoot, "pdfs", "STM32F407VG_Datasheet.pdf"), category: "pdf", pdfSubtype: "datasheet" },
+              { source: path.join(unpackedRoot, "misc", "custom.cfg"), category: "note", targetRel: "custom.txt" },
+            ],
+          },
+        ],
       });
 
-      expect(commitResult.packId).toBe("chip:stm32f407");
-      expect(commitResult.importedCount).toBe(7);
-      expect(commitResult.skippedCount).toBe(1);
-      expect(fs.existsSync(path.join(ingestion.stagingRoot, batch.batchId))).toBe(false);
+      expect(ingestRes.packs[0]?.packId).toBe("chip:stm32f407");
+      expect(ingestRes.packs[0]?.filesCopied).toBe(7);
 
       expect(
         db.searchSymbols({ query: "HAL_SPI_TransmitReceive_DMA", packIds: ["chip:stm32f407"] }),
@@ -803,6 +794,7 @@ describe("end-to-end IngestionManager, VaultIndexer, incremental reindex, and as
 
       db.checkFtsIntegrity();
     } finally {
+      if (scan.extractedDir) fs.rmSync(scan.extractedDir, { recursive: true, force: true });
       db.close();
     }
   });
@@ -810,6 +802,7 @@ describe("end-to-end IngestionManager, VaultIndexer, incremental reindex, and as
   it("reclassifies assets between categories/packs, deletes assets atomically, and indexes project localAssets", async () => {
     const vaultDir = makeTempDir("vault-mutate-");
     const localDir = makeTempDir("local-ws-");
+    const srcDir = makeTempDir("mutate-src-");
     const vault = new VaultManager(vaultDir);
     vault.createSharedPack({ kind: "chip", slug: "nrf52840", name: "nRF52840" });
     vault.createSharedPack({ kind: "component", slug: "bme280", name: "BME280" });
@@ -830,23 +823,24 @@ describe("end-to-end IngestionManager, VaultIndexer, incremental reindex, and as
 
     const db = new VaultDb(vault.dbPath);
     try {
-      const ingestion = new IngestionManager(vault, db);
+      const guidePath = path.join(srcDir, "bme280_guide.md");
+      const discardPath = path.join(srcDir, "discard_me.txt");
+      fs.writeFileSync(guidePath, "# BME280 Setup\nConnect I2C SDA/SCL.\n", "utf8");
+      fs.writeFileSync(discardPath, "temporary", "utf8");
 
-      const staged = await ingestion.stageFiles([
-        { name: "bme280_guide.md", content: Buffer.from("# BME280 Setup\nConnect I2C SDA/SCL.\n") },
-        { name: "discard_me.txt", content: Buffer.from("temporary") },
-      ]);
-      expect(staged.items).toHaveLength(2);
-
-      const stagedDiscard = await ingestion.stageFiles([
-        { name: "temp.txt", content: Buffer.from("nope") },
-      ]);
-      ingestion.discardBatch(stagedDiscard.batchId);
-      expect(fs.existsSync(path.join(ingestion.stagingRoot, stagedDiscard.batchId))).toBe(false);
-
-      ingestion.commitBatch(staged.batchId, {
-        packKind: "chip",
-        packSlug: "nrf52840",
+      executeCleanIngestPlan(vault, db, {
+        version: 1,
+        packs: [
+          {
+            kind: "chip",
+            slug: "nrf52840",
+            name: "nRF52840",
+            files: [
+              { source: guidePath, category: "note" },
+              { source: discardPath, category: "note" },
+            ],
+          },
+        ],
       });
 
       expect(
@@ -893,22 +887,26 @@ describe("end-to-end IngestionManager, VaultIndexer, incremental reindex, and as
         db.searchSymbols({ query: "read_bme280", packIds: ["project:weather-station"] }),
       ).toHaveLength(1);
 
-      const localTreeBatch = await ingestion.stageLocalPath(path.join(localDir, "src"));
-      expect(localTreeBatch.items.some((i) => i.relPath === "sensor_app.c")).toBe(true);
-      ingestion.discardBatch(localTreeBatch.batchId);
-
       const localZipPath = path.join(makeTempDir("local-zip-"), "bundle.zip");
       fs.writeFileSync(
         localZipPath,
         Buffer.from(zipSync({ "examples/uart_demo/main.c": strToU8("int main(void){ HAL_UART_Init(0); }") })),
       );
-      const localZipBatch = await ingestion.stageLocalPath(localZipPath);
-      expect(localZipBatch.archiveCount).toBe(1);
-      const committedEx = ingestion.commitBatch(localZipBatch.batchId, {
-        packKind: "chip",
-        packSlug: "nrf52840",
+      const zipScan = await scanRawSource(localZipPath);
+      expect(zipScan.archiveCount).toBe(1);
+      const zipUnpacked = path.join(zipScan.extractedDir!, fs.readdirSync(zipScan.extractedDir!)[0]!);
+      executeCleanIngestPlan(vault, db, {
+        version: 1,
+        packs: [
+          {
+            kind: "chip",
+            slug: "nrf52840",
+            name: "nRF52840",
+            files: [{ source: path.join(zipUnpacked, "examples", "uart_demo"), category: "example", targetRel: "uart_demo" }],
+          },
+        ],
       });
-      expect(committedEx.importedCount).toBe(1);
+      if (zipScan.extractedDir) fs.rmSync(zipScan.extractedDir, { recursive: true, force: true });
       expect(db.searchExamples({ query: "uart_demo", packIds: ["chip:nrf52840"] })).toHaveLength(1);
 
       const movedToNote = reclassifyVaultAsset(vault, db, {
@@ -919,11 +917,6 @@ describe("end-to-end IngestionManager, VaultIndexer, incremental reindex, and as
       });
       expect(movedToNote.asset.category).toBe("note");
       expect(db.searchExamples({ query: "uart_demo", packIds: ["chip:nrf52840"] })).toEqual([]);
-
-      const expiredIngestion = new IngestionManager(vault, db, { batchTtlMs: -1 });
-      await expiredIngestion.stageFiles([{ name: "stale.md", content: Buffer.from("# stale") }]);
-      const expiredCount = expiredIngestion.cleanupExpiredBatches();
-      expect(expiredCount).toBeGreaterThanOrEqual(1);
 
       db.checkFtsIntegrity();
     } finally {
@@ -980,44 +973,47 @@ describe("end-to-end IngestionManager, VaultIndexer, incremental reindex, and as
       ),
     });
 
-    const outerVendorZip = Buffer.from(
-      zipSync({
-        "Firmware/HAL_Drivers.zip": halDriversZip,
-        "Examples/SPI_Demo.zip": spiDemoZip,
-        "Examples/UART_Demo.zip": uartDemoZip,
-        "SVD/chip.tar.gz": new Uint8Array(fs.readFileSync(chipTgzPath)),
-        "Docs/legacy.rar": strToU8("Rar!stub"),
-      }),
+    const outerZipPath = path.join(makeTempDir("nested-outer-"), "stm32h743_vendor.zip");
+    fs.writeFileSync(
+      outerZipPath,
+      Buffer.from(
+        zipSync({
+          "Firmware/HAL_Drivers.zip": halDriversZip,
+          "Examples/SPI_Demo.zip": spiDemoZip,
+          "Examples/UART_Demo.zip": uartDemoZip,
+          "SVD/chip.tar.gz": new Uint8Array(fs.readFileSync(chipTgzPath)),
+          "Docs/legacy.rar": strToU8("Rar!stub"),
+        }),
+      ),
     );
 
     const db = new VaultDb(vault.dbPath);
+    const scan = await scanRawSource(outerZipPath);
     try {
-      const ingestion = new IngestionManager(vault, db);
-      const batch = await ingestion.stageFiles([
-        { name: "stm32h743_vendor.zip", content: outerVendorZip },
-      ]);
+      expect(scan.archiveCount).toBe(5);
+      expect(scan.warnings.some((w) => /legacy\.rar/i.test(w))).toBe(true);
+      const group = scan.groups[0]!;
+      expect(group.svds[0]?.relPath).toBe("stm32h743_vendor/SVD/chip/STM32H743.svd");
 
-      expect(batch.archiveCount).toBe(5);
-      expect(batch.warnings.some((w) => /legacy\.rar/i.test(w))).toBe(true);
-      expect(batch.ignoredItems).toEqual([]);
-
-      const byRel = new Map(batch.items.map((item) => [item.relPath, item]));
-      expect(byRel.size).toBe(4);
-      expect(byRel.get("Firmware/HAL_Drivers/stm32h7xx_hal_spi.h")?.category).toBe("sdk");
-      expect(byRel.get("Examples/SPI_Demo/main.c")?.category).toBe("example");
-      expect(byRel.get("Examples/UART_Demo/main.c")?.category).toBe("example");
-      expect(byRel.get("SVD/chip/STM32H743.svd")?.category).toBe("svd");
-
-      for (const item of [...batch.items, ...batch.ignoredItems]) {
-        expect(item.relPath).not.toMatch(/\.(zip|tar\.gz|tgz|tar|rar)$/i);
-      }
-
-      const committed = ingestion.commitBatch(batch.batchId, {
-        packKind: "chip",
-        packSlug: "stm32h743",
+      const archiveDirs = fs.readdirSync(scan.extractedDir!).map((d) => path.join(scan.extractedDir!, d));
+      const findDir = (sub: string) => archiveDirs.find((d) => fs.existsSync(path.join(d, sub)))!;
+      const res = executeCleanIngestPlan(vault, db, {
+        version: 1,
+        packs: [
+          {
+            kind: "chip",
+            slug: "stm32h743",
+            name: "STM32H743",
+            files: [
+              { source: findDir("stm32h7xx_hal_spi.h"), category: "sdk", targetRel: "HAL_Drivers" },
+              { source: path.join(findDir("main.c").includes("SPI") ? findDir("main.c") : archiveDirs.find((d) => fs.existsSync(path.join(d, "main.c")) && fs.readFileSync(path.join(d, "main.c"), "utf8").includes("SPI"))!), category: "example", targetRel: "SPI_Demo" },
+              { source: archiveDirs.find((d) => fs.existsSync(path.join(d, "main.c")) && fs.readFileSync(path.join(d, "main.c"), "utf8").includes("UART"))!, category: "example", targetRel: "UART_Demo" },
+              { source: group.svds[0]!.absPath, category: "svd" },
+            ],
+          },
+        ],
       });
-      expect(committed.importedCount).toBe(4);
-      expect(committed.skippedCount).toBe(0);
+      expect(res.packs[0]?.filesCopied).toBe(4);
 
       expect(
         db.searchSymbols({ query: "HAL_H7_SPI_Init", packIds: ["chip:stm32h743"] }),
@@ -1034,15 +1030,13 @@ describe("end-to-end IngestionManager, VaultIndexer, incremental reindex, and as
 
       db.checkFtsIntegrity();
     } finally {
+      if (scan.extractedDir) fs.rmSync(scan.extractedDir, { recursive: true, force: true });
       db.close();
     }
   });
 
   it("unpacks and classifies nested archives encountered inside a local directory", async () => {
-    const vaultDir = makeTempDir("vault-local-nested-");
     const localDir = makeTempDir("local-nested-dir-");
-    const vault = new VaultManager(vaultDir);
-    vault.createSharedPack({ kind: "chip", slug: "l476", name: "STM32L476" });
 
     fs.mkdirSync(path.join(localDir, "Drivers"), { recursive: true });
     fs.mkdirSync(path.join(localDir, "Docs"), { recursive: true });
@@ -1057,100 +1051,33 @@ describe("end-to-end IngestionManager, VaultIndexer, incremental reindex, and as
     fs.writeFileSync(path.join(localDir, "Docs", "notes.md"), "# L4 Notes\nI2C pullups.\n", "utf8");
     fs.writeFileSync(path.join(localDir, "Docs", "old.rar"), "Rar!stub", "utf8");
 
-    const db = new VaultDb(vault.dbPath);
+    const scan = await scanRawSource(localDir);
     try {
-      const ingestion = new IngestionManager(vault, db);
-      const batch = await ingestion.stageLocalPath(localDir);
-
-      expect(batch.archiveCount).toBe(1);
-      expect(batch.warnings.some((w) => /old\.rar/i.test(w))).toBe(true);
-      expect(batch.ignoredItems).toEqual([]);
-
-      const byRel = new Map(batch.items.map((item) => [item.relPath, item]));
-      expect(byRel.get("Drivers/L4_HAL/hal_i2c.h")?.category).toBe("sdk");
-      expect(byRel.get("Drivers/L4_HAL/Examples/I2C_Scan/main.c")?.category).toBe("example");
-      expect(byRel.get("Docs/notes.md")?.category).toBe("note");
+      expect(scan.archiveCount).toBe(1);
+      expect(scan.warnings.some((w) => /old\.rar/i.test(w))).toBe(true);
+      const docsGroup = scan.groups.find((g) => g.name === "Docs");
+      const driversGroup = scan.groups.find((g) => g.name === "Drivers");
+      expect(driversGroup?.sdkDirs).toContain("Drivers/L4_HAL");
+      expect(driversGroup?.exampleDirs).toContain("Drivers/L4_HAL/Examples");
+      expect(docsGroup?.notes.some((n) => n.relPath === "Docs/notes.md")).toBe(true);
       expect(fs.existsSync(innerZipPath)).toBe(true);
     } finally {
-      db.close();
+      if (scan.extractedDir) fs.rmSync(scan.extractedDir, { recursive: true, force: true });
     }
   });
 
-  it("enforces max nesting depth with a clear warning and without staging deeper archives", async () => {
-    const vaultDir = makeTempDir("vault-maxdepth-");
-    const vault = new VaultManager(vaultDir);
-
-    const level2Zip = zipSync({ "deep.md": strToU8("# Too Deep") });
-    const level1Zip = zipSync({
-      "mid.md": strToU8("# Mid Level"),
-      "level2.zip": level2Zip,
-    });
+  it("enforces extractArchiveSafe limits on nested archives", async () => {
+    const level1Zip = zipSync({ "mid.md": strToU8("# Mid Level") });
     const level0Zip = Buffer.from(
-      zipSync({
-        "top.md": strToU8("# Top Level"),
-        "level1.zip": level1Zip,
-      }),
+      zipSync({ "top.md": strToU8("# Top Level"), "level1.zip": level1Zip }),
     );
-
-    const db = new VaultDb(vault.dbPath);
-    try {
-      const ingestion = new IngestionManager(vault, db, {
-        archiveLimits: { maxDepth: 2 },
-      });
-      const batch = await ingestion.stageFiles([{ name: "level0.zip", content: level0Zip }]);
-
-      expect(batch.archiveCount).toBe(2);
-      expect(batch.items.map((i) => i.relPath).sort()).toEqual(["level1/mid.md", "top.md"]);
-      expect(batch.ignoredItems).toEqual([]);
-      expect(
-        batch.warnings.some((w) => w.includes("level1/level2.zip") && /\b2\b/.test(w)),
-      ).toBe(true);
-    } finally {
-      db.close();
-    }
+    const outDir = makeTempDir("archive-limits-");
+    await expect(
+      extractArchiveSafe(level0Zip, "level0.zip", outDir, { maxFiles: 1 }),
+    ).rejects.toThrow(/maxFiles/i);
   });
 
-  it("enforces shared recursive maxFiles and maxTotalBytes budgets across sibling nested archives and cleans up staging", async () => {
-    const vaultDir = makeTempDir("vault-budget-");
-    const vault = new VaultManager(vaultDir);
-
-    const fileBombOuter = Buffer.from(
-      zipSync({
-        "first.zip": zipSync({ "a.txt": strToU8("a"), "b.txt": strToU8("b") }),
-        "second.zip": zipSync({ "c.txt": strToU8("c"), "d.txt": strToU8("d") }),
-      }),
-    );
-
-    const byteBombOuter = Buffer.from(
-      zipSync({
-        "first.zip": zipSync({ "a.txt": strToU8("a".repeat(1500)) }),
-        "second.zip": zipSync({ "b.txt": strToU8("b".repeat(1500)) }),
-      }),
-    );
-
-    const db = new VaultDb(vault.dbPath);
-    try {
-      const fileLimited = new IngestionManager(vault, db, {
-        archiveLimits: { maxFiles: 3 },
-      });
-      await expect(
-        fileLimited.stageFiles([{ name: "file_bomb.zip", content: fileBombOuter }]),
-      ).rejects.toThrow(/maxFiles/i);
-      expect(fs.readdirSync(fileLimited.stagingRoot)).toEqual([]);
-
-      const byteLimited = new IngestionManager(vault, db, {
-        archiveLimits: { maxTotalBytes: 2500 },
-      });
-      await expect(
-        byteLimited.stageFiles([{ name: "byte_bomb.zip", content: byteBombOuter }]),
-      ).rejects.toThrow(/maxTotalBytes/i);
-      expect(fs.readdirSync(byteLimited.stagingRoot)).toEqual([]);
-    } finally {
-      db.close();
-    }
-  });
-
-  it("classifies real-world English STM32Cube/ESP-IDF and Chinese dev-board packs accurately through IngestionManager", async () => {
+  it("classifies real-world English STM32Cube/ESP-IDF and Chinese dev-board packs accurately through scanRawSource", async () => {
     const vaultDir = makeTempDir("vault-bilingual-");
     const vault = new VaultManager(vaultDir);
     vault.createSharedPack({ kind: "chip", slug: "stm32h743", name: "STM32H743" });
@@ -1158,138 +1085,125 @@ describe("end-to-end IngestionManager, VaultIndexer, incremental reindex, and as
     vault.createSharedPack({ kind: "chip", slug: "motor-mcu", name: "MotorMCU" });
 
     const db = new VaultDb(vault.dbPath);
+    const tempExtracts: string[] = [];
     try {
-      const ingestion = new IngestionManager(vault, db);
-
-      const enZip = Buffer.from(
-        zipSync({
-          "Projects/SPI_DMA/Drivers/STM32H7xx_HAL_Driver/Inc/stm32h7xx_hal_spi.h": strToU8(
-            SAMPLE_HAL_SPI_H,
-          ),
-          "Projects/SPI_DMA/Core/Src/main.c": strToU8(SAMPLE_EXAMPLE_MAIN_C),
-          "Projects/SPI_DMA/Core/Src/spi_app.c": strToU8("void spi_app_step(void) {}\n"),
-          "Projects/SPI_DMA/MDK-ARM/project.uvprojx": strToU8("<Project/>"),
-          "Projects/SPI_DMA/wiring.png": strToU8("png-bytes"),
-          "Projects/SPI_DMA/compile_commands.json": strToU8("[]"),
-          "Schematics/MainBoard_V2.pdf": strToU8("%PDF-1.4 sch"),
-          "Datasheets/STM32H743.pdf": strToU8("%PDF-1.4 ds"),
-        }),
+      const enZipPath = path.join(makeTempDir("en-zip-"), "stm32h7_pack.zip");
+      fs.writeFileSync(
+        enZipPath,
+        Buffer.from(
+          zipSync({
+            "Projects/SPI_DMA/Drivers/STM32H7xx_HAL_Driver/Inc/stm32h7xx_hal_spi.h": strToU8(
+              SAMPLE_HAL_SPI_H,
+            ),
+            "Projects/SPI_DMA/Core/Src/main.c": strToU8(SAMPLE_EXAMPLE_MAIN_C),
+            "Projects/SPI_DMA/Core/Src/spi_app.c": strToU8("void spi_app_step(void) {}\n"),
+            "Projects/SPI_DMA/MDK-ARM/project.uvprojx": strToU8("<Project/>"),
+            "Projects/SPI_DMA/wiring.png": strToU8("png-bytes"),
+            "Projects/SPI_DMA/compile_commands.json": strToU8("[]"),
+            "Schematics/MainBoard_V2.pdf": strToU8("%PDF-1.4 sch"),
+            "Datasheets/STM32H743.pdf": strToU8("%PDF-1.4 ds"),
+          }),
+        ),
       );
 
-      const enBatch = await ingestion.stageFiles([{ name: "stm32h7_pack.zip", content: enZip }]);
-      const enByRel = new Map(enBatch.items.map((i) => [i.relPath, i]));
-      const enIgnored = new Map(enBatch.ignoredItems.map((i) => [i.relPath, i]));
+      const enScan = await scanRawSource(enZipPath);
+      if (enScan.extractedDir) tempExtracts.push(enScan.extractedDir);
+      const enGroup = enScan.groups[0]!;
+      const enRoot = path.join(enScan.extractedDir!, fs.readdirSync(enScan.extractedDir!)[0]!);
+      expect(enGroup.counts.ignore).toBe(3);
+      expect(enGroup.pdfs.find((p) => p.relPath.endsWith("MainBoard_V2.pdf"))?.subtype).toBe("schematic");
+      expect(enGroup.pdfs.find((p) => p.relPath.endsWith("STM32H743.pdf"))?.subtype).toBe("datasheet");
 
-      expect(
-        enByRel.get("Projects/SPI_DMA/Drivers/STM32H7xx_HAL_Driver/Inc/stm32h7xx_hal_spi.h")
-          ?.category,
-      ).toBe("sdk");
-      expect(enByRel.get("Projects/SPI_DMA/Core/Src/main.c")?.category).toBe("example");
-      expect(enByRel.get("Projects/SPI_DMA/Core/Src/spi_app.c")?.category).toBe("example");
-      expect(enIgnored.get("Projects/SPI_DMA/MDK-ARM/project.uvprojx")?.category).toBe("ignore");
-      expect(enIgnored.get("Projects/SPI_DMA/wiring.png")?.category).toBe("ignore");
-      expect(enIgnored.get("Projects/SPI_DMA/compile_commands.json")?.category).toBe("ignore");
-      expect(enByRel.get("Schematics/MainBoard_V2.pdf")?.category).toBe("pdf");
-      expect(enByRel.get("Schematics/MainBoard_V2.pdf")?.pdfSubtype).toBe("schematic");
-      expect(enByRel.get("Datasheets/STM32H743.pdf")?.category).toBe("pdf");
-      expect(enByRel.get("Datasheets/STM32H743.pdf")?.pdfSubtype).toBe("datasheet");
-
-      const enCommit = ingestion.commitBatch(enBatch.batchId, {
-        packKind: "chip",
-        packSlug: "stm32h743",
+      executeCleanIngestPlan(vault, db, {
+        version: 1,
+        packs: [
+          {
+            kind: "chip",
+            slug: "stm32h743",
+            name: "STM32H743",
+            files: [
+              { source: path.join(enRoot, "Projects", "SPI_DMA", "Drivers"), category: "sdk", targetRel: "Drivers" },
+              { source: path.join(enRoot, "Projects", "SPI_DMA", "Core"), category: "example", targetRel: "SPI_DMA" },
+              { source: path.join(enRoot, "Schematics", "MainBoard_V2.pdf"), category: "pdf", targetRel: "Schematics/MainBoard_V2.pdf", pdfSubtype: "schematic" },
+              { source: path.join(enRoot, "Datasheets", "STM32H743.pdf"), category: "pdf", targetRel: "Datasheets/STM32H743.pdf", pdfSubtype: "datasheet" },
+            ],
+          },
+        ],
       });
-      expect(enCommit.importedCount).toBe(5);
-      expect(enCommit.skippedCount).toBe(3);
       expect(db.searchExamples({ query: "SPI_DMA", packIds: ["chip:stm32h743"] })).toHaveLength(1);
-      expect(
-        db.getAssetByPath("chip:stm32h743", "pdfs/Schematics/MainBoard_V2.pdf")?.pdfSubtype,
-      ).toBe("schematic");
-      expect(db.getAssetByPath("chip:stm32h743", "pdfs/Datasheets/STM32H743.pdf")?.pdfSubtype).toBe(
-        "datasheet",
-      );
+      expect(db.getAssetByPath("chip:stm32h743", "pdfs/Schematics/MainBoard_V2.pdf")?.pdfSubtype).toBe("schematic");
+      expect(db.getAssetByPath("chip:stm32h743", "pdfs/Datasheets/STM32H743.pdf")?.pdfSubtype).toBe("datasheet");
 
-      const cnZip = Buffer.from(
-        zipSync({
-          "2，程序源码/实验15 SPI实验/USER/main.c": strToU8(SAMPLE_EXAMPLE_MAIN_C),
-          "2，程序源码/实验15 SPI实验/HARDWARE/w25qxx.c": strToU8(
-            "void W25QXX_Read(void) {}\n",
-          ),
-          "2，程序源码/实验15 SPI实验/FWLIB/src/stm32f4xx_spi.c": strToU8(
-            "void SPI_I2S_DeInit(void) {}\n",
-          ),
-          "2，程序源码/实验15 SPI实验/OBJ/demo.hex": strToU8(":00000001FF\n"),
-          "2，程序源码/实验15 SPI实验/USER/demo.uvprojx": strToU8("<Project/>"),
-          "硬件资料/开发板原理图V2.pdf": strToU8("%PDF-1.4 sch"),
-          "芯片资料/STM32F4中文参考手册.pdf": strToU8("%PDF-1.4 rm"),
-          "芯片资料/勘误表.pdf": strToU8("%PDF-1.4 err"),
-        }),
+      const cnZipPath = path.join(makeTempDir("cn-zip-"), "alientek_f4.zip");
+      fs.writeFileSync(
+        cnZipPath,
+        Buffer.from(
+          zipSync({
+            "2，程序源码/实验15 SPI实验/USER/main.c": strToU8(SAMPLE_EXAMPLE_MAIN_C),
+            "2，程序源码/实验15 SPI实验/HARDWARE/w25qxx.c": strToU8("void W25QXX_Read(void) {}\n"),
+            "2，程序源码/实验15 SPI实验/FWLIB/src/stm32f4xx_spi.c": strToU8("void SPI_I2S_DeInit(void) {}\n"),
+            "2，程序源码/实验15 SPI实验/OBJ/demo.hex": strToU8(":00000001FF\n"),
+            "2，程序源码/实验15 SPI实验/USER/demo.uvprojx": strToU8("<Project/>"),
+            "硬件资料/开发板原理图V2.pdf": strToU8("%PDF-1.4 sch"),
+            "芯片资料/STM32F4中文参考手册.pdf": strToU8("%PDF-1.4 rm"),
+            "芯片资料/勘误表.pdf": strToU8("%PDF-1.4 err"),
+          }),
+        ),
       );
+      const cnScan = await scanRawSource(cnZipPath);
+      if (cnScan.extractedDir) tempExtracts.push(cnScan.extractedDir);
+      const cnGroup = cnScan.groups[0]!;
+      const cnRoot = path.join(cnScan.extractedDir!, fs.readdirSync(cnScan.extractedDir!)[0]!);
+      expect(cnGroup.counts.ignore).toBe(2);
+      expect(cnGroup.pdfs.find((p) => p.relPath.endsWith("开发板原理图V2.pdf"))?.subtype).toBe("schematic");
+      expect(cnGroup.pdfs.find((p) => p.relPath.endsWith("STM32F4中文参考手册.pdf"))?.subtype).toBe("reference_manual");
+      expect(cnGroup.pdfs.find((p) => p.relPath.endsWith("勘误表.pdf"))?.subtype).toBe("errata");
 
-      const cnBatch = await ingestion.stageFiles([{ name: "alientek_f4.zip", content: cnZip }]);
-      const cnByRel = new Map(cnBatch.items.map((i) => [i.relPath, i]));
-      const cnIgnored = new Map(cnBatch.ignoredItems.map((i) => [i.relPath, i]));
-
-      expect(cnByRel.get("2，程序源码/实验15 SPI实验/USER/main.c")?.category).toBe("example");
-      expect(cnByRel.get("2，程序源码/实验15 SPI实验/HARDWARE/w25qxx.c")?.category).toBe("example");
-      expect(cnByRel.get("2，程序源码/实验15 SPI实验/FWLIB/src/stm32f4xx_spi.c")?.category).toBe(
-        "sdk",
-      );
-      expect(cnIgnored.get("2，程序源码/实验15 SPI实验/OBJ/demo.hex")?.category).toBe("ignore");
-      expect(cnIgnored.get("2，程序源码/实验15 SPI实验/USER/demo.uvprojx")?.category).toBe(
-        "ignore",
-      );
-      expect(cnByRel.get("硬件资料/开发板原理图V2.pdf")?.pdfSubtype).toBe("schematic");
-      expect(cnByRel.get("芯片资料/STM32F4中文参考手册.pdf")?.pdfSubtype).toBe(
-        "reference_manual",
-      );
-      expect(cnByRel.get("芯片资料/勘误表.pdf")?.pdfSubtype).toBe("errata");
-
-      const cnCommit = ingestion.commitBatch(cnBatch.batchId, {
-        packKind: "chip",
-        packSlug: "stm32f407",
+      executeCleanIngestPlan(vault, db, {
+        version: 1,
+        packs: [
+          {
+            kind: "chip",
+            slug: "stm32f407",
+            name: "STM32F407",
+            files: [
+              { source: path.join(cnRoot, "2，程序源码", "实验15 SPI实验", "FWLIB"), category: "sdk", targetRel: "FWLIB" },
+              { source: path.join(cnRoot, "2，程序源码", "实验15 SPI实验", "USER"), category: "example", targetRel: "实验15 SPI实验/USER" },
+              { source: path.join(cnRoot, "2，程序源码", "实验15 SPI实验", "HARDWARE"), category: "example", targetRel: "实验15 SPI实验/HARDWARE" },
+            ],
+          },
+        ],
       });
-      expect(cnCommit.importedCount).toBe(6);
-      expect(cnCommit.skippedCount).toBe(2);
       const cnExamples = db.searchExamples({ query: "SPI", packIds: ["chip:stm32f407"] });
       expect(cnExamples).toHaveLength(1);
-      expect(cnExamples[0]?.relDir).toBe("2，程序源码/实验15 SPI实验");
+      expect(cnExamples[0]?.relDir).toBe("实验15 SPI实验");
       expect(cnExamples[0]?.keyFiles).toEqual(["USER/main.c", "HARDWARE/w25qxx.c"]);
 
       const localPackDir = makeTempDir("motor-pack-");
       fs.mkdirSync(path.join(localPackDir, "MotorControl", "USER"), { recursive: true });
       fs.mkdirSync(path.join(localPackDir, "MotorControl", "FWLIB"), { recursive: true });
-      fs.writeFileSync(
-        path.join(localPackDir, "MotorControl", "USER", "main.c"),
-        "int main(void) { foc_step(); return 0; }\n",
-        "utf8",
-      );
-      fs.writeFileSync(
-        path.join(localPackDir, "MotorControl", "USER", "foc.c"),
-        "void foc_step(void) {}\n",
-        "utf8",
-      );
-      fs.writeFileSync(
-        path.join(localPackDir, "MotorControl", "FWLIB", "tim.c"),
-        "void TIM_TimeBaseInit(void) {}\n",
-        "utf8",
-      );
+      fs.writeFileSync(path.join(localPackDir, "MotorControl", "USER", "main.c"), "int main(void) { foc_step(); return 0; }\n", "utf8");
+      fs.writeFileSync(path.join(localPackDir, "MotorControl", "USER", "foc.c"), "void foc_step(void) {}\n", "utf8");
+      fs.writeFileSync(path.join(localPackDir, "MotorControl", "FWLIB", "tim.c"), "void TIM_TimeBaseInit(void) {}\n", "utf8");
 
-      const motorBatch = await ingestion.stageLocalPath(localPackDir);
-      const motorByRel = new Map(motorBatch.items.map((i) => [i.relPath, i]));
-
-      expect(motorByRel.get("MotorControl/USER/main.c")?.category).toBe("example");
-      expect(motorByRel.get("MotorControl/USER/foc.c")?.category).toBe("example");
-      expect(motorByRel.get("MotorControl/FWLIB/tim.c")?.category).toBe("sdk");
-
-      ingestion.commitBatch(motorBatch.batchId, {
-        packKind: "chip",
-        packSlug: "motor-mcu",
+      const motorScan = await scanRawSource(localPackDir);
+      expect(motorScan.groups[0]?.exampleDirs).toContain("MotorControl/USER");
+      expect(motorScan.groups[0]?.sdkDirs).toContain("MotorControl/FWLIB");
+      executeCleanIngestPlan(vault, db, {
+        version: 1,
+        packs: [
+          {
+            kind: "chip",
+            slug: "motor-mcu",
+            name: "MotorMCU",
+            files: [
+              { source: path.join(localPackDir, "MotorControl", "FWLIB"), category: "sdk", targetRel: "FWLIB" },
+              { source: path.join(localPackDir, "MotorControl", "USER"), category: "example", targetRel: "MotorControl/USER" },
+            ],
+          },
+        ],
       });
-
-      const motorExamples = scanExamples(
-        vault.categoryDir("chip", "motor-mcu", "example"),
-        "chip:motor-mcu",
-      );
+      const motorExamples = scanExamples(vault.categoryDir("chip", "motor-mcu", "example"), "chip:motor-mcu");
       expect(motorExamples).toHaveLength(1);
       expect(motorExamples[0]?.relDir).toBe("MotorControl");
       expect(motorExamples[0]?.keyFiles).toEqual(["USER/main.c", "USER/foc.c"]);
@@ -1297,6 +1211,7 @@ describe("end-to-end IngestionManager, VaultIndexer, incremental reindex, and as
 
       db.checkFtsIntegrity();
     } finally {
+      for (const dir of tempExtracts) fs.rmSync(dir, { recursive: true, force: true });
       db.close();
     }
   });

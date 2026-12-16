@@ -34,6 +34,7 @@ import {
   validateArchiveEntryPath,
 } from "../ingest/archive.js";
 import { VaultDb } from "../storage/db.js";
+import { toPosix } from "./fs_utils.js";
 import { VaultManager, resolveSafePath } from "./layout.js";
 
 export const VAULT_BUNDLE_FORMAT = "embedded-vault-bundle" as const;
@@ -147,10 +148,6 @@ interface ParsedBundleAssetPath {
   category: AssetCategory;
   categoryDir: string;
   subRel: string;
-}
-
-function toPosix(p: string): string {
-  return p.replace(/\\/g, "/");
 }
 
 function sanitizeZipFilename(raw: string): string {
