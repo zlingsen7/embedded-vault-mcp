@@ -6,12 +6,13 @@ import {
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 const THEME_KEY = "emb-vault-theme";
+const DISMISSED_UPDATE_KEY = "emb-vault-dismissed-update";
 const FILE_LIST_PAGE_SIZE = 80;
 const STAGED_PAGE_SIZE = 100;
 
-const CATEGORY_LABELS = { sdk: "SDK 源码", svd: "SVD 寄存器", example: "例程", note: "笔记", pdf: "PDF 手册", ignore: "忽略" };
+const CATEGORY_LABELS = { sdk: "SDK 源码", svd: "SVD 寄存器", example: "例程", note: "知识卡片 / 笔记", pdf: "PDF 手册", ignore: "忽略" };
 const PDF_SUBTYPE_LABELS = { datasheet: "Datasheet", reference_manual: "参考手册", schematic: "原理图 / 引脚", errata: "勘误表", app_note: "应用笔记", general: "通用 PDF" };
-const KIND_LABELS = { chip: "公共芯片", component: "公共器件", project: "私有项目" };
+const KIND_LABELS = { chip: "公共芯片", component: "公共外设", board: "公共开发板", project: "私有项目" };
 
 const ICON_PATHS = {
   panelLeft: [["rect", { x: 3, y: 3, width: 18, height: 18, rx: 2 }], ["line", { x1: 9, y1: 3, x2: 9, y2: 21 }]],
@@ -51,6 +52,8 @@ const state = {
   sidebarCollapsed: false,
   theme: "light",
   modalOnClose: null,
+  updateInfo: null,
+  updateChecking: false,
 };
 
 function svgIcon(name, size = 16) {
@@ -140,9 +143,10 @@ function allPackEntries() {
   const m = state.overview?.manifest;
   if (!m) return [];
   return [
-    ...Object.entries(m.projects).map(([slug, cfg]) => ({ packId: `project:${slug}`, kind: "project", slug, cfg })),
-    ...Object.entries(m.chips).map(([slug, cfg]) => ({ packId: `chip:${slug}`, kind: "chip", slug, cfg })),
-    ...Object.entries(m.components).map(([slug, cfg]) => ({ packId: `component:${slug}`, kind: "component", slug, cfg })),
+    ...Object.entries(m.projects || {}).map(([slug, cfg]) => ({ packId: `project:${slug}`, kind: "project", slug, cfg })),
+    ...Object.entries(m.chips || {}).map(([slug, cfg]) => ({ packId: `chip:${slug}`, kind: "chip", slug, cfg })),
+    ...Object.entries(m.components || {}).map(([slug, cfg]) => ({ packId: `component:${slug}`, kind: "component", slug, cfg })),
+    ...Object.entries(m.boards || {}).map(([slug, cfg]) => ({ packId: `board:${slug}`, kind: "board", slug, cfg })),
   ];
 }
 
@@ -153,7 +157,7 @@ const packEndpoint = (kind, slug) => (kind === "project" ? `/api/projects/${enco
 function buildPackSelectOptions(selectEl, selectedPackId) {
   clearNode(selectEl);
   const entries = allPackEntries();
-  for (const [kind, label] of [["project", "私有项目"], ["chip", "公共芯片"], ["component", "公共器件"]]) {
+  for (const [kind, label] of [["project", "私有项目"], ["chip", "公共芯片"], ["component", "公共外设"], ["board", "公共开发板"]]) {
     const subset = entries.filter((e) => e.kind === kind).sort((a, b) => a.slug.localeCompare(b.slug));
     if (subset.length === 0) continue;
     const og = document.createElement("optgroup");
@@ -191,7 +195,7 @@ function initStaticIcons() {
   mcpBtn.append(svgIcon("plug", 14), el("span", { text: "接入 MCP" }));
   const ingestNav = document.getElementById("nav-ingest");
   clearNode(ingestNav);
-  ingestNav.append(svgIcon("upload", 15), el("span", { text: "导入资料" }));
+  ingestNav.append(svgIcon("upload", 15), el("span", { text: "AI 整理 & 总览" }));
 }
 
 function renderTitlebar() {
@@ -199,14 +203,253 @@ function renderTitlebar() {
   clearNode(crumb);
   crumb.appendChild(el("span", { text: "Embedded Vault MCP", attrs: { style: "cursor:pointer" }, on: { click: () => { state.activeView = "ingest"; state.activePackId = null; renderAll(); } } }));
   const entry = state.activeView === "pack" && state.activePackId ? findPackEntry(state.activePackId) : null;
-  crumb.append("/", el("span", { className: "breadcrumb-strong", text: entry ? entry.cfg.name : "导入资料" }));
+  crumb.append("/", el("span", { className: "breadcrumb-strong", text: entry ? entry.cfg.name : "AI 整理 & 总览" }));
+  renderUpdateButton();
+}
+
+function getDismissedUpdateVersion() {
+  try { return localStorage.getItem(DISMISSED_UPDATE_KEY) || ""; } catch { return ""; }
+}
+
+function dismissUpdateVersion(version) {
+  try { localStorage.setItem(DISMISSED_UPDATE_KEY, version || ""); } catch {}
+}
+
+function renderUpdateButton() {
+  const node = document.getElementById("btn-check-update");
+  if (!node) return;
+  const current = state.updateInfo?.currentVersion || state.overview?.appVersion || "0.2.0";
+  const hasUpdate = Boolean(state.updateInfo?.hasUpdate && state.updateInfo?.latestVersion);
+  node.className = hasUpdate ? "btn update-pill sm" : "btn ghost sm";
+  node.textContent = hasUpdate ? `新版本 v${state.updateInfo.latestVersion}` : `v${current}`;
+  node.title = hasUpdate
+    ? `发现 GitHub 新版本 v${state.updateInfo.latestVersion}，点击查看更新`
+    : `当前版本 v${current}，点击检查 GitHub 更新`;
+}
+
+function renderUpdateBanner() {
+  const info = state.updateInfo;
+  if (!info?.hasUpdate || !info.latestVersion) return null;
+  if (getDismissedUpdateVersion() === info.latestVersion) return null;
+  return el(
+    "div",
+    { className: "update-banner" },
+    el("div", { className: "update-banner-text" },
+      el("strong", { text: `发现新版本 v${info.latestVersion}` }),
+      el("span", { text: `（当前 v${info.currentVersion}）来自 GitHub Releases` }),
+    ),
+    el("div", { className: "update-banner-actions" },
+      btn("查看更新", () => openUpdateModal(), "btn sm"),
+      btn(info.canAutoInstall ? "立即下载并更新" : "前往下载", () => openUpdateModal({ autoStart: true }), "btn primary sm"),
+      btn("稍后", () => { dismissUpdateVersion(info.latestVersion); renderAll(); }, "btn ghost sm"),
+    ),
+  );
+}
+
+async function checkForUpdatesSilent(force = false) {
+  if (state.updateChecking) return state.updateInfo;
+  state.updateChecking = true;
+  try {
+    const info = await apiJson(`/api/update/check${force ? "?force=1" : ""}`);
+    state.updateInfo = info;
+    renderUpdateButton();
+    if (info.hasUpdate && getDismissedUpdateVersion() !== info.latestVersion) {
+      renderAll();
+    }
+    return info;
+  } catch {
+    return null;
+  } finally {
+    state.updateChecking = false;
+  }
+}
+
+async function triggerApplyUpdate(onProgress) {
+  onProgress?.(true);
+  try {
+    const res = await apiMutate("POST", "/api/update/apply", {});
+    if (res.action === "launched_installer") {
+      showToast(`已下载 v${res.latestVersion} 安装包并启动更新程序`, "success");
+    } else if (res.action === "opened_release_page") {
+      showToast(`已在浏览器打开 v${res.latestVersion} 发布页`, "info");
+    } else {
+      showToast(`当前已是最新版本 v${res.currentVersion}`, "success");
+    }
+    return res;
+  } catch (err) {
+    showToast(`更新失败：${err.message}`, "error");
+    return null;
+  } finally {
+    onProgress?.(false);
+  }
+}
+
+function openUpdateModal(opts = {}) {
+  const body = el("div", { className: "update-modal-body" });
+  const footerWrap = el("div", { className: "form-row" });
+  const progressBox = el("div", { className: "update-progress hidden" });
+  const progressLabel = el("span", { className: "update-progress-label" });
+  const progressStats = el("span", { className: "update-progress-stats mono" });
+  const progressFill = el("div", { className: "update-progress-fill" });
+  progressBox.append(
+    el("div", { className: "update-progress-head" }, progressLabel, progressStats),
+    el("div", { className: "update-progress-track" }, progressFill),
+  );
+
+  let busy = false;
+  let pollTimer = null;
+  let modalOpen = true;
+
+  const stopPolling = () => {
+    if (pollTimer !== null) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+  };
+
+  const renderProgress = (prog) => {
+    if (!prog || prog.phase === "idle") {
+      progressBox.classList.add("hidden");
+      return;
+    }
+    progressBox.classList.remove("hidden");
+    progressBox.classList.toggle("error", prog.phase === "error");
+    progressBox.classList.toggle("done", prog.phase === "done");
+    progressLabel.textContent = prog.message || "正在更新...";
+    if (prog.totalBytes && prog.totalBytes > 0) {
+      const pct = prog.percent ?? Math.min(100, Math.round((prog.downloadedBytes / prog.totalBytes) * 100));
+      progressStats.textContent = `${formatBytes(prog.downloadedBytes)} / ${formatBytes(prog.totalBytes)} (${pct}%)`;
+      progressFill.classList.remove("indeterminate");
+      progressFill.style.width = `${pct}%`;
+    } else if (prog.downloadedBytes > 0) {
+      progressStats.textContent = formatBytes(prog.downloadedBytes);
+      progressFill.classList.add("indeterminate");
+      progressFill.style.width = "40%";
+    } else if (prog.phase === "done") {
+      progressStats.textContent = "100%";
+      progressFill.classList.remove("indeterminate");
+      progressFill.style.width = "100%";
+    } else {
+      progressStats.textContent = "";
+      progressFill.classList.add("indeterminate");
+      progressFill.style.width = "35%";
+    }
+  };
+
+  const pollOnce = async () => {
+    try {
+      const prog = await apiJson("/api/update/progress");
+      if (modalOpen) renderProgress(prog);
+    } catch {}
+  };
+
+  const startDownload = async () => {
+    if (busy) return;
+    busy = true;
+    renderModalBody();
+    renderProgress({ phase: "downloading", downloadedBytes: 0, totalBytes: state.updateInfo?.assetSizeBytes ?? null, percent: 0, message: "正在连接 GitHub 下载安装包..." });
+    stopPolling();
+    pollTimer = setInterval(() => { void pollOnce(); }, 200);
+    try {
+      await triggerApplyUpdate();
+      await pollOnce();
+    } finally {
+      stopPolling();
+      busy = false;
+      if (modalOpen) renderModalBody();
+    }
+  };
+
+  const renderModalBody = () => {
+    clearNode(body);
+    clearNode(footerWrap);
+    const info = state.updateInfo;
+    const current = info?.currentVersion || state.overview?.appVersion || "0.2.0";
+
+    if (!info) {
+      body.appendChild(el("p", { text: "正在向 GitHub 查询最新版本..." }));
+      footerWrap.appendChild(btn("关闭", closeModal, "btn ghost"));
+      return;
+    }
+
+    const metaLines = [
+      `当前版本：v${current}`,
+      info.latestVersion ? `GitHub 最新版本：v${info.latestVersion}` : "GitHub 最新版本：未获取",
+      `更新源：github.com/${info.repo}`,
+    ];
+    if (info.assetName && info.assetSizeBytes) {
+      metaLines.push(`安装包：${info.assetName} (${formatBytes(info.assetSizeBytes)})`);
+    }
+    body.appendChild(
+      el("div", { className: "update-meta" }, metaLines.map((line) => el("div", { text: line }))),
+    );
+
+    if (info.error) {
+      body.appendChild(el("p", { className: "update-status warn", text: info.error }));
+    } else if (info.hasUpdate) {
+      body.appendChild(el("p", { className: "update-status ok", text: `有可用更新：v${info.latestVersion}` }));
+      if (info.releaseNotes) {
+        body.appendChild(el("pre", { className: "code-block update-notes", text: info.releaseNotes }));
+      }
+    } else {
+      body.appendChild(el("p", { className: "update-status ok", text: "当前已是最新版本。" }));
+    }
+
+    body.appendChild(progressBox);
+
+    const recheckBtn = el("button", {
+      className: "btn ghost",
+      type: "button",
+      text: busy ? "处理中..." : "重新检查",
+      disabled: busy,
+      on: {
+        click: async () => {
+          busy = true;
+          renderModalBody();
+          await checkForUpdatesSilent(true);
+          busy = false;
+          renderModalBody();
+        },
+      },
+    });
+    footerWrap.append(btn("关闭", closeModal, "btn ghost"), recheckBtn);
+
+    if (info.hasUpdate) {
+      const applyBtn = el("button", {
+        className: "btn primary",
+        type: "button",
+        text: busy ? "正在下载更新..." : (info.canAutoInstall ? "一键下载并安装" : "打开 GitHub 下载页"),
+        disabled: busy,
+        on: { click: () => void startDownload() },
+      });
+      footerWrap.appendChild(applyBtn);
+    }
+  };
+
+  showModal("检查软件更新", body, [footerWrap], {
+    wide: true,
+    onClose: () => {
+      modalOpen = false;
+      stopPolling();
+    },
+  });
+  renderModalBody();
+  if (!state.updateInfo) {
+    void checkForUpdatesSilent(true).then(() => {
+      if (!modalOpen) return;
+      renderModalBody();
+      if (opts.autoStart && state.updateInfo?.hasUpdate) void startDownload();
+    });
+  } else if (opts.autoStart && state.updateInfo.hasUpdate) {
+    void startDownload();
+  }
 }
 
 function renderSidebarList(containerId, items, getMeta) {
   const container = document.getElementById(containerId);
   clearNode(container);
   if (items.length === 0) {
-    container.appendChild(el("div", { className: "sidebar-empty", text: containerId === "sidebar-projects" ? "暂无项目" : "暂无芯片或器件" }));
+    container.appendChild(el("div", { className: "sidebar-empty", text: containerId === "sidebar-projects" ? "暂无项目" : "暂无芯片/外设/开发板" }));
     return;
   }
   for (const item of items) {
@@ -227,15 +470,16 @@ function renderSidebar() {
   const { vaultDir, manifest, stats } = state.overview;
   document.getElementById("nav-ingest").classList.toggle("active", state.activeView === "ingest");
 
-  const projects = Object.values(manifest.projects).sort((a, b) => a.slug.localeCompare(b.slug)).map((p) => ({ ...p, packId: `project:${p.slug}` }));
+  const projects = Object.values(manifest.projects || {}).sort((a, b) => a.slug.localeCompare(b.slug)).map((p) => ({ ...p, packId: `project:${p.slug}` }));
   renderSidebarList("sidebar-projects", projects, (p) => {
-    const mounted = (p.uses?.chips?.length || 0) + (p.uses?.components?.length || 0);
+    const mounted = (p.uses?.chips?.length || 0) + (p.uses?.components?.length || 0) + (p.uses?.boards?.length || 0);
     return mounted > 0 ? `${mounted} 公共包` : `${stats.packs?.[p.packId]?.assets ?? 0} 资料`;
   });
 
   const shared = [
-    ...Object.values(manifest.chips).map((c) => ({ ...c, packId: `chip:${c.slug}`, kindLabel: "芯片" })),
-    ...Object.values(manifest.components).map((c) => ({ ...c, packId: `component:${c.slug}`, kindLabel: "器件" })),
+    ...Object.values(manifest.chips || {}).map((c) => ({ ...c, packId: `chip:${c.slug}`, kindLabel: "芯片" })),
+    ...Object.values(manifest.components || {}).map((c) => ({ ...c, packId: `component:${c.slug}`, kindLabel: "外设" })),
+    ...Object.values(manifest.boards || {}).map((c) => ({ ...c, packId: `board:${c.slug}`, kindLabel: "开发板" })),
   ].sort((a, b) => a.name.localeCompare(b.name));
   renderSidebarList("sidebar-shared", shared, (item) => item.kindLabel);
 
@@ -276,6 +520,8 @@ function renderAll() {
   renderSidebar();
   const canvas = document.getElementById("main-canvas");
   clearNode(canvas);
+  const banner = renderUpdateBanner();
+  if (banner) canvas.appendChild(banner);
   canvas.appendChild(state.activeView === "pack" ? renderPackView() : renderIngestView());
 }
 
@@ -1195,12 +1441,107 @@ function makeFilePicker(isDir) {
 }
 
 function renderIngestView() {
-  const view = el("div", {}, el("div", { className: "page-head" }, el("h1", { className: "page-title", text: "导入资料" })));
+  const inboxDir = state.overview?.inboxDir || "~/.embedded-vault/inbox";
+  const aiPrompt = `请使用 embedded-vault-clean 技能，把 ${inboxDir} 里的芯片、外设和开发板资料全部清洗整理成结构化知识卡片并入库。`;
+  const view = el(
+    "div",
+    {},
+    el("div", { className: "page-head" }, el("h1", { className: "page-title", text: "AI 清洗入库 & 资料库总览" })),
+  );
+
+  const openInboxFolder = async () => {
+    try {
+      await apiMutate("POST", "/api/open-inbox");
+      showToast("已打开收件箱文件夹", "success");
+    } catch (err) {
+      showToast(`打开收件箱失败：${err.message}`, "error");
+    }
+  };
+
+  const aiGuide = el(
+    "section",
+    { className: "ai-guide-card" },
+    el("div", { className: "ai-guide-head" },
+      el("strong", { text: "推荐流程：先扔给 AI 清洗，再在做项目时调 MCP" }),
+      btn("接入 MCP", openMcpConfigModal, "btn primary sm"),
+    ),
+    el("ol", { className: "ai-guide-steps" },
+      el("li", {},
+        el("strong", { text: "扔进收件箱（不用手动分类）：" }),
+        "把芯片手册、外设模块文档、开发板资料包、SDK 压缩包直接丢进下面这个文件夹（或任意文件夹）：",
+        el("div", { className: "ai-copy-row" },
+          el("code", { className: "mono ai-copy-text", text: inboxDir }),
+          el("div", { className: "form-row" },
+            btn("打开收件箱", () => void openInboxFolder(), "btn sm"),
+            btn("复制路径", () => void copyText(inboxDir, "收件箱路径"), "btn sm"),
+          ),
+        ),
+      ),
+      el("li", {},
+        el("strong", { text: "让 Claude Code / Codex 自动清洗并入库：" }),
+        "打开你的 AI 命令行助手，直接发送下面这句话（首次使用请先在项目目录运行一次 ",
+        el("code", { className: "mono", text: "npm run setup" }),
+        " 安装清洗技能）：",
+        el("div", { className: "ai-copy-row" },
+          el("code", { className: "mono ai-copy-text", text: aiPrompt }),
+          btn("复制指令", () => void copyText(aiPrompt, " AI 清洗指令"), "btn primary sm"),
+        ),
+      ),
+      el("li", {},
+        el("strong", { text: "做项目时查库：" }),
+        "点击右上角「接入 MCP」复制 Claude Code / Codex 一键命令，以后写代码时 AI 会直接查阅已清洗好的芯片/外设/开发板卡片与源码行号。",
+      ),
+    ),
+  );
+  view.appendChild(aiGuide);
+
+  const manifest = state.overview?.manifest;
+  const stats = state.overview?.stats;
+  if (manifest) {
+    const sections = [
+      { title: "芯片库", kind: "chip", items: Object.values(manifest.chips || {}) },
+      { title: "外设 / 模块库", kind: "component", items: Object.values(manifest.components || {}) },
+      { title: "开发板库", kind: "board", items: Object.values(manifest.boards || {}) },
+      { title: "私有项目", kind: "project", items: Object.values(manifest.projects || {}) },
+    ];
+    const grid = el("div", { className: "vault-overview-grid" });
+    for (const sec of sections) {
+      const card = el("div", { className: "vault-group-card" },
+        el("div", { className: "vault-group-head" },
+          el("strong", { text: `${sec.title} (${sec.items.length})` }),
+        ),
+      );
+      if (sec.items.length === 0) {
+        card.appendChild(el("div", { className: "muted", text: "暂未入库，把资料交给 AI 清洗后会自动出现在这里。" }));
+      } else {
+        const list = el("div", { className: "vault-group-list" });
+        for (const item of sec.items.sort((a, b) => a.name.localeCompare(b.name))) {
+          const packId = `${sec.kind}:${item.slug}`;
+          const pStats = stats?.packs?.[packId];
+          const noteCount = pStats?.noteSections ?? 0;
+          const assetCount = pStats?.assets ?? 0;
+          const metaText = `${noteCount} 笔记节 · ${assetCount} 文件`;
+          list.appendChild(
+            el(
+              "button",
+              { className: "vault-item-btn", type: "button", on: { click: () => void openPackView(packId) } },
+              el("span", { className: "vault-item-name", text: item.name }),
+              el("span", { className: "vault-item-meta muted", text: metaText }),
+            ),
+          );
+        }
+        card.appendChild(list);
+      }
+      grid.appendChild(card);
+    }
+    view.appendChild(grid);
+  }
+
   const fileInput = makeFilePicker(false);
   const dirInput = makeFilePicker(true);
   const desktopBridge = window.embeddedVaultDesktop;
 
-  const localPathInput = el("input", { className: "input mono", type: "text", placeholder: "或输入本地路径导入，如 /Users/.../STM32Cube_FW_F4" });
+  const localPathInput = el("input", { className: "input mono", type: "text", placeholder: "或输入本地路径导入，如 D:\\STM32Cube_FW_F4" });
   const stageLocalPath = async (rawPath) => {
     const localPath = (rawPath || "").trim();
     if (!localPath) return showToast("请输入本地目录或压缩包路径", "error");
@@ -1262,11 +1603,14 @@ function renderIngestView() {
     btn("导入路径", () => void scanLocalPath()),
   );
 
-  view.append(
-    dropzone,
-    pathRow,
-    el("div", { className: "explainer" }, el("p", { text: "公共库放跨项目复用的芯片 SDK、SVD 与器件资料，按需挂载到项目。" }), el("p", { text: "私有项目放本项目专属板级笔记、原理图与工程文件，查询作用域彼此隔离。" })),
+  const manualDetails = el(
+    "details",
+    { className: "advanced-manual-ingest" },
+    el("summary", { className: "advanced-summary", text: "高级：手动拖拽 / 指定路径导入（如不想通过 AI 整理时使用）" }),
+    el("div", { className: "advanced-manual-body" }, dropzone, pathRow),
   );
+  if (state.stagedBatch) manualDetails.open = true;
+  view.appendChild(manualDetails);
   if (state.stagedBatch) view.appendChild(renderStagedReview(state.stagedBatch));
   return view;
 }
@@ -1282,13 +1626,14 @@ function categoryIconName(category) {
 function renderMountRow(slug, project) {
   const m = state.overview.manifest;
   const sharedItems = [
-    ...Object.values(m.chips).map((c) => ({ ...c, kindLabel: "芯片" })),
-    ...Object.values(m.components).map((c) => ({ ...c, kindLabel: "器件" })),
+    ...Object.values(m.chips || {}).map((c) => ({ ...c, kindLabel: "芯片" })),
+    ...Object.values(m.components || {}).map((c) => ({ ...c, kindLabel: "外设" })),
+    ...Object.values(m.boards || {}).map((c) => ({ ...c, kindLabel: "开发板" })),
   ].sort((a, b) => a.name.localeCompare(b.name));
 
-  const saveUses = async (chips, components) => {
+  const saveUses = async (chips, components, boards) => {
     try {
-      await apiMutate("PATCH", `/api/projects/${encodeURIComponent(slug)}`, { uses: { chips, components } });
+      await apiMutate("PATCH", `/api/projects/${encodeURIComponent(slug)}`, { uses: { chips, components, boards } });
       await refreshOverview();
       renderAll();
     } catch (err) {
@@ -1298,13 +1643,17 @@ function renderMountRow(slug, project) {
 
   const row = el("div", { className: "mount-row" }, el("span", { className: "mount-label", text: "挂载的公共库" }));
   if (sharedItems.length === 0) {
-    row.appendChild(btn("+ 添加公共芯片/器件", () => openCreatePackModal("shared"), "btn ghost sm"));
+    row.appendChild(btn("+ 添加芯片/外设/开发板", () => openCreatePackModal("shared"), "btn ghost sm"));
     return row;
   }
 
+  const projectBoards = project.uses.boards || [];
   for (const item of sharedItems) {
-    const isChip = item.kind === "chip";
-    const active = isChip ? project.uses.chips.includes(item.slug) : project.uses.components.includes(item.slug);
+    const active = item.kind === "chip"
+      ? project.uses.chips.includes(item.slug)
+      : item.kind === "component"
+        ? project.uses.components.includes(item.slug)
+        : projectBoards.includes(item.slug);
     row.appendChild(
       el(
         "button",
@@ -1315,10 +1664,11 @@ function renderMountRow(slug, project) {
             click: () => {
               const chips = new Set(project.uses.chips);
               const comps = new Set(project.uses.components);
-              const set = isChip ? chips : comps;
+              const boards = new Set(projectBoards);
+              const set = item.kind === "chip" ? chips : item.kind === "component" ? comps : boards;
               if (set.has(item.slug)) set.delete(item.slug);
               else set.add(item.slug);
-              void saveUses(Array.from(chips), Array.from(comps));
+              void saveUses(Array.from(chips), Array.from(comps), Array.from(boards));
             },
           },
         },
@@ -1728,7 +2078,9 @@ function openCreatePackModal(mode, onCreated, draft) {
 
   const form = el("div");
   if (mode === "shared" || mode === "any") {
-    const choices = mode === "any" ? [["chip", "芯片"], ["component", "器件"], ["project", "私有项目"]] : [["chip", "芯片"], ["component", "器件"]];
+    const choices = mode === "any"
+      ? [["chip", "芯片"], ["component", "外设"], ["board", "开发板"], ["project", "私有项目"]]
+      : [["chip", "芯片"], ["component", "外设"], ["board", "开发板"]];
     const seg = el("div", { className: "segmented" });
     for (const [val, label] of choices) {
       seg.appendChild(
@@ -1884,7 +2236,15 @@ function openNoteModal(packId, existingAsset, existingContent = "") {
     ],
     { wide: true },
   );
-  setTimeout(() => (isNew ? relInput : contentArea).focus(), 20);
+  setTimeout(() => {
+    if (isNew) {
+      relInput.focus();
+    } else {
+      contentArea.focus();
+      contentArea.setSelectionRange(0, 0);
+      contentArea.scrollTop = 0;
+    }
+  }, 20);
 }
 
 const buildInspectSection = (summaryText, rows) =>
@@ -1966,7 +2326,7 @@ function openReclassifyModal(asset) {
 
 function openMcpConfigModal() {
   let currentScope = state.activeView === "pack" && state.activePackId?.startsWith("project:") ? state.activePackId : "all";
-  let activeTab = "json";
+  let activeTab = "claude";
   let cfgData = null;
 
   const scopeSelect = makeSelect(
@@ -1974,18 +2334,25 @@ function openMcpConfigModal() {
     currentScope,
     (val) => { currentScope = val; void loadScope(); },
   );
-  const tabBar = el("div", { className: "segmented hidden", attrs: { style: "margin-bottom:12px" } });
+  const tabBar = el("div", { className: "segmented", attrs: { style: "margin-bottom:12px" } });
+  const hintLine = el("p", { className: "muted", attrs: { style: "margin:0 0 8px" } });
   const codePre = el("pre", { className: "code-block", text: "加载中..." });
   const copyBtn = el("button", {
     className: "btn primary",
     type: "button",
-    text: "复制配置",
+    text: "复制命令",
     disabled: true,
     on: {
       click: () => {
         if (!cfgData) return;
-        const text = activeTab === "yaml" && cfgData.workspaceYaml ? cfgData.workspaceYaml : cfgData.mcpConfigJson;
-        void copyText(text, activeTab === "yaml" ? " YAML" : " MCP 配置");
+        const map = {
+          claude: [cfgData.claudeCommand || cfgData.cliCommand, " Claude Code 命令"],
+          codex: [cfgData.codexCommand || cfgData.cliCommand, " Codex 命令"],
+          json: [cfgData.mcpConfigJson, " MCP JSON 配置"],
+          yaml: [cfgData.workspaceYaml, " YAML"],
+        };
+        const [text, label] = map[activeTab] || map.json;
+        void copyText(text, label);
       },
     },
   });
@@ -1993,15 +2360,33 @@ function openMcpConfigModal() {
   const renderConfigContent = () => {
     if (!cfgData) return;
     const hasYaml = Boolean(cfgData.workspaceYaml);
-    tabBar.classList.toggle("hidden", !hasYaml);
-    if (!hasYaml) activeTab = "json";
+    const tabs = [
+      ["claude", "Claude Code"],
+      ["codex", "Codex"],
+      ["json", "JSON 配置"],
+      ...(hasYaml ? [["yaml", ".embedded-mcp.yaml"]] : []),
+    ];
+    if (!tabs.some(([k]) => k === activeTab)) activeTab = "claude";
     clearNode(tabBar);
-    if (hasYaml) {
-      for (const [key, label] of [["json", "mcpServers JSON"], ["yaml", ".embedded-mcp.yaml"]]) {
-        tabBar.appendChild(btn(label, () => { activeTab = key; renderConfigContent(); }, `seg-btn ${activeTab === key ? "active" : ""}`));
-      }
+    for (const [key, label] of tabs) {
+      tabBar.appendChild(btn(label, () => { activeTab = key; renderConfigContent(); }, `seg-btn ${activeTab === key ? "active" : ""}`));
     }
-    codePre.textContent = activeTab === "yaml" && cfgData.workspaceYaml ? cfgData.workspaceYaml : cfgData.mcpConfigJson;
+    const hints = {
+      claude: "在终端粘贴执行一次即可把本地资料库接入 Claude Code：",
+      codex: "在终端粘贴执行一次即可把本地资料库接入 Codex：",
+      json: "适用于支持标准 mcpServers JSON 的客户端：",
+      yaml: "放到项目根目录，自动关联当前私有项目与挂载的公共库：",
+    };
+    hintLine.textContent = hints[activeTab] || "";
+    codePre.textContent =
+      activeTab === "claude"
+        ? (cfgData.claudeCommand || cfgData.cliCommand)
+        : activeTab === "codex"
+          ? (cfgData.codexCommand || cfgData.cliCommand)
+          : activeTab === "yaml" && cfgData.workspaceYaml
+            ? cfgData.workspaceYaml
+            : cfgData.mcpConfigJson;
+    copyBtn.textContent = activeTab === "claude" || activeTab === "codex" ? "复制命令" : "复制配置";
     copyBtn.disabled = false;
   };
 
@@ -2019,7 +2404,7 @@ function openMcpConfigModal() {
     }
   };
 
-  showModal("接入 MCP", el("div", {}, field("作用域", scopeSelect), tabBar, codePre), [btn("关闭", closeModal, "btn ghost"), copyBtn], { wide: true });
+  showModal("接入 MCP", el("div", {}, field("作用域", scopeSelect), tabBar, hintLine, codePre), [btn("关闭", closeModal, "btn ghost"), copyBtn], { wide: true });
   void loadScope();
 }
 
@@ -2316,6 +2701,7 @@ function wireStaticListeners() {
     document.getElementById("sidebar").classList.toggle("collapsed", state.sidebarCollapsed);
   });
   document.getElementById("btn-theme").addEventListener("click", () => applyTheme(state.theme === "dark" ? "light" : "dark"));
+  document.getElementById("btn-check-update").addEventListener("click", () => openUpdateModal());
   document.getElementById("btn-open-mcp").addEventListener("click", () => openMcpConfigModal());
   document.getElementById("nav-ingest").addEventListener("click", () => { state.activeView = "ingest"; state.activePackId = null; renderAll(); });
   document.getElementById("btn-new-project").addEventListener("click", () => openCreatePackModal("project"));
@@ -2355,6 +2741,7 @@ async function boot() {
   try {
     await refreshOverview();
     renderAll();
+    setTimeout(() => { void checkForUpdatesSilent(false); }, 1200);
   } catch (err) {
     showToast(`初始化失败：${err.message}`, "error");
   }

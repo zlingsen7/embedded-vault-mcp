@@ -1,8 +1,8 @@
+import { spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import zlib from "node:zlib";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
@@ -44,14 +44,16 @@ import {
   isVaultBundleZip,
 } from "../vault/bundle.js";
 import { VaultManager, buildWorkspaceLinkConfig, resolveSafePath } from "../vault/layout.js";
+import { buildAllMcpClientConfigs } from "../clean/setup.js";
+import { UpdateManager } from "./updater.js";
+import { resolveMcpBin, resolvePublicDir } from "../runtime_paths.js";
 
 const DEFAULT_JSON_BODY_LIMIT = 4 * 1024 * 1024;
 const MAX_UPLOAD_BODY_LIMIT = 128 * 1024 * 1024;
 const MAX_PREVIEW_BYTES = 200 * 1024;
 
-const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
-const DEFAULT_PUBLIC_DIR = path.resolve(MODULE_DIR, "../../public");
-const RESOLVED_MCP_BIN = path.resolve(MODULE_DIR, "../../dist/mcp-bin.js");
+const DEFAULT_PUBLIC_DIR = resolvePublicDir(import.meta.url);
+const RESOLVED_MCP_BIN = resolveMcpBin(import.meta.url);
 
 const STATIC_ASSETS: Record<string, { file: string; mime: string }> = {
   "/": { file: "index.html", mime: "text/html; charset=utf-8" },
@@ -75,6 +77,8 @@ export interface PanelServerOptions {
   vault: VaultManager;
   db: VaultDb;
   publicDir?: string;
+  openDir?: (dir: string) => void | Promise<void>;
+  updater?: UpdateManager;
 }
 
 export interface PanelServerHandle {
@@ -88,6 +92,7 @@ export interface StartPanelServerOptions {
   host?: string;
   port?: number;
   publicDir?: string;
+  openDir?: (dir: string) => void | Promise<void>;
 }
 
 export interface StartedPanelServer {
@@ -243,45 +248,25 @@ function assertPackExistsInManifest(vault: VaultManager, kind: PackKind, slug: s
       ? manifest.chips[slug]
       : kind === "component"
         ? manifest.components[slug]
-        : manifest.projects[slug];
+        : kind === "board"
+          ? manifest.boards[slug]
+          : manifest.projects[slug];
   if (!found) {
     throw new HttpError(404, `Pack "${makePackId(kind, slug)}" not found`);
   }
 }
 
-function shellArg(arg: string): string {
-  return /[\s"'$`\\]/.test(arg) ? JSON.stringify(arg) : arg;
-}
-
 function buildMcpClientConfig(
   vaultDir: string,
   scopeArgs: readonly string[],
-): { mcpConfigJson: string; cliCommand: string } {
-  const args = [RESOLVED_MCP_BIN, "--vault", vaultDir, ...scopeArgs];
-  const windowsApp = process.platform === "win32" && !!process.versions.electron;
-  const linuxApp =
-    process.platform === "linux" && !!process.versions.electron && !process.env.APPIMAGE;
-  const bundledElectron = windowsApp || linuxApp;
-  const command = bundledElectron ? process.execPath : "node";
-  const mcpConfigJson = JSON.stringify(
-    {
-      mcpServers: {
-        "embedded-vault": {
-          command,
-          ...(bundledElectron ? { env: { ELECTRON_RUN_AS_NODE: "1" } } : {}),
-          args,
-        },
-      },
-    },
-    null,
-    2,
-  );
-  const cliCommand = windowsApp
-    ? `& { $old=$env:ELECTRON_RUN_AS_NODE; try { $env:ELECTRON_RUN_AS_NODE='1'; & ${[command, ...args].map(arg => "'" + arg.replaceAll("'", "''") + "'").join(" ")} } finally { $env:ELECTRON_RUN_AS_NODE=$old } }`
-    : linuxApp
-      ? `ELECTRON_RUN_AS_NODE=1 ${[command, ...args].map(shellArg).join(" ")}`
-      : [command, ...args].map(shellArg).join(" ");
-  return { mcpConfigJson, cliCommand };
+): { mcpConfigJson: string; cliCommand: string; claudeCommand: string; codexCommand: string } {
+  const cfg = buildAllMcpClientConfigs(vaultDir, scopeArgs, { mcpBinPath: RESOLVED_MCP_BIN });
+  return {
+    mcpConfigJson: cfg.mcpConfigJson,
+    cliCommand: cfg.cliCommand,
+    claudeCommand: cfg.claudeCommand,
+    codexCommand: cfg.codexCommand,
+  };
 }
 
 function readAssetPreview(absPath: string, category: string): {
@@ -644,9 +629,26 @@ function matchRoute(
   return null;
 }
 
+function openFolderInFileManager(dir: string): void {
+  if (process.env.EMB_DISABLE_OPEN_INBOX === "1") {
+    return;
+  }
+  const cmd =
+    process.platform === "win32"
+      ? "explorer.exe"
+      : process.platform === "darwin"
+        ? "open"
+        : "xdg-open";
+  const child = spawn(cmd, [dir], { detached: true, stdio: "ignore" });
+  child.on("error", () => {});
+  child.unref();
+}
+
 export function createPanelServer(opts: PanelServerOptions): PanelServerHandle {
   const { vault, db } = opts;
   const publicDir = path.resolve(opts.publicDir ?? DEFAULT_PUBLIC_DIR);
+  const openDir = opts.openDir ?? openFolderInFileManager;
+  const updater = opts.updater ?? new UpdateManager();
   const jobs = new IndexJobs(vault.vaultDir);
   const ingestion = new IngestionManager(vault, db);
   const pdf = new LocalPdfSessions();
@@ -721,7 +723,9 @@ export function createPanelServer(opts: PanelServerOptions): PanelServerHandle {
       const pdfCount = db.listAssets({ category: "pdf" }).length;
       const dbSizeBytes = fs.existsSync(vault.dbPath) ? fs.statSync(vault.dbPath).size : 0;
       const entry = setCachedApiResponse("overview", versionKey, {
+        appVersion: updater.currentVersion,
         vaultDir: vault.vaultDir,
+        inboxDir: vault.inboxDir,
         manifest,
         stats,
         pdfCount,
@@ -729,6 +733,21 @@ export function createPanelServer(opts: PanelServerOptions): PanelServerHandle {
         schemaTokenEstimate,
       });
       sendCachedPayload(req, res, entry, "application/json; charset=utf-8");
+    }),
+
+    compileRoute("GET", "/api/update/check", async ({ res, url }) => {
+      const force = url.searchParams.get("force") === "1" || url.searchParams.get("force") === "true";
+      const result = await updater.checkForUpdate({ force });
+      sendJson(res, 200, result);
+    }),
+
+    compileRoute("GET", "/api/update/progress", ({ res }) => {
+      sendJson(res, 200, updater.getProgress());
+    }),
+
+    compileRoute("POST", "/api/update/apply", async ({ res }) => {
+      const result = await updater.applyUpdate();
+      sendJson(res, 200, result);
     }),
 
     compileRoute("GET", "/api/config", ({ res, url }) => {
@@ -762,6 +781,12 @@ export function createPanelServer(opts: PanelServerOptions): PanelServerHandle {
         vaultDir: vault.vaultDir,
         binPath: RESOLVED_MCP_BIN,
       });
+    }),
+
+    compileRoute("POST", "/api/open-inbox", async ({ res }) => {
+      fs.mkdirSync(vault.inboxDir, { recursive: true });
+      await openDir(vault.inboxDir);
+      sendJson(res, 200, { ok: true, inboxDir: vault.inboxDir });
     }),
 
     compileRoute("POST", "/api/shared", async ({ req, res }) => {
@@ -1144,8 +1169,15 @@ export function createPanelServer(opts: PanelServerOptions): PanelServerHandle {
       const serve = () => {
         if (!req.destroyed || req.complete) return match.route.handler({ req, res, url, params: match.params });
       };
-      if (url.pathname === "/api/query" || (method === "GET" && url.pathname !== "/api/export")) await serve();
-      else await jobs.serialize(serve);
+      if (
+        url.pathname === "/api/query" ||
+        url.pathname === "/api/open-inbox" ||
+        (method === "GET" && url.pathname !== "/api/export")
+      ) {
+        await serve();
+      } else {
+        await jobs.serialize(serve);
+      }
     } catch (err) {
       if (!res.headersSent) {
         sendError(res, err);
@@ -1199,6 +1231,7 @@ export async function startPanelServer(
       vault,
       db,
       publicDir: opts.publicDir,
+      openDir: opts.openDir,
     });
 
     await new Promise<void>((resolve, reject) => {
