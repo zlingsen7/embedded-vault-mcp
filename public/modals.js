@@ -37,7 +37,7 @@ function dismissUpdateVersion(version) {
 export function renderUpdateButton() {
   const node = document.getElementById("btn-check-update");
   if (!node) return;
-  const current = state.updateInfo?.currentVersion || state.overview?.appVersion || "0.3.2";
+  const current = state.updateInfo?.currentVersion || state.overview?.appVersion || "0.3.3";
   const hasUpdate = Boolean(state.updateInfo?.hasUpdate && state.updateInfo?.latestVersion);
   node.className = hasUpdate ? "btn update-pill sm" : "btn ghost sm";
   node.textContent = hasUpdate ? `新版本 v${state.updateInfo.latestVersion}` : `v${current}`;
@@ -192,7 +192,7 @@ export function openUpdateModal(opts = {}) {
     clearNode(body);
     clearNode(footerWrap);
     const info = state.updateInfo;
-    const current = info?.currentVersion || state.overview?.appVersion || "0.3.2";
+    const current = info?.currentVersion || state.overview?.appVersion || "0.3.3";
 
     if (!info) {
       body.appendChild(el("p", { text: "正在向 GitHub 查询最新版本..." }));

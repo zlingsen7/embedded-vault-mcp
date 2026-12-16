@@ -16,7 +16,7 @@ const skipInstaller = args.has("--no-installer");
 
 const rootPkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "package.json"), "utf8"));
 const envVersion = (process.env.RELEASE_VERSION ?? "").trim().replace(/^v/i, "");
-const version = envVersion || rootPkg.version || "0.3.2";
+const version = envVersion || rootPkg.version || "0.3.3";
 const variantName = bundleNode
   ? "Embedded-Vault-standalone-win-x64"
   : "Embedded-Vault-lite-win-x64";
