@@ -19,12 +19,13 @@ const version = rootPkg.version ?? "0.2.0";
 const variantName = bundleNode
   ? "Embedded-Vault-standalone-win-x64"
   : "Embedded-Vault-lite-win-x64";
-const setupBaseName = bundleNode
-  ? `Embedded-Vault-${version}-standalone-win-x64-Setup`
-  : `Embedded-Vault-${version}-lite-win-x64-Setup`;
+const artifactBase = bundleNode
+  ? `Embedded-Vault-${version}-standalone-win-x64`
+  : `Embedded-Vault-${version}-lite-win-x64`;
+const setupBaseName = `${artifactBase}-Setup`;
 const releaseDir = path.join(REPO_ROOT, "release");
 const outDir = path.join(releaseDir, variantName);
-const zipPath = path.join(releaseDir, `${variantName}.zip`);
+const zipPath = path.join(releaseDir, `${artifactBase}.zip`);
 const setupPath = path.join(releaseDir, `${setupBaseName}.exe`);
 
 function copyFileEnsured(src, dest) {
@@ -255,7 +256,7 @@ async function main() {
   }
 
   const checksumFiles = [zipPath, ...(builtSetup ? [builtSetup] : [])];
-  const sumsPath = path.join(releaseDir, `${variantName}-SHA256SUMS.txt`);
+  const sumsPath = path.join(releaseDir, `${artifactBase}-SHA256SUMS.txt`);
   const sumLines = checksumFiles.map((filePath) => {
     const digest = crypto.createHash("sha256").update(fs.readFileSync(filePath)).digest("hex");
     return `${digest}  ${path.basename(filePath)}`;

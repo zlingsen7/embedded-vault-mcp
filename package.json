@@ -1,6 +1,6 @@
 {
   "name": "embedded-vault-mcp",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Shareable Embedded Knowledge MCP creation and maintenance system",
   "type": "module",
   "engines": {
