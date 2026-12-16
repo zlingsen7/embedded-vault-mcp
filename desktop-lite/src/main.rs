@@ -20,6 +20,9 @@ use tao::window::WindowBuilder;
 use wry::{WebContext, WebViewBuilder};
 
 const APP_TITLE: &str = "Embedded Vault";
+#[cfg(windows)]
+const APP_RUNNING_MUTEX_NAME: &str = "Local\\EmbeddedVaultAppRunning";
+const UPDATE_SHUTDOWN_SIGNAL_PREFIX: &str = "EMB_PANEL_CONTROL:SHUTDOWN_FOR_UPDATE:";
 const MIN_NODE_MAJOR: u32 = 22;
 const PREFERRED_PANEL_PORT: u16 = 4173;
 const BACKEND_START_TIMEOUT: Duration = Duration::from_secs(15);
@@ -33,6 +36,7 @@ static UNIQUE_COUNTER: AtomicU64 = AtomicU64::new(1);
 #[derive(Debug, Clone, Copy)]
 enum UserEvent {
     BackendExited,
+    UpdateShutdownRequested,
 }
 
 #[derive(Debug, Clone)]
@@ -85,6 +89,15 @@ fn generate_shutdown_token() -> String {
     let b = splitmix64(((nanos >> 64) as u64) ^ pid.wrapping_mul(0xbf58_476d_1ce4_e5b9) ^ seq.rotate_left(31) ^ a);
     let c = splitmix64(a.wrapping_add(b) ^ seq ^ pid);
     format!("{a:016x}{b:016x}{c:016x}")
+}
+
+fn parse_update_shutdown_signal(line: &str, expected_token: &str) -> bool {
+    if expected_token.is_empty() {
+        return false;
+    }
+    line.trim()
+        .strip_prefix(UPDATE_SHUTDOWN_SIGNAL_PREFIX)
+        .is_some_and(|token| token == expected_token)
 }
 
 fn format_shutdown_request(port: u16, token: &str) -> String {
@@ -195,10 +208,22 @@ impl BackendProcess {
 
         let (tx, rx) = mpsc::channel::<(String, u16)>();
         let shutting_down_watcher = Arc::clone(&shutting_down);
+        let shutdown_token_watcher = shutdown_token.clone();
         thread::spawn(move || {
             let reader = BufReader::new(stdout);
             let mut sent = false;
+            let mut update_shutdown_sent = false;
             for line in reader.lines().map_while(Result::ok) {
+                if !update_shutdown_sent
+                    && parse_update_shutdown_signal(&line, &shutdown_token_watcher)
+                {
+                    update_shutdown_sent = true;
+                    shutting_down_watcher.store(true, Ordering::SeqCst);
+                    if let Some(proxy) = exit_proxy.as_ref() {
+                        let _ = proxy.send_event(UserEvent::UpdateShutdownRequested);
+                    }
+                    continue;
+                }
                 if !sent {
                     if let Some(endpoint) = extract_local_panel_endpoint(&line) {
                         let _ = tx.send(endpoint);
@@ -655,15 +680,27 @@ fn run_gui() -> Result<(), String> {
             )
         })?;
 
+    #[cfg(windows)]
+    let app_mutex = win::AppRunningMutex::create(APP_RUNNING_MUTEX_NAME);
+
     let mut backend = Some(backend);
     let mut webview = Some(_webview);
     event_loop.run(move |event, _, control_flow| {
+        #[cfg(windows)]
+        let _ = &app_mutex;
         *control_flow = ControlFlow::Wait;
         match event {
             Event::WindowEvent {
                 event: WindowEvent::CloseRequested,
                 ..
             } => {
+                webview.take();
+                if let Some(mut b) = backend.take() {
+                    b.shutdown();
+                }
+                *control_flow = ControlFlow::Exit;
+            }
+            Event::UserEvent(UserEvent::UpdateShutdownRequested) => {
                 webview.take();
                 if let Some(mut b) = backend.take() {
                     b.shutdown();
@@ -736,10 +773,35 @@ mod win {
         JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK,
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::System::Threading::CreateMutexW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         LoadImageW, MessageBoxW, SendMessageW, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTSIZE,
         LR_SHARED, MB_ICONERROR, MB_OK, WM_SETICON,
     };
+
+    pub struct AppRunningMutex(HANDLE);
+
+    impl AppRunningMutex {
+        pub fn create(name: &str) -> Option<Self> {
+            let name_w = to_wide_null(name);
+            unsafe {
+                let handle = CreateMutexW(null(), 0, name_w.as_ptr());
+                if handle.is_null() {
+                    None
+                } else {
+                    Some(Self(handle))
+                }
+            }
+        }
+    }
+
+    impl Drop for AppRunningMutex {
+        fn drop(&mut self) {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
 
     pub struct JobObject(HANDLE);
 
@@ -1006,5 +1068,75 @@ mod tests {
         assert_eq!(root_dev.dir, base);
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn parses_update_shutdown_control_signal() {
+        let token = "abc123def456";
+        assert!(parse_update_shutdown_signal(
+            "EMB_PANEL_CONTROL:SHUTDOWN_FOR_UPDATE:abc123def456",
+            token
+        ));
+        assert!(parse_update_shutdown_signal(
+            "EMB_PANEL_CONTROL:SHUTDOWN_FOR_UPDATE:abc123def456\r\n",
+            token
+        ));
+        assert!(parse_update_shutdown_signal(
+            "  EMB_PANEL_CONTROL:SHUTDOWN_FOR_UPDATE:abc123def456  \n",
+            token
+        ));
+
+        assert!(!parse_update_shutdown_signal(
+            "EMB_PANEL_CONTROL:SHUTDOWN_FOR_UPDATE:wrong-token",
+            token
+        ));
+        assert!(!parse_update_shutdown_signal(
+            "EMB_PANEL_CONTROL:SHUTDOWN_FOR_UPDATE:",
+            ""
+        ));
+        assert!(!parse_update_shutdown_signal(
+            "EMB_PANEL_CONTROL:SHUTDOWN_FOR_UPDATE:abc123def456 extra",
+            token
+        ));
+        assert!(!parse_update_shutdown_signal(
+            "log: EMB_PANEL_CONTROL:SHUTDOWN_FOR_UPDATE:abc123def456",
+            token
+        ));
+        assert!(!parse_update_shutdown_signal(
+            "Embedded Vault Panel listening at http://127.0.0.1:4173",
+            token
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn creates_and_releases_app_running_mutex() {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE};
+
+        let name = format!(
+            "Local\\EmbeddedVaultTestMutex-{}-{}",
+            std::process::id(),
+            UNIQUE_COUNTER.fetch_add(1, Ordering::Relaxed)
+        );
+        let name_w: Vec<u16> = OsStr::new(&name).encode_wide().chain(Some(0)).collect();
+
+        let probe_exists = || unsafe {
+            let handle = OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, 0, name_w.as_ptr());
+            if handle.is_null() {
+                false
+            } else {
+                CloseHandle(handle);
+                true
+            }
+        };
+
+        assert!(!probe_exists());
+        let mutex = win::AppRunningMutex::create(&name).expect("mutex should be created");
+        assert!(probe_exists());
+        drop(mutex);
+        assert!(!probe_exists());
     }
 }

@@ -41,7 +41,7 @@ import {
 } from "../vault/bundle.js";
 import { VaultManager, buildWorkspaceLinkConfig, resolveSafePath } from "../vault/layout.js";
 import { buildAllMcpClientConfigs } from "../clean/setup.js";
-import { UpdateManager } from "./updater.js";
+import { UPDATE_SHUTDOWN_SIGNAL_PREFIX, UpdateManager } from "./updater.js";
 import { resolveMcpBin, resolvePublicDir } from "../runtime_paths.js";
 
 const DEFAULT_JSON_BODY_LIMIT = 4 * 1024 * 1024;
@@ -77,6 +77,7 @@ export interface PanelServerOptions {
   publicDir?: string;
   openDir?: (dir: string) => void | Promise<void>;
   updater?: UpdateManager;
+  onUpdateShutdown?: () => void;
 }
 
 export interface PanelServerHandle {
@@ -764,6 +765,16 @@ export function createPanelServer(opts: PanelServerOptions): PanelServerHandle {
     };
   }
 
+  const shutdownToken = process.env.EMB_PANEL_SHUTDOWN_TOKEN?.trim() || null;
+  let updateShutdownScheduled = false;
+  const requestUpdateShutdown =
+    opts.onUpdateShutdown ??
+    (shutdownToken
+      ? () => {
+          process.stdout.write(`${UPDATE_SHUTDOWN_SIGNAL_PREFIX}${shutdownToken}\n`);
+        }
+      : undefined);
+
   const routes: readonly RouteDef[] = [
     compileRoute("GET", "/api/overview", async ({ req, res }) => {
       const schemaTokenEstimate = await getSchemaTokenEstimate(vault, db);
@@ -803,7 +814,18 @@ export function createPanelServer(opts: PanelServerOptions): PanelServerHandle {
 
     compileRoute("POST", "/api/update/apply", async ({ res }) => {
       const result = await updater.applyUpdate();
-      sendJson(res, 200, result);
+      const willRestart = Boolean(result.action === "launched_installer" && requestUpdateShutdown);
+      if (willRestart && requestUpdateShutdown) {
+        res.once("finish", () => {
+          if (updateShutdownScheduled) return;
+          updateShutdownScheduled = true;
+          const timer = setTimeout(() => {
+            requestUpdateShutdown();
+          }, 150);
+          timer.unref?.();
+        });
+      }
+      sendJson(res, 200, { ...result, willRestart });
     }),
 
     compileRoute("GET", "/api/config", ({ res, url }) => {
@@ -1120,7 +1142,6 @@ export function createPanelServer(opts: PanelServerOptions): PanelServerHandle {
   ];
 
   const allowRemoteHost = process.env.EMB_ALLOW_REMOTE_PANEL === "1";
-  const shutdownToken = process.env.EMB_PANEL_SHUTDOWN_TOKEN?.trim() || null;
 
   const server = http.createServer(async (req, res) => {
     try {

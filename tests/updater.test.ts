@@ -5,7 +5,9 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { createPanelServer } from "../src/panel/server.js";
 import {
+  UPDATE_SHUTDOWN_SIGNAL_PREFIX,
   UpdateManager,
+  WINDOWS_SILENT_INSTALLER_ARGS,
   compareSemver,
   isTrustedGitHubUrl,
   parseSha256Sums,
@@ -72,7 +74,7 @@ describe("GitHub release updater", () => {
   it("checks GitHub release, verifies SHA-256 checksum, launches installer, and handles tampered or offline errors", async () => {
     const installerPayload = Buffer.from("MZ-fake-setup-installer-payload");
     const goodHash = crypto.createHash("sha256").update(installerPayload).digest("hex");
-    const launched: string[] = [];
+    const launched: Array<{ path: string; args: readonly string[] }> = [];
     const downloadDir = makeTempDir("updater-dl-");
 
     const mockFetch: typeof fetch = async (input) => {
@@ -113,7 +115,7 @@ describe("GitHub release updater", () => {
       platform: "win32",
       downloadDir,
       fetchImpl: mockFetch,
-      launchInstaller: (p) => launched.push(p),
+      launchInstaller: (p, args) => launched.push({ path: p, args }),
     });
 
     const check = await updater.checkForUpdate({ force: true });
@@ -125,7 +127,17 @@ describe("GitHub release updater", () => {
     expect(applied.action).toBe("launched_installer");
     expect(applied.sha256Verified).toBe(true);
     expect(launched).toHaveLength(1);
-    expect(fs.existsSync(launched[0]!)).toBe(true);
+    expect(fs.existsSync(launched[0]!.path)).toBe(true);
+    expect(launched[0]!.args).toEqual([
+      "/SILENT",
+      "/SP-",
+      "/SUPPRESSMSGBOXES",
+      "/NORESTART",
+      "/CLOSEAPPLICATIONS",
+      "/FORCECLOSEAPPLICATIONS",
+      "/RELAUNCH=1",
+    ]);
+    expect(launched[0]!.args).toEqual(WINDOWS_SILENT_INSTALLER_ARGS);
 
     // Tampered checksum must fail and refuse to launch installer
     const tamperedLaunched: string[] = [];
@@ -204,8 +216,9 @@ describe("GitHub release updater", () => {
 
     const applyRes = await fetch(`${baseUrl}/api/update/apply`, { method: "POST" });
     expect(applyRes.status).toBe(200);
-    const applyData = (await applyRes.json()) as { action: string };
+    const applyData = (await applyRes.json()) as { action: string; willRestart: boolean };
     expect(applyData.action).toBe("opened_release_page");
+    expect(applyData.willRestart).toBe(false);
     expect(openedUrls).toEqual(["https://github.com/zlingsen7/embedded-vault-mcp/releases/tag/v0.3.1"]);
 
     const progRes = await fetch(`${baseUrl}/api/update/progress`);
@@ -298,5 +311,186 @@ describe("GitHub release updater", () => {
     expect(updater.getProgress().phase).toBe("done");
     expect(updater.getProgress().percent).toBe(100);
     expect(updater.getProgress().downloadedBytes).toBe(fullSize);
+  });
+
+  it("signals desktop shutdown after /api/update/apply response when installer launches and desktop hook is active", async () => {
+    const installerPayload = Buffer.from("MZ-silent-installer-payload");
+    const goodHash = crypto.createHash("sha256").update(installerPayload).digest("hex");
+
+    const makeWinFetch = (): typeof fetch => async (input) => {
+      const url = String(input);
+      if (url.endsWith("/releases/latest")) {
+        return new Response(
+          JSON.stringify({
+            tag_name: "v0.3.2",
+            name: "v0.3.2",
+            html_url: "https://github.com/zlingsen7/embedded-vault-mcp/releases/tag/v0.3.2",
+            assets: [
+              {
+                name: "Embedded-Vault-0.3.2-lite-win-x64-Setup.exe",
+                browser_download_url:
+                  "https://github.com/zlingsen7/embedded-vault-mcp/releases/download/v0.3.2/Embedded-Vault-0.3.2-lite-win-x64-Setup.exe",
+                size: installerPayload.length,
+              },
+              {
+                name: "Embedded-Vault-lite-win-x64-SHA256SUMS.txt",
+                browser_download_url:
+                  "https://github.com/zlingsen7/embedded-vault-mcp/releases/download/v0.3.2/Embedded-Vault-lite-win-x64-SHA256SUMS.txt",
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.endsWith("SHA256SUMS.txt")) {
+        return new Response(`${goodHash}  Embedded-Vault-0.3.2-lite-win-x64-Setup.exe\n`, { status: 200 });
+      }
+      return new Response(installerPayload, { status: 200 });
+    };
+
+    const startTestServer = async (
+      updater: UpdateManager,
+      onUpdateShutdown?: () => void,
+    ): Promise<string> => {
+      const vaultDir = makeTempDir("updater-shutdown-vault-");
+      const vault = new VaultManager(vaultDir);
+      vault.ensureLayout();
+      const db = new VaultDb(vault.dbPath);
+      const { server, close } = createPanelServer({ vault, db, updater, onUpdateShutdown });
+      await new Promise<void>((resolve, reject) => {
+        server.once("error", reject);
+        server.listen(0, "127.0.0.1", resolve);
+      });
+      const addr = server.address();
+      if (!addr || typeof addr === "string") throw new Error("Expected numeric port");
+      cleanups.push(async () => {
+        await close();
+        db.close();
+      });
+      return `http://127.0.0.1:${addr.port}`;
+    };
+
+    let shutdownCount = 0;
+    let resolveShutdown!: () => void;
+    const shutdownFired = new Promise<void>((resolve) => {
+      resolveShutdown = resolve;
+    });
+
+    const hookedBase = await startTestServer(
+      new UpdateManager({
+        currentVersion: "0.3.1",
+        platform: "win32",
+        downloadDir: makeTempDir("updater-dl-hooked-"),
+        fetchImpl: makeWinFetch(),
+        launchInstaller: () => {},
+      }),
+      () => {
+        shutdownCount += 1;
+        resolveShutdown();
+      },
+    );
+
+    const hookedRes = await fetch(`${hookedBase}/api/update/apply`, { method: "POST" });
+    expect(hookedRes.status).toBe(200);
+    const hookedBody = (await hookedRes.json()) as { action: string; willRestart: boolean };
+    expect(hookedBody.action).toBe("launched_installer");
+    expect(hookedBody.willRestart).toBe(true);
+    expect(shutdownCount).toBe(0);
+
+    await Promise.race([
+      shutdownFired,
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error("Expected onUpdateShutdown to fire")), 1000),
+      ),
+    ]);
+    expect(shutdownCount).toBe(1);
+
+    const prevToken = process.env.EMB_PANEL_SHUTDOWN_TOKEN;
+    try {
+      delete process.env.EMB_PANEL_SHUTDOWN_TOKEN;
+      const standaloneBase = await startTestServer(
+        new UpdateManager({
+          currentVersion: "0.3.1",
+          platform: "win32",
+          downloadDir: makeTempDir("updater-dl-standalone-"),
+          fetchImpl: makeWinFetch(),
+          launchInstaller: () => {},
+        }),
+      );
+      const standaloneRes = await fetch(`${standaloneBase}/api/update/apply`, { method: "POST" });
+      expect(standaloneRes.status).toBe(200);
+      const standaloneBody = (await standaloneRes.json()) as { action: string; willRestart: boolean };
+      expect(standaloneBody.action).toBe("launched_installer");
+      expect(standaloneBody.willRestart).toBe(false);
+
+      process.env.EMB_PANEL_SHUTDOWN_TOKEN = "tok-update-42";
+      const written: string[] = [];
+      const origWrite = process.stdout.write.bind(process.stdout);
+      process.stdout.write = ((chunk: string | Uint8Array, ...rest: unknown[]) => {
+        const text = typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8");
+        if (text.includes(UPDATE_SHUTDOWN_SIGNAL_PREFIX)) {
+          written.push(text);
+          const cb = rest.find((arg) => typeof arg === "function") as (() => void) | undefined;
+          cb?.();
+          return true;
+        }
+        return origWrite(chunk as string, ...(rest as []));
+      }) as typeof process.stdout.write;
+      try {
+        const tokenBase = await startTestServer(
+          new UpdateManager({
+            currentVersion: "0.3.1",
+            platform: "win32",
+            downloadDir: makeTempDir("updater-dl-token-"),
+            fetchImpl: makeWinFetch(),
+            launchInstaller: () => {},
+          }),
+        );
+        const tokenRes = await fetch(`${tokenBase}/api/update/apply`, { method: "POST" });
+        expect(tokenRes.status).toBe(200);
+        const tokenBody = (await tokenRes.json()) as { action: string; willRestart: boolean };
+        expect(tokenBody.action).toBe("launched_installer");
+        expect(tokenBody.willRestart).toBe(true);
+        await new Promise((r) => setTimeout(r, 250));
+        expect(written).toEqual([`${UPDATE_SHUTDOWN_SIGNAL_PREFIX}tok-update-42\n`]);
+      } finally {
+        process.stdout.write = origWrite;
+      }
+    } finally {
+      if (prevToken === undefined) {
+        delete process.env.EMB_PANEL_SHUTDOWN_TOKEN;
+      } else {
+        process.env.EMB_PANEL_SHUTDOWN_TOKEN = prevToken;
+      }
+    }
+
+    let releasePageShutdowns = 0;
+    const releasePageBase = await startTestServer(
+      new UpdateManager({
+        currentVersion: "0.3.1",
+        platform: "linux",
+        fetchImpl: async () =>
+          new Response(
+            JSON.stringify({
+              tag_name: "v0.3.2",
+              name: "v0.3.2",
+              html_url: "https://github.com/zlingsen7/embedded-vault-mcp/releases/tag/v0.3.2",
+              assets: [],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        openExternalUrl: () => {},
+      }),
+      () => {
+        releasePageShutdowns += 1;
+      },
+    );
+    const releasePageRes = await fetch(`${releasePageBase}/api/update/apply`, { method: "POST" });
+    expect(releasePageRes.status).toBe(200);
+    const releasePageBody = (await releasePageRes.json()) as { action: string; willRestart: boolean };
+    expect(releasePageBody.action).toBe("opened_release_page");
+    expect(releasePageBody.willRestart).toBe(false);
+    await new Promise((r) => setTimeout(r, 250));
+    expect(releasePageShutdowns).toBe(0);
   });
 });

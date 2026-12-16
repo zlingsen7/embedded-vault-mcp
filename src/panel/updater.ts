@@ -6,6 +6,16 @@ import path from "node:path";
 import { resolveAppRoot } from "../runtime_paths.js";
 
 export const DEFAULT_GITHUB_REPO = "zlingsen7/embedded-vault-mcp";
+export const UPDATE_SHUTDOWN_SIGNAL_PREFIX = "EMB_PANEL_CONTROL:SHUTDOWN_FOR_UPDATE:";
+export const WINDOWS_SILENT_INSTALLER_ARGS = [
+  "/SILENT",
+  "/SP-",
+  "/SUPPRESSMSGBOXES",
+  "/NORESTART",
+  "/CLOSEAPPLICATIONS",
+  "/FORCECLOSEAPPLICATIONS",
+  "/RELAUNCH=1",
+] as const;
 const DEFAULT_CACHE_TTL_MS = 30 * 60 * 1000;
 const CHECK_TIMEOUT_MS = 6_000;
 const DOWNLOAD_TIMEOUT_MS = 120_000;
@@ -81,6 +91,7 @@ export interface UpdateApplyResult {
   installerPath?: string;
   assetName?: string;
   sha256Verified?: boolean;
+  willRestart?: boolean;
 }
 
 export interface UpdateManagerOptions {
@@ -91,7 +102,7 @@ export interface UpdateManagerOptions {
   cacheTtlMs?: number;
   downloadDir?: string;
   fetchImpl?: typeof fetch;
-  launchInstaller?: (installerPath: string) => void;
+  launchInstaller?: (installerPath: string, args: readonly string[]) => void;
   openExternalUrl?: (url: string) => void;
   allowUntrustedUrls?: boolean;
 }
@@ -258,8 +269,8 @@ export function parseSha256Sums(content: string, assetName: string): string | nu
   return null;
 }
 
-function defaultLaunchInstaller(installerPath: string): void {
-  const child = spawn(installerPath, [], {
+function defaultLaunchInstaller(installerPath: string, args: readonly string[]): void {
+  const child = spawn(installerPath, [...args], {
     detached: true,
     stdio: "ignore",
     windowsHide: false,
@@ -296,7 +307,7 @@ export class UpdateManager {
   private readonly cacheTtlMs: number;
   private readonly downloadDir: string;
   private readonly fetchImpl: typeof fetch;
-  private readonly launchInstaller: (installerPath: string) => void;
+  private readonly launchInstaller: (installerPath: string, args: readonly string[]) => void;
   private readonly openExternalUrl: (url: string) => void;
   private readonly allowUntrustedUrls: boolean;
   private cached?: { until: number; result: UpdateCheckResult };
@@ -728,14 +739,15 @@ export class UpdateManager {
         throw innerErr;
       }
 
-      this.launchInstaller(installerPath);
+      const launchArgs = this.platform === "win32" ? WINDOWS_SILENT_INSTALLER_ARGS : [];
+      this.launchInstaller(installerPath, launchArgs);
       this.setProgress({
         phase: "done",
         downloadedBytes: downloaded,
         totalBytes: downloaded,
         percent: 100,
         assetName: info.assetName,
-        message: "已启动安装程序，请按向导完成更新",
+        message: "已启动静默更新程序，安装完成后将自动重启",
       });
       return {
         action: "launched_installer",

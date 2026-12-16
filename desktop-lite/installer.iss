@@ -57,3 +57,31 @@ Name: "{autodesktop}\Embedded Vault"; Filename: "{app}\Embedded Vault.exe"; Task
 
 [Run]
 Filename: "{app}\Embedded Vault.exe"; Description: "立即启动 Embedded Vault (Launch Embedded Vault)"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\Embedded Vault.exe"; Flags: nowait skipifnotsilent; Check: ShouldRelaunchAfterSilentUpdate
+
+[Code]
+const
+  AppRunningMutexName = 'Local\EmbeddedVaultAppRunning';
+
+function ShouldRelaunchAfterSilentUpdate(): Boolean;
+begin
+  Result := WizardSilent and (ExpandConstant('{param:relaunch|0}') = '1');
+end;
+
+function InitializeSetup(): Boolean;
+var
+  WaitedMs: Integer;
+begin
+  Result := True;
+  if WizardSilent then
+  begin
+    WaitedMs := 0;
+    while CheckForMutexes(AppRunningMutexName) and (WaitedMs < 10000) do
+    begin
+      Sleep(150);
+      WaitedMs := WaitedMs + 150;
+    end;
+    if WaitedMs > 0 then
+      Sleep(300);
+  end;
+end;

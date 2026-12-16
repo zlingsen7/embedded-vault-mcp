@@ -88,7 +88,12 @@ async function triggerApplyUpdate(onProgress) {
   try {
     const res = await apiMutate("POST", "/api/update/apply", {});
     if (res.action === "launched_installer") {
-      showToast(`已下载 v${res.latestVersion} 安装包并启动更新程序`, "success");
+      showToast(
+        res.willRestart
+          ? `已下载 v${res.latestVersion}，应用即将自动退出并静默更新后重启`
+          : `已下载 v${res.latestVersion} 并启动静默更新程序`,
+        "success",
+      );
     } else if (res.action === "opened_release_page") {
       showToast(`已在浏览器打开 v${res.latestVersion} 发布页`, "info");
     } else {
@@ -116,6 +121,7 @@ export function openUpdateModal(opts = {}) {
   );
 
   let busy = false;
+  let restarting = false;
   let pollTimer = null;
   let modalOpen = true;
 
@@ -163,14 +169,17 @@ export function openUpdateModal(opts = {}) {
   };
 
   const startDownload = async () => {
-    if (busy) return;
+    if (busy || restarting) return;
     busy = true;
     renderModalBody();
     renderProgress({ phase: "downloading", downloadedBytes: 0, totalBytes: state.updateInfo?.assetSizeBytes ?? null, percent: 0, message: "正在连接 GitHub 下载安装包..." });
     stopPolling();
     pollTimer = setInterval(() => { void pollOnce(); }, 200);
     try {
-      await triggerApplyUpdate();
+      const res = await triggerApplyUpdate();
+      if (res?.willRestart) {
+        restarting = true;
+      }
       await pollOnce();
     } finally {
       stopPolling();
@@ -220,7 +229,7 @@ export function openUpdateModal(opts = {}) {
       className: "btn ghost",
       type: "button",
       text: busy ? "处理中..." : "重新检查",
-      disabled: busy,
+      disabled: busy || restarting,
       on: {
         click: async () => {
           busy = true;
@@ -237,8 +246,12 @@ export function openUpdateModal(opts = {}) {
       const applyBtn = el("button", {
         className: "btn primary",
         type: "button",
-        text: busy ? "正在下载更新..." : (info.canAutoInstall ? "一键下载并安装" : "打开 GitHub 下载页"),
-        disabled: busy,
+        text: restarting
+          ? "正在重启更新..."
+          : busy
+            ? "正在下载更新..."
+            : (info.canAutoInstall ? "一键下载并安装" : "打开 GitHub 下载页"),
+        disabled: busy || restarting,
         on: { click: () => void startDownload() },
       });
       footerWrap.appendChild(applyBtn);
