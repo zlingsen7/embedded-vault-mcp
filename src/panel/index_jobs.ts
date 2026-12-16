@@ -5,11 +5,14 @@ import { ImportConflictError } from "../ingest/import_plan.js";
 import { resolveWorkerPath } from "../runtime_paths.js";
 import type { IndexTask } from "./index_worker.js";
 
+const WORKER_CLOSE_TIMEOUT_MS = 5000;
+
 // One writer per panel. Keep the HTTP thread and its SQLite reader available during long imports.
 export class IndexJobs {
   private worker?: Worker;
   private tail = Promise.resolve();
   private stopping = false;
+  private closePromise?: Promise<void>;
   private queued = 0;
   private active?: IndexTask["op"];
 
@@ -70,13 +73,42 @@ export class IndexJobs {
     return worker;
   }
 
-  async close() {
+  close(): Promise<void> {
+    return (this.closePromise ??= this.closeOnce());
+  }
+
+  private async closeOnce(): Promise<void> {
     this.stopping = true;
     await this.tail;
     const worker = this.worker;
-    if (worker) await new Promise<void>(resolve => {
-      worker.once("exit", () => resolve());
-      worker.postMessage(null);
+    if (!worker || worker.threadId === -1) {
+      this.worker = undefined;
+      return;
+    }
+    this.worker = undefined;
+    await new Promise<void>((resolve) => {
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        worker.off("exit", finish);
+        worker.off("error", finish);
+        resolve();
+      };
+      const forceTerminate = () => {
+        void worker.terminate().catch(() => {}).finally(finish);
+      };
+      const timer = setTimeout(forceTerminate, WORKER_CLOSE_TIMEOUT_MS);
+      timer.unref?.();
+
+      worker.once("exit", finish);
+      worker.once("error", finish);
+      try {
+        worker.postMessage(null);
+      } catch {
+        forceTerminate();
+      }
     });
   }
 }

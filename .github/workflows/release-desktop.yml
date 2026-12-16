@@ -1,4 +1,4 @@
-name: Build and Release Desktop
+name: Build and Release Desktop Lite
 
 on:
   push:
@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       release_version:
-        description: "Optional version override (e.g. 0.2.1; defaults to package.json)"
+        description: "Optional version override (e.g. 0.3.1; defaults to package.json)"
         required: false
         default: ""
 
@@ -15,22 +15,13 @@ permissions:
   contents: write
 
 concurrency:
-  group: desktop-release-${{ github.ref }}
+  group: desktop-lite-release-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  build:
-    name: Build (${{ matrix.platform }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: windows-latest
-            platform: windows-x64
-          - os: ubuntu-latest
-            platform: linux-x64
-
+  build-windows:
+    name: Build Desktop Lite (windows-x64)
+    runs-on: windows-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -40,55 +31,66 @@ jobs:
         with:
           node-version: "24"
           cache: "npm"
-          cache-dependency-path: |
-            package-lock.json
-            desktop/package-lock.json
+          cache-dependency-path: package-lock.json
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
 
       - name: Install root dependencies
         run: npm ci
 
-      - name: Typecheck and run test suite
+      - name: Typecheck and run Node test suite
         run: |
           npm run typecheck
           npm test
 
-      - name: Install desktop dependencies
-        run: npm --prefix desktop ci
+      - name: Run Rust unit tests
+        run: cargo test --manifest-path desktop-lite/Cargo.toml
 
-      - name: Package desktop app (${{ matrix.platform }})
+      - name: Package Desktop Lite (portable zip + Inno Setup installer)
         env:
           RELEASE_VERSION: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.release_version }}
-        run: npm --prefix desktop run package
+        run: npm run package:installer
 
-      - name: Smoke test Windows package
-        if: matrix.platform == 'windows-x64'
-        run: node desktop/smoke-windows.mjs "release/win-unpacked/Embedded Vault.exe"
-
-      - name: Smoke test Linux package
-        if: matrix.platform == 'linux-x64'
-        shell: bash
+      - name: Smoke test staged Desktop Lite package
+        shell: pwsh
         run: |
-          set -euo pipefail
-          test -x "release/linux-unpacked/embedded-vault"
-          test -f "release/linux-unpacked/resources/app/dist/mcp-bin.js"
-          test -f "release/linux-unpacked/resources/app/preload.cjs"
-          tmp_vault="$(mktemp -d)"
-          trap 'rm -rf "$tmp_vault"' EXIT
-          ELECTRON_RUN_AS_NODE=1 "release/linux-unpacked/embedded-vault" \
-            "release/linux-unpacked/resources/app/dist/cli.js" status --vault "$tmp_vault"
+          $stage = "release/Embedded-Vault-lite-win-x64"
+          foreach ($rel in @(
+            "Embedded Vault.exe",
+            "package.json",
+            "dist/cli.js",
+            "dist/mcp-bin.js",
+            "dist/panel/index_worker.js",
+            "public/index.html",
+            "skills/embedded-vault-clean/SKILL.md",
+            "node_modules/pdfjs-dist/legacy/build/pdf.mjs"
+          )) {
+            $p = Join-Path $stage $rel
+            if (-not (Test-Path $p)) { throw "Missing staged artifact: $p" }
+          }
+          $tmpVault = Join-Path $env:TEMP ("emb-vault-smoke-" + [guid]::NewGuid().ToString("N"))
+          try {
+            node (Join-Path $stage "dist/cli.js") status --vault $tmpVault
+            if ($LASTEXITCODE -ne 0) { throw "Staged CLI status failed" }
+          } finally {
+            if (Test-Path $tmpVault) { Remove-Item -Recurse -Force $tmpVault }
+          }
 
-      - name: Upload ${{ matrix.platform }} release artifacts
+      - name: Upload Windows lite release artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: embedded-vault-${{ matrix.platform }}
+          name: embedded-vault-lite-win-x64
           path: |
-            release/Embedded-Vault-*-${{ matrix.platform }}*
+            release/Embedded-Vault-*-lite-win-x64.zip
+            release/Embedded-Vault-*-lite-win-x64-Setup.exe
+            release/Embedded-Vault-*-lite-win-x64-SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 14
 
   release:
     name: Publish GitHub Release
-    needs: build
+    needs: build-windows
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:

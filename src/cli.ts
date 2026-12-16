@@ -41,7 +41,7 @@ function printUsage(stream: NodeJS.WriteStream = process.stdout): void {
       "",
       "AI Cleaning & Quick Setup:",
       "  setup       [--vault <dir>] [--home <dir>] [--claude-only|--codex-only]",
-      "  scan        [path] [--extract-to <dir>] [--no-extract] [--json]",
+      "  scan        [path] [--vault <dir>] [--extract-to <dir>] [--no-extract] [--json]",
       "  extract-pdf <file.pdf> [--pages <1-5,12>] [--search <query>] [--limit <n>] [--json]",
       "  ingest      <plan.json|-> [--vault <dir>] [--archive-inbox] [--json]",
       "  pack        ensure|list [options]",
@@ -81,6 +81,18 @@ function resolveVaultDir(flag?: string): string | undefined {
 function splitCsv(raw?: string | string[]): string[] {
   const list = Array.isArray(raw) ? raw : raw ? [raw] : [];
   return list.flatMap((item) => item.split(",").map((s) => s.trim()).filter(Boolean));
+}
+
+function parsePositiveIntFlag(name: string, raw: string | undefined): number | undefined {
+  if (raw === undefined) return undefined;
+  if (!/^\d+$/.test(raw)) {
+    throw new Error(`Invalid ${name} "${raw}" (expected a positive integer)`);
+  }
+  const n = Number.parseInt(raw, 10);
+  if (!Number.isSafeInteger(n) || n < 1) {
+    throw new Error(`Invalid ${name} "${raw}" (expected a positive integer)`);
+  }
+  return n;
 }
 
 function runIndexCommand(argv: readonly string[]): void {
@@ -260,6 +272,7 @@ async function runScanCommand(argv: readonly string[]): Promise<void> {
   const { values, positionals } = parseOpts(
     argv,
     {
+      vault: { type: "string" },
       "extract-to": { type: "string" },
       "no-extract": { type: "boolean" },
       json: { type: "boolean" },
@@ -267,13 +280,13 @@ async function runScanCommand(argv: readonly string[]): Promise<void> {
     true,
   );
   if (values.help) {
-    console.log("Usage: emb-vault scan [path] [--extract-to <dir>] [--no-extract] [--json]");
+    console.log("Usage: emb-vault scan [path] [--vault <dir>] [--extract-to <dir>] [--no-extract] [--json]");
     return;
   }
   let targetPath = positionals[0];
   if (positionals[1]) throw new Error(`Unexpected argument: ${positionals[1]}`);
   if (!targetPath) {
-    const defaultVault = new VaultManager(resolveVaultDir());
+    const defaultVault = new VaultManager(resolveVaultDir(values.vault as string | undefined));
     defaultVault.ensureLayout();
     targetPath = defaultVault.inboxDir;
   }
@@ -306,8 +319,10 @@ async function runExtractPdfCommand(argv: readonly string[]): Promise<void> {
   if (positionals[1]) throw new Error(`Unexpected argument: ${positionals[1]}`);
   if (!pdfPath) throw new Error("Missing PDF file path");
 
+  const limit = parsePositiveIntFlag("--limit", values.limit as string | undefined);
+  const maxChars = parsePositiveIntFlag("--max-chars", values["max-chars"] as string | undefined);
+
   if (values.search !== undefined) {
-    const limit = values.limit ? Number.parseInt(values.limit as string, 10) : undefined;
     const res = await searchPdf(pdfPath, values.search as string, { limit });
     if (values.json) return console.log(JSON.stringify(res, null, 2));
     console.log(
@@ -318,7 +333,6 @@ async function runExtractPdfCommand(argv: readonly string[]): Promise<void> {
   }
 
   if (values.pages !== undefined) {
-    const maxChars = values["max-chars"] ? Number.parseInt(values["max-chars"] as string, 10) : undefined;
     const res = await readPdfPages(pdfPath, values.pages as string, { maxChars });
     if (values.json) return console.log(JSON.stringify(res, null, 2));
     for (const p of res.pages) {
@@ -408,6 +422,10 @@ function runPackCommand(argv: readonly string[]): void {
 
   if (sub === "list") {
     const { values } = parseOpts(rest, { vault: { type: "string" }, json: { type: "boolean" } });
+    if (values.help) {
+      console.log("Usage: emb-vault pack list [--vault <dir>] [--json]");
+      return;
+    }
     const vault = new VaultManager(resolveVaultDir(values.vault as string | undefined));
     const manifest = vault.readManifest();
     if (values.json) return console.log(JSON.stringify(manifest, null, 2));
@@ -436,6 +454,12 @@ function runPackCommand(argv: readonly string[]): void {
       desc: { type: "string" },
       description: { type: "string" },
     });
+    if (values.help) {
+      console.log(
+        "Usage: emb-vault pack ensure --kind chip|component|board|project --slug <slug> --name <name> [--desc <text>] [--vault <dir>]",
+      );
+      return;
+    }
     if (!values.kind || !values.slug || !values.name) {
       throw new Error("Required options: --kind, --slug, --name");
     }
@@ -517,6 +541,10 @@ function runProjectCommand(argv: readonly string[]): void {
 
   if (sub === "list") {
     const { values } = parseOpts(rest, { vault: { type: "string" } });
+    if (values.help) {
+      console.log("Usage: emb-vault project list [--vault <dir>]");
+      return;
+    }
     const vault = new VaultManager(resolveVaultDir(values.vault as string | undefined));
     const manifest = vault.readManifest();
     for (const [slug, proj] of Object.entries(manifest.projects).sort((a, b) => a[0].localeCompare(b[0]))) {
@@ -549,6 +577,14 @@ function runProjectCommand(argv: readonly string[]): void {
       },
       true,
     );
+    if (values.help) {
+      console.log(
+        sub === "create"
+          ? "Usage: emb-vault project create <slug> --name <name> [--desc <text>] [--chips a,b] [--components a,b] [--boards a,b] [--workspace <dir>] [--sync] [--vault <dir>]"
+          : "Usage: emb-vault project mount <slug> [--add-chip a,b] [--add-component a,b] [--add-board a,b] [--vault <dir>]",
+      );
+      return;
+    }
     const slugArg = positionals[0];
     if (positionals[1]) throw new Error(`Unexpected argument: ${positionals[1]}`);
     if (!slugArg) throw new Error("Missing project slug");
@@ -601,7 +637,8 @@ function runProjectCommand(argv: readonly string[]): void {
         ...(workspaceDir ? { workspacePath: workspaceDir } : {}),
       });
     }
-    if (values.sync && workspaceDir) vault.syncWorkspaceConfig(slug, workspaceDir);
+    const effectiveWorkspace = workspaceDir ?? existing?.workspacePath;
+    if (values.sync && effectiveWorkspace) vault.syncWorkspaceConfig(slug, effectiveWorkspace);
     console.log(`Project ready: project:${slug}`);
     return;
   }
@@ -625,6 +662,9 @@ function runMcpConfigCommand(argv: readonly string[]): void {
   const client = (values.client as string | undefined) ?? "all";
   if (client !== "all" && client !== "claude" && client !== "codex" && client !== "json") {
     throw new Error(`Invalid --client "${client}" (expected all|claude|codex|json)`);
+  }
+  if (values.project && values.pack) {
+    throw new Error("Cannot combine --project and --pack; specify only one scope");
   }
   const projectArg = values.project ? PackSlugSchema.parse(values.project) : undefined;
   const packArg = values.pack
@@ -656,6 +696,9 @@ function runSetupCommand(argv: readonly string[]): void {
   if (values.help) {
     console.log("Usage: emb-vault setup [--vault <dir>] [--home <dir>] [--claude-only|--codex-only]");
     return;
+  }
+  if (values["claude-only"] && values["codex-only"]) {
+    throw new Error("Cannot combine --claude-only and --codex-only");
   }
   const res = runVaultSetup({
     vaultDir: resolveVaultDir(values.vault as string | undefined),

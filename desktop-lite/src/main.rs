@@ -2,25 +2,38 @@
 
 use std::collections::VecDeque;
 use std::env;
-use std::fs;
-use std::io::{BufRead, BufReader};
+use std::fs::{self, OpenOptions};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tao::dpi::LogicalSize;
 use tao::event::{Event, WindowEvent};
-use tao::event_loop::{ControlFlow, EventLoop};
+use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
 use tao::window::WindowBuilder;
 use wry::{WebContext, WebViewBuilder};
 
 const APP_TITLE: &str = "Embedded Vault";
 const MIN_NODE_MAJOR: u32 = 22;
+const PREFERRED_PANEL_PORT: u16 = 4173;
 const BACKEND_START_TIMEOUT: Duration = Duration::from_secs(15);
+const BACKEND_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(2500);
+const SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(25);
+const SHUTDOWN_IO_TIMEOUT: Duration = Duration::from_millis(500);
 const STDERR_TAIL_LIMIT: usize = 20;
+
+static UNIQUE_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone, Copy)]
+enum UserEvent {
+    BackendExited,
+}
 
 #[derive(Debug, Clone)]
 struct AppRoot {
@@ -45,15 +58,91 @@ enum LaunchMode {
 struct BackendProcess {
     child: Child,
     url: String,
+    port: u16,
+    shutdown_token: String,
+    shutting_down: Arc<AtomicBool>,
+    stderr_tail: Arc<Mutex<VecDeque<String>>>,
     #[cfg(windows)]
     _job: Option<win::JobObject>,
 }
 
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut z = x;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+fn generate_shutdown_token() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let pid = u64::from(std::process::id());
+    let seq = UNIQUE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let a = splitmix64((nanos as u64) ^ pid.rotate_left(17) ^ seq.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    let b = splitmix64(((nanos >> 64) as u64) ^ pid.wrapping_mul(0xbf58_476d_1ce4_e5b9) ^ seq.rotate_left(31) ^ a);
+    let c = splitmix64(a.wrapping_add(b) ^ seq ^ pid);
+    format!("{a:016x}{b:016x}{c:016x}")
+}
+
+fn format_shutdown_request(port: u16, token: &str) -> String {
+    format!(
+        "POST /api/internal/shutdown HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Shutdown-Token: {token}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    )
+}
+
+fn choose_preferred_port(preferred: u16) -> u16 {
+    if preferred == 0 {
+        return 0;
+    }
+    match TcpListener::bind(("127.0.0.1", preferred)) {
+        Ok(listener) => {
+            drop(listener);
+            preferred
+        }
+        Err(_) => 0,
+    }
+}
+
+fn is_allowed_webview_url(url: &str, allowed_origin: &str) -> bool {
+    let target = url.strip_prefix("blob:").unwrap_or(url);
+    match target.strip_prefix(allowed_origin) {
+        Some("") => !url.starts_with("blob:"),
+        Some(rest) => rest.starts_with('/') || rest.starts_with('?') || rest.starts_with('#'),
+        None => false,
+    }
+}
+
+fn send_graceful_shutdown(port: u16, token: &str) {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    if let Ok(mut stream) = TcpStream::connect_timeout(&addr, SHUTDOWN_IO_TIMEOUT) {
+        let _ = stream.set_write_timeout(Some(SHUTDOWN_IO_TIMEOUT));
+        let _ = stream.set_read_timeout(Some(SHUTDOWN_IO_TIMEOUT));
+        let request = format_shutdown_request(port, token);
+        if stream.write_all(request.as_bytes()).is_ok() {
+            let _ = stream.flush();
+            let mut buf = [0u8; 128];
+            let _ = stream.read(&mut buf);
+        }
+    }
+}
+
 impl BackendProcess {
-    fn spawn(node: &NodeRuntime, app_root: &AppRoot) -> Result<Self, String> {
+    fn spawn(
+        node: &NodeRuntime,
+        app_root: &AppRoot,
+        exit_proxy: Option<EventLoopProxy<UserEvent>>,
+    ) -> Result<Self, String> {
+        let requested_port = choose_preferred_port(PREFERRED_PANEL_PORT);
+        let requested_port_arg = requested_port.to_string();
+        let shutdown_token = generate_shutdown_token();
+
         let mut cmd = Command::new(&node.path);
         cmd.arg(&app_root.cli_js)
-            .args(["panel", "--host", "127.0.0.1", "--port", "0"])
+            .args(["panel", "--host", "127.0.0.1", "--port", &requested_port_arg])
+            .env("EMB_PANEL_SHUTDOWN_TOKEN", &shutdown_token)
             .current_dir(&app_root.dir)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -70,15 +159,24 @@ impl BackendProcess {
         #[cfg(windows)]
         let job = win::JobObject::attach(&child);
 
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| "无法接管后端标准输出流。".to_string())?;
-        let stderr = child
-            .stderr
-            .take()
-            .ok_or_else(|| "无法接管后端标准错误流。".to_string())?;
+        let stdout = match child.stdout.take() {
+            Some(s) => s,
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("无法接管后端标准输出流。".to_string());
+            }
+        };
+        let stderr = match child.stderr.take() {
+            Some(s) => s,
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("无法接管后端标准错误流。".to_string());
+            }
+        };
 
+        let shutting_down = Arc::new(AtomicBool::new(false));
         let stderr_tail = Arc::new(Mutex::new(VecDeque::<String>::with_capacity(
             STDERR_TAIL_LIMIT,
         )));
@@ -95,28 +193,39 @@ impl BackendProcess {
             }
         });
 
-        let (tx, rx) = mpsc::channel::<String>();
+        let (tx, rx) = mpsc::channel::<(String, u16)>();
+        let shutting_down_watcher = Arc::clone(&shutting_down);
         thread::spawn(move || {
             let reader = BufReader::new(stdout);
             let mut sent = false;
             for line in reader.lines().map_while(Result::ok) {
                 if !sent {
-                    if let Some(url) = extract_local_panel_url(&line) {
-                        let _ = tx.send(url);
+                    if let Some(endpoint) = extract_local_panel_endpoint(&line) {
+                        let _ = tx.send(endpoint);
                         sent = true;
                     }
+                }
+            }
+            if sent && !shutting_down_watcher.load(Ordering::SeqCst) {
+                if let Some(proxy) = exit_proxy {
+                    let _ = proxy.send_event(UserEvent::BackendExited);
                 }
             }
         });
 
         match rx.recv_timeout(BACKEND_START_TIMEOUT) {
-            Ok(url) => Ok(Self {
+            Ok((url, port)) => Ok(Self {
                 child,
                 url,
+                port,
+                shutdown_token,
+                shutting_down,
+                stderr_tail,
                 #[cfg(windows)]
                 _job: job,
             }),
             Err(err) => {
+                shutting_down.store(true, Ordering::SeqCst);
                 let _ = child.kill();
                 let _ = child.wait();
                 let detail = match err {
@@ -144,7 +253,28 @@ impl BackendProcess {
         }
     }
 
+    fn stderr_tail_text(&self) -> String {
+        self.stderr_tail
+            .lock()
+            .ok()
+            .map(|buf| buf.iter().cloned().collect::<Vec<_>>().join("\n"))
+            .unwrap_or_default()
+    }
+
     fn shutdown(&mut self) {
+        self.shutting_down.store(true, Ordering::SeqCst);
+        if matches!(self.child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        send_graceful_shutdown(self.port, &self.shutdown_token);
+        let deadline = Instant::now() + BACKEND_SHUTDOWN_TIMEOUT;
+        while Instant::now() < deadline {
+            match self.child.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) => thread::sleep(SHUTDOWN_POLL_INTERVAL),
+                Err(_) => break,
+            }
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -264,16 +394,63 @@ fn user_home_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-fn resolve_inbox_dir(app_root: &AppRoot) -> Option<PathBuf> {
-    if let Some(env_inbox) = env::var_os("EMB_INBOX_DIR").filter(|s| !s.is_empty()) {
-        return Some(PathBuf::from(env_inbox));
+fn is_dir_writable(dir: &Path) -> bool {
+    if fs::create_dir_all(dir).is_err() {
+        return false;
     }
-    if env::var_os("EMB_VAULT_DIR").filter(|s| !s.is_empty()).is_some() {
+    let seq = UNIQUE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let probe = dir.join(format!(".emb-write-probe-{}-{seq}", std::process::id()));
+    match OpenOptions::new().write(true).create_new(true).open(&probe) {
+        Ok(file) => {
+            drop(file);
+            let _ = fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+fn non_empty_env_path(key: &str) -> Option<PathBuf> {
+    let raw = env::var(key).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(trimmed))
+    }
+}
+
+fn resolve_effective_inbox_dir(
+    home: Option<&Path>,
+    app_root: &AppRoot,
+    env_inbox: Option<&Path>,
+    env_vault: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(inbox) = env_inbox {
+        return Some(inbox.to_path_buf());
+    }
+    if let Some(vault) = env_vault {
+        return Some(vault.join("inbox"));
+    }
+    if app_root.dir.join("Embedded Vault.exe").is_file() {
+        let candidate = app_root.dir.join("inbox");
+        if is_dir_writable(&candidate) {
+            return Some(candidate);
+        }
+    }
+    home.map(|h| h.join(".embedded-vault").join("inbox"))
+}
+
+fn resolve_inbox_dir(app_root: &AppRoot) -> Option<PathBuf> {
+    if let Some(env_inbox) = non_empty_env_path("EMB_INBOX_DIR") {
+        return Some(env_inbox);
+    }
+    if non_empty_env_path("EMB_VAULT_DIR").is_some() {
         return None;
     }
     if app_root.dir.join("Embedded Vault.exe").is_file() {
         let candidate = app_root.dir.join("inbox");
-        if fs::create_dir_all(&candidate).is_ok() {
+        if is_dir_writable(&candidate) {
             return Some(candidate);
         }
     }
@@ -301,17 +478,23 @@ fn is_first_run_setup_complete(home: &Path, app_root: &AppRoot, inbox_dir: &Path
         .join("skills")
         .join("embedded-vault-clean")
         .join("SKILL.md");
-    skill_matches(claude_skill) || skill_matches(codex_skill)
+    skill_matches(claude_skill) && skill_matches(codex_skill)
 }
 
 fn ensure_first_run_setup(node: &NodeRuntime, app_root: &AppRoot) {
+    let env_inbox = non_empty_env_path("EMB_INBOX_DIR");
+    let env_vault = non_empty_env_path("EMB_VAULT_DIR");
     let inbox_override = resolve_inbox_dir(app_root);
     if let Some(home) = user_home_dir() {
-        let effective_inbox = inbox_override
-            .clone()
-            .unwrap_or_else(|| home.join(".embedded-vault").join("inbox"));
-        if is_first_run_setup_complete(&home, app_root, &effective_inbox) {
-            return;
+        if let Some(effective_inbox) = resolve_effective_inbox_dir(
+            Some(&home),
+            app_root,
+            env_inbox.as_deref(),
+            env_vault.as_deref(),
+        ) {
+            if is_first_run_setup_complete(&home, app_root, &effective_inbox) {
+                return;
+            }
         }
     }
 
@@ -330,7 +513,7 @@ fn ensure_first_run_setup(node: &NodeRuntime, app_root: &AppRoot) {
     let _ = cmd.status();
 }
 
-fn extract_local_panel_url(line: &str) -> Option<String> {
+fn extract_local_panel_endpoint(line: &str) -> Option<(String, u16)> {
     const PREFIX: &str = "http://127.0.0.1:";
     let start = line.find(PREFIX)?;
     let rest = &line[start..];
@@ -343,7 +526,12 @@ fn extract_local_panel_url(line: &str) -> Option<String> {
     if port == 0 {
         return None;
     }
-    Some(format!("{PREFIX}{port}"))
+    Some((format!("{PREFIX}{port}"), port))
+}
+
+#[cfg(test)]
+fn extract_local_panel_url(line: &str) -> Option<String> {
+    extract_local_panel_endpoint(line).map(|(url, _)| url)
 }
 
 fn webview_data_dir() -> Option<PathBuf> {
@@ -386,12 +574,19 @@ fn run_check_env() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let inbox_dir = resolve_inbox_dir(&app_root).or_else(|| {
-        user_home_dir().map(|home| home.join(".embedded-vault").join("inbox"))
-    });
-    let setup_ready = user_home_dir()
+    let env_inbox = non_empty_env_path("EMB_INBOX_DIR");
+    let env_vault = non_empty_env_path("EMB_VAULT_DIR");
+    let home_dir = user_home_dir();
+    let inbox_dir = resolve_effective_inbox_dir(
+        home_dir.as_deref(),
+        &app_root,
+        env_inbox.as_deref(),
+        env_vault.as_deref(),
+    );
+    let setup_ready = home_dir
+        .as_ref()
         .zip(inbox_dir.as_ref())
-        .map(|(home, inbox)| is_first_run_setup_complete(&home, &app_root, inbox))
+        .map(|(home, inbox)| is_first_run_setup_complete(home, &app_root, inbox))
         .unwrap_or(false);
     let data_dir = webview_data_dir()
         .map(|p| p.display().to_string())
@@ -426,10 +621,16 @@ fn run_help() -> ExitCode {
 fn run_gui() -> Result<(), String> {
     let app_root = resolve_app_root()?;
     let node = resolve_node_bin(&app_root)?;
-    ensure_first_run_setup(&node, &app_root);
-    let backend = BackendProcess::spawn(&node, &app_root)?;
 
-    let event_loop = EventLoop::new();
+    let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
+    let backend = BackendProcess::spawn(&node, &app_root, Some(event_loop.create_proxy()))?;
+
+    let setup_node = node.clone();
+    let setup_root = app_root.clone();
+    thread::spawn(move || {
+        ensure_first_run_setup(&setup_node, &setup_root);
+    });
+
     let window = WindowBuilder::new()
         .with_title(APP_TITLE)
         .with_inner_size(LogicalSize::new(1340.0, 860.0))
@@ -441,9 +642,12 @@ fn run_gui() -> Result<(), String> {
     #[cfg(windows)]
     win::apply_embedded_window_icon(&window);
 
+    let allowed_origin = backend.url.clone();
     let mut web_context = WebContext::new(webview_data_dir());
     let _webview = WebViewBuilder::with_web_context(&mut web_context)
         .with_url(&backend.url)
+        .with_navigation_handler(move |url| is_allowed_webview_url(&url, &allowed_origin))
+        .with_new_window_req_handler(|_| false)
         .build(&window)
         .map_err(|e| {
             format!(
@@ -463,6 +667,20 @@ fn run_gui() -> Result<(), String> {
                 webview.take();
                 if let Some(mut b) = backend.take() {
                     b.shutdown();
+                }
+                *control_flow = ControlFlow::Exit;
+            }
+            Event::UserEvent(UserEvent::BackendExited) => {
+                if let Some(mut b) = backend.take() {
+                    let tail = b.stderr_tail_text();
+                    webview.take();
+                    b.shutdown();
+                    let msg = if tail.trim().is_empty() {
+                        "后端面板服务意外退出，请重新启动应用。".to_string()
+                    } else {
+                        format!("后端面板服务意外退出。\n\n错误输出：\n{tail}")
+                    };
+                    show_error_dialog("Embedded Vault 异常退出", &msg);
                 }
                 *control_flow = ControlFlow::Exit;
             }
@@ -515,7 +733,7 @@ mod win {
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
         SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK,
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -533,7 +751,8 @@ mod win {
                     return None;
                 }
                 let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = zeroed();
-                info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                info.BasicLimitInformation.LimitFlags =
+                    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK;
                 let configured = SetInformationJobObject(
                     job,
                     JobObjectExtendedLimitInformation,
@@ -653,27 +872,116 @@ mod tests {
         fs::create_dir_all(&inbox).unwrap();
         assert!(!is_first_run_setup_complete(&base, &app_root, &inbox));
 
-        let skill = base
+        let claude_skill = base
             .join(".claude")
             .join("skills")
             .join("embedded-vault-clean")
             .join("SKILL.md");
-        fs::create_dir_all(skill.parent().unwrap()).unwrap();
-        fs::write(&skill, "# stale skill pointing elsewhere").unwrap();
+        let codex_skill = base
+            .join(".codex")
+            .join("skills")
+            .join("embedded-vault-clean")
+            .join("SKILL.md");
+        fs::create_dir_all(claude_skill.parent().unwrap()).unwrap();
+        fs::create_dir_all(codex_skill.parent().unwrap()).unwrap();
+
+        let valid_content = format!(
+            "cli: {}\ninbox: {}",
+            app_root.cli_js.display(),
+            inbox.display()
+        );
+        fs::write(&claude_skill, "# stale skill pointing elsewhere").unwrap();
         assert!(!is_first_run_setup_complete(&base, &app_root, &inbox));
 
-        fs::write(
-            &skill,
-            format!(
-                "cli: {}\ninbox: {}",
-                app_root.cli_js.display(),
-                inbox.display()
-            ),
-        )
-        .unwrap();
+        fs::write(&claude_skill, &valid_content).unwrap();
+        assert!(!is_first_run_setup_complete(&base, &app_root, &inbox));
+
+        fs::write(&codex_skill, "# stale codex skill").unwrap();
+        assert!(!is_first_run_setup_complete(&base, &app_root, &inbox));
+
+        fs::write(&codex_skill, &valid_content).unwrap();
         assert!(is_first_run_setup_complete(&base, &app_root, &inbox));
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn validates_allowed_webview_urls_strictly() {
+        let origin = "http://127.0.0.1:4173";
+        assert!(is_allowed_webview_url("http://127.0.0.1:4173", origin));
+        assert!(is_allowed_webview_url("http://127.0.0.1:4173/", origin));
+        assert!(is_allowed_webview_url("http://127.0.0.1:4173/index.html?v=1", origin));
+        assert!(is_allowed_webview_url("http://127.0.0.1:4173#section", origin));
+        assert!(is_allowed_webview_url(
+            "blob:http://127.0.0.1:4173/550e8400-e29b-41d4-a716-446655440000",
+            origin
+        ));
+
+        assert!(!is_allowed_webview_url("blob:http://127.0.0.1:4173", origin));
+        assert!(!is_allowed_webview_url("blob:https://evil.example.com/abc", origin));
+        assert!(!is_allowed_webview_url("http://127.0.0.1:41730/", origin));
+        assert!(!is_allowed_webview_url("http://127.0.0.1:4173.evil.com/", origin));
+        assert!(!is_allowed_webview_url("http://127.0.0.1:4173@evil.com/", origin));
+        assert!(!is_allowed_webview_url("https://example.com/", origin));
+        assert!(!is_allowed_webview_url("file:///C:/Windows/win.ini", origin));
+        assert!(!is_allowed_webview_url("javascript:alert(1)", origin));
+
+        let fake_root = AppRoot {
+            dir: PathBuf::from("C:\\fake-app"),
+            cli_js: PathBuf::from("C:\\fake-app\\dist\\cli.js"),
+        };
+        assert_eq!(
+            resolve_effective_inbox_dir(
+                Some(Path::new("C:\\Users\\demo")),
+                &fake_root,
+                None,
+                Some(Path::new("D:\\custom-vault")),
+            ),
+            Some(PathBuf::from("D:\\custom-vault\\inbox"))
+        );
+    }
+
+    #[test]
+    fn checks_directory_writability_with_probe_cleanup() {
+        let base = env::temp_dir().join(format!(
+            "emb-vault-write-probe-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let writable = base.join("inbox");
+
+        assert!(is_dir_writable(&writable));
+        assert!(writable.is_dir());
+        assert_eq!(fs::read_dir(&writable).unwrap().count(), 0);
+
+        let blocking_file = base.join("not-a-dir");
+        fs::write(&blocking_file, "file").unwrap();
+        assert!(!is_dir_writable(&blocking_file));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn chooses_preferred_port_and_formats_shutdown_request() {
+        let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
+        let occupied_port = occupied.local_addr().unwrap().port();
+        assert_eq!(choose_preferred_port(occupied_port), 0);
+        drop(occupied);
+        assert_eq!(choose_preferred_port(occupied_port), occupied_port);
+        assert_eq!(choose_preferred_port(0), 0);
+
+        let token_a = generate_shutdown_token();
+        let token_b = generate_shutdown_token();
+        assert_eq!(token_a.len(), 48);
+        assert!(token_a.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(token_a, token_b);
+
+        let req = format_shutdown_request(4173, &token_a);
+        assert!(req.starts_with("POST /api/internal/shutdown HTTP/1.1\r\n"));
+        assert!(req.contains("Host: 127.0.0.1:4173\r\n"));
+        assert!(req.contains(&format!("X-Shutdown-Token: {token_a}\r\n")));
+        assert!(req.contains("Content-Length: 0\r\n"));
+        assert!(req.ends_with("\r\n\r\n"));
     }
 
     #[test]

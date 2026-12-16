@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { z } from "zod";
@@ -16,7 +17,7 @@ import {
 } from "../domain/types.js";
 import { PackIndexResult, sha256File, VaultIndexer } from "../indexers/indexer.js";
 import { isJunkArchivePath, validateArchiveEntryPath } from "../ingest/archive.js";
-import { classifyFile } from "../ingest/classifier.js";
+import { classifyBatch } from "../ingest/classifier.js";
 import { VaultDb } from "../storage/db.js";
 import { ConfirmedValues, ConfirmedValuesSchema, fileKey, updateConfirmed } from "../vault/confirmed.js";
 import { resolveSafePath, VaultManager } from "../vault/layout.js";
@@ -111,13 +112,44 @@ function stripCategoryPrefix(relPath: string, category: AssetCategory): string {
   return clean;
 }
 
+const MAX_CLEAN_NOTE_BYTES = 1024 * 1024;
+const SAFE_CLEAN_NOTE_EXTENSIONS: ReadonlySet<string> = new Set([
+  ".md",
+  ".markdown",
+  ".txt",
+]);
+
 function normalizeCleanNoteSubPath(relPath: string): string {
   const sub = stripCategoryPrefix(relPath, "note");
   if (!sub) {
     throw new Error(`Invalid empty note path "${relPath}"`);
   }
   const ext = path.posix.extname(sub).toLowerCase();
-  return ext ? sub : `${sub}.md`;
+  const normalized = ext ? sub : `${sub}.md`;
+  const finalExt = path.posix.extname(normalized).toLowerCase();
+  if (!SAFE_CLEAN_NOTE_EXTENSIONS.has(finalExt)) {
+    throw new Error(
+      `Unsupported clean note extension "${finalExt || "(none)"}". Allowed: ${Array.from(SAFE_CLEAN_NOTE_EXTENSIONS).join(", ")}`,
+    );
+  }
+  return normalized;
+}
+
+function writeFileAtomicSync(targetPath: string, content: string): void {
+  const dir = path.dirname(targetPath);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmpPath = path.join(
+    dir,
+    `.${path.basename(targetPath)}.tmp.${process.pid}.${crypto.randomUUID()}`,
+  );
+  try {
+    fs.writeFileSync(tmpPath, content, "utf8");
+    fs.renameSync(tmpPath, targetPath);
+  } finally {
+    if (fs.existsSync(tmpPath)) {
+      fs.rmSync(tmpPath, { force: true });
+    }
+  }
 }
 
 function hasConfirmedValues(values?: ConfirmedValues): values is ConfirmedValues {
@@ -209,7 +241,7 @@ function collectCopyEntries(
     : path.basename(sourceAbs);
   const realRoot = fs.realpathSync(sourceAbs);
   const stack: string[] = [sourceAbs];
-  const entries: Array<{ srcAbs: string; subRel: string }> = [];
+  const rawCollected: Array<{ srcAbs: string; rel: string; subRel: string }> = [];
 
   while (stack.length > 0) {
     const current = stack.pop();
@@ -237,17 +269,23 @@ function collectCopyEntries(
         }
         stack.push(full);
       } else if (dirent.isFile()) {
-        if (category === "sdk" || category === "example") {
-          const cls = classifyFile(rel);
-          if (cls.category === "ignore") continue;
-        }
         const subRel = baseTarget ? `${baseTarget}/${rel}` : rel;
-        entries.push({ srcAbs: full, subRel });
+        rawCollected.push({ srcAbs: full, rel, subRel });
       }
     }
   }
 
-  return entries;
+  if (category === "sdk" || category === "example") {
+    const classifyKey = (rel: string): string => (category === "example" ? `examples/${rel}` : rel);
+    const classifications = classifyBatch(
+      rawCollected.map((item) => ({ relPath: classifyKey(item.rel) })),
+    );
+    return rawCollected
+      .filter((item) => classifications.get(classifyKey(item.rel))?.category !== "ignore")
+      .map(({ srcAbs, subRel }) => ({ srcAbs, subRel }));
+  }
+
+  return rawCollected.map(({ srcAbs, subRel }) => ({ srcAbs, subRel }));
 }
 
 export function copyAssetIntoPack(
@@ -267,15 +305,21 @@ export function copyAssetIntoPack(
   warnings: string[];
   pdfSubtypeOverrides: Record<string, PdfSubtype>;
   confirmedEntries: Array<{ relPath: string; sha256: string; values: ConfirmedValues }>;
+  clearedMetadataPaths: string[];
   indexResult?: PackIndexResult;
 } {
+  const validKind = PackKindSchema.parse(opts.kind);
+  const validSlug = PackSlugSchema.parse(opts.slug);
+  if (!vault.getPackEntry(vault.readManifest(), validKind, validSlug)) {
+    throw new Error(`Pack "${makePackId(validKind, validSlug)}" not found in vault manifest`);
+  }
+
   const warnings: string[] = [];
   const sourceAbs = path.isAbsolute(opts.entry.source)
     ? path.resolve(opts.entry.source)
     : path.resolve(opts.baseDir ?? process.cwd(), opts.entry.source);
-  const packRoot = vault.packRootDir(opts.kind, opts.slug);
-  const catDir = vault.categoryDir(opts.kind, opts.slug, opts.entry.category);
-  fs.mkdirSync(catDir, { recursive: true });
+  const packRoot = vault.packRootDir(validKind, validSlug);
+  const catDir = vault.categoryDir(validKind, validSlug, opts.entry.category);
 
   const copyItems = collectCopyEntries(
     sourceAbs,
@@ -283,13 +327,16 @@ export function copyAssetIntoPack(
     opts.entry.targetRel,
     warnings,
   );
+  fs.mkdirSync(catDir, { recursive: true });
 
   let copied = 0;
   let skipped = 0;
   let conflicted = 0;
   const pdfSubtypeOverrides: Record<string, PdfSubtype> = {};
   const confirmedEntries: Array<{ relPath: string; sha256: string; values: ConfirmedValues }> = [];
+  const clearedMetadataPaths: string[] = [];
   const replace = opts.entry.replace === true;
+  const hasNewMetadata = hasConfirmedValues(opts.entry.metadata);
 
   for (const item of copyItems) {
     const destAbs = resolveSafePath(catDir, item.subRel);
@@ -309,10 +356,13 @@ export function copyAssetIntoPack(
       } else if (replace) {
         fs.copyFileSync(item.srcAbs, destAbs);
         copied += 1;
+        if (!hasNewMetadata) {
+          clearedMetadataPaths.push(relPath);
+        }
       } else {
         conflicted += 1;
         warnings.push(
-          `Skipped conflicting file "${relPath}" in ${makePackId(opts.kind, opts.slug)} (pass replace=true to overwrite).`,
+          `Skipped conflicting file "${relPath}" in ${makePackId(validKind, validSlug)} (pass replace=true to overwrite).`,
         );
         continue;
       }
@@ -325,7 +375,7 @@ export function copyAssetIntoPack(
     if (opts.entry.category === "pdf" && opts.entry.pdfSubtype) {
       pdfSubtypeOverrides[relPath] = opts.entry.pdfSubtype;
     }
-    if (hasConfirmedValues(opts.entry.metadata)) {
+    if (hasNewMetadata && opts.entry.metadata) {
       confirmedEntries.push({
         relPath,
         sha256: srcHash,
@@ -342,6 +392,7 @@ export function copyAssetIntoPack(
       warnings,
       pdfSubtypeOverrides,
       confirmedEntries,
+      clearedMetadataPaths,
     };
   }
 
@@ -349,13 +400,16 @@ export function copyAssetIntoPack(
   const indexResult = updateConfirmed(
     [packRoot],
     (files) => {
+      for (const rel of clearedMetadataPaths) {
+        files.delete(fileKey(rel));
+      }
       for (const c of confirmedEntries) {
         files.set(fileKey(c.relPath), { path: c.relPath, sha256: c.sha256, values: c.values });
       }
     },
     () =>
-      indexer.indexPack(opts.kind, opts.slug, {
-        force: Object.keys(pdfSubtypeOverrides).length > 0,
+      indexer.indexPack(validKind, validSlug, {
+        force: false,
         ...(Object.keys(pdfSubtypeOverrides).length > 0 ? { pdfSubtypeOverrides } : {}),
       }),
   );
@@ -367,6 +421,7 @@ export function copyAssetIntoPack(
     warnings,
     pdfSubtypeOverrides,
     confirmedEntries,
+    clearedMetadataPaths,
     indexResult,
   };
 }
@@ -421,6 +476,10 @@ function archiveInboxEntries(
   if (opts.archiveAll) {
     for (const entry of fs.readdirSync(inboxDir, { withFileTypes: true })) {
       if (entry.name === "_done") continue;
+      if (entry.isSymbolicLink()) {
+        warnings.push(`Skipped archiving symlink in inbox: "${path.join(inboxDir, entry.name)}"`);
+        continue;
+      }
       candidates.add(path.join(inboxDir, entry.name));
     }
   }
@@ -429,8 +488,13 @@ function archiveInboxEntries(
     const resolved = path.isAbsolute(rawSrc)
       ? path.resolve(rawSrc)
       : path.resolve(opts.baseDir, rawSrc);
-    if (!fs.existsSync(resolved)) {
+    const lstat = fs.lstatSync(resolved, { throwIfNoEntry: false });
+    if (!lstat) {
       warnings.push(`Skipped archiving missing path: "${resolved}"`);
+      continue;
+    }
+    if (lstat.isSymbolicLink()) {
+      warnings.push(`Skipped archiving symlink: "${resolved}"`);
       continue;
     }
     const realSrc = fs.realpathSync(resolved);
@@ -446,7 +510,8 @@ function archiveInboxEntries(
 
   const archived: Array<{ from: string; to: string }> = [];
   for (const srcAbs of Array.from(candidates).sort()) {
-    if (!fs.existsSync(srcAbs)) continue;
+    const lstat = fs.lstatSync(srcAbs, { throwIfNoEntry: false });
+    if (!lstat || lstat.isSymbolicLink()) continue;
     const destAbs = pickUniqueArchiveDest(targetDir, path.basename(srcAbs));
     moveEntrySafe(srcAbs, destAbs);
     archived.push({ from: srcAbs, to: destAbs });
@@ -485,15 +550,47 @@ export function executeCleanIngestPlan(
     for (const note of packPlan.notes) {
       const subRel = normalizeCleanNoteSubPath(note.relPath);
       const destAbs = resolveSafePath(notesDir, subRel);
+      const existingDest = fs.lstatSync(destAbs, { throwIfNoEntry: false });
+      if (existingDest) {
+        if (existingDest.isSymbolicLink()) {
+          throw new Error(`Symlink traversal rejected: "${subRel}" is a symbolic link`);
+        }
+        if (!existingDest.isFile()) {
+          throw new Error(`Invalid note path "${subRel}": target exists and is not a regular file`);
+        }
+      }
       let content = note.content;
       if (content === undefined && note.sourceFile) {
         const srcAbs = path.isAbsolute(note.sourceFile)
           ? path.resolve(note.sourceFile)
           : path.resolve(baseDir, note.sourceFile);
+        const srcStat = fs.lstatSync(srcAbs, { throwIfNoEntry: false });
+        if (!srcStat) {
+          throw new Error(`Note sourceFile not found: "${srcAbs}"`);
+        }
+        if (srcStat.isSymbolicLink()) {
+          throw new Error(`Refusing to read symlink note sourceFile: "${srcAbs}"`);
+        }
+        if (!srcStat.isFile()) {
+          throw new Error(`Note sourceFile is not a regular file: "${srcAbs}"`);
+        }
+        if (srcStat.size > MAX_CLEAN_NOTE_BYTES) {
+          throw new Error(
+            `Note "${subRel}" exceeds maximum allowed limit of ${MAX_CLEAN_NOTE_BYTES} bytes`,
+          );
+        }
         content = fs.readFileSync(srcAbs, "utf8");
       }
+      const finalContent = content ?? "";
+      const sizeBytes = Buffer.byteLength(finalContent, "utf8");
+      if (sizeBytes > MAX_CLEAN_NOTE_BYTES) {
+        throw new Error(
+          `Note "${subRel}" (${sizeBytes} bytes) exceeds maximum allowed limit of ${MAX_CLEAN_NOTE_BYTES} bytes`,
+        );
+      }
       fs.mkdirSync(path.dirname(destAbs), { recursive: true });
-      fs.writeFileSync(destAbs, content ?? "", "utf8");
+      resolveSafePath(notesDir, subRel);
+      writeFileAtomicSync(destAbs, finalContent);
       notesWritten += 1;
     }
 
@@ -501,7 +598,10 @@ export function executeCleanIngestPlan(
     let filesSkipped = 0;
     let filesConflicted = 0;
     const pdfSubtypeOverrides: Record<string, PdfSubtype> = {};
-    const confirmedEntries: Array<{ relPath: string; sha256: string; values: ConfirmedValues }> = [];
+    const metadataOps: Array<{
+      relPath: string;
+      record?: { path: string; sha256: string; values: ConfirmedValues };
+    }> = [];
 
     for (const fileEntry of packPlan.files) {
       const copyRes = copyAssetIntoPack(vault, db, {
@@ -516,19 +616,31 @@ export function executeCleanIngestPlan(
       filesConflicted += copyRes.conflicted;
       warnings.push(...copyRes.warnings);
       Object.assign(pdfSubtypeOverrides, copyRes.pdfSubtypeOverrides);
-      confirmedEntries.push(...copyRes.confirmedEntries);
+      for (const rel of copyRes.clearedMetadataPaths) {
+        metadataOps.push({ relPath: rel });
+      }
+      for (const c of copyRes.confirmedEntries) {
+        metadataOps.push({
+          relPath: c.relPath,
+          record: { path: c.relPath, sha256: c.sha256, values: c.values },
+        });
+      }
     }
 
     const indexResult = updateConfirmed(
       [packRoot],
       (files) => {
-        for (const c of confirmedEntries) {
-          files.set(fileKey(c.relPath), { path: c.relPath, sha256: c.sha256, values: c.values });
+        for (const op of metadataOps) {
+          if (op.record) {
+            files.set(fileKey(op.relPath), op.record);
+          } else {
+            files.delete(fileKey(op.relPath));
+          }
         }
       },
       () =>
         indexer.indexPack(packPlan.kind, packPlan.slug, {
-          force: Object.keys(pdfSubtypeOverrides).length > 0,
+          force: false,
           ...(Object.keys(pdfSubtypeOverrides).length > 0 ? { pdfSubtypeOverrides } : {}),
         }),
     );
@@ -582,8 +694,9 @@ export function executeCleanIngestPlan(
     }
 
     let syncedWorkspace: string | undefined;
-    if (projPlan.syncWorkspace && projPlan.workspacePath) {
-      const synced = vault.syncWorkspaceConfig(projPlan.slug, projPlan.workspacePath);
+    const effectiveWorkspace = projPlan.workspacePath ?? existing?.workspacePath;
+    if (projPlan.syncWorkspace && effectiveWorkspace) {
+      const synced = vault.syncWorkspaceConfig(projPlan.slug, effectiveWorkspace);
       syncedWorkspace = synced.workspacePath;
     }
 
@@ -595,15 +708,25 @@ export function executeCleanIngestPlan(
     });
   }
 
-  const archived = archiveInboxEntries(
-    vault.inboxDir,
-    {
-      archiveAll: opts?.archiveInbox === true || plan.archiveInbox === true,
-      sources: plan.archiveSources,
-      baseDir,
-    },
-    warnings,
-  );
+  const totalConflicted = packReports.reduce((sum, p) => sum + p.filesConflicted, 0);
+  const archiveAll = opts?.archiveInbox === true || plan.archiveInbox === true;
+  const wantsArchive = archiveAll || (plan.archiveSources !== undefined && plan.archiveSources.length > 0);
+  let archived: Array<{ from: string; to: string }> = [];
+  if (wantsArchive && totalConflicted > 0) {
+    warnings.push(
+      `Skipped archiving inbox entries because ${totalConflicted} file(s) had conflicts (resolve conflicts or set replace=true first).`,
+    );
+  } else {
+    archived = archiveInboxEntries(
+      vault.inboxDir,
+      {
+        archiveAll,
+        sources: plan.archiveSources,
+        baseDir,
+      },
+      warnings,
+    );
+  }
 
   return {
     packs: packReports,

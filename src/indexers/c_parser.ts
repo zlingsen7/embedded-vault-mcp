@@ -70,12 +70,31 @@ function cleanDoxygenBlock(raw: string): string | null {
   return nonEmpty.join(" ").replace(/\s+/g, " ").trim();
 }
 
-function stripCommentsAndNormalize(code: string): string {
+function stripComments(code: string): string {
   let out = "";
   let i = 0;
   while (i < code.length) {
     const ch = code[i];
     const next = code[i + 1];
+    if (ch === '"' || ch === "'") {
+      const quote = ch;
+      out += ch;
+      i += 1;
+      while (i < code.length) {
+        const c = code[i]!;
+        if (c === "\\" && i + 1 < code.length) {
+          out += c + code[i + 1]!;
+          i += 2;
+          continue;
+        }
+        out += c;
+        i += 1;
+        if (c === quote) {
+          break;
+        }
+      }
+      continue;
+    }
     if (ch === "/" && next === "*") {
       const end = code.indexOf("*/", i + 2);
       out += " ";
@@ -91,7 +110,11 @@ function stripCommentsAndNormalize(code: string): string {
     out += ch;
     i += 1;
   }
-  return out.replace(/\s+/g, " ").trim();
+  return out;
+}
+
+function stripCommentsAndNormalize(code: string): string {
+  return stripComments(code).replace(/\s+/g, " ").trim();
 }
 
 function stripAttributes(text: string): string {
@@ -207,7 +230,7 @@ function parseTypeDeclaration(cleanStmt: string): Pick<SymbolInput, "name" | "ki
     }
 
     let name: string | null = null;
-    if (afterBrace) {
+    if (isTypedef && afterBrace) {
       const aliasParts = afterBrace.split(",").map((p) => p.trim());
       const firstAlias = aliasParts[0]?.match(/([A-Za-z_][A-Za-z0-9_]*)(?:\s*\[[^\]]*\])*\s*$/);
       if (firstAlias?.[1]) {
@@ -226,7 +249,8 @@ function parseTypeDeclaration(cleanStmt: string): Pick<SymbolInput, "name" | "ki
     }
 
     const sigPrefix = beforeBrace.replace(/\s+/g, " ").trim();
-    const signature = afterBrace ? `${sigPrefix} { ... } ${afterBrace}` : `${sigPrefix} { ... }`;
+    const signature =
+      isTypedef && afterBrace ? `${sigPrefix} { ... } ${afterBrace}` : `${sigPrefix} { ... }`;
     return {
       name,
       kind,
@@ -413,11 +437,7 @@ export function parseCSymbols(content: string, relPath: string, refs?: CodeRef[]
         flushSingleLineDocs();
 
         const rawDirective = src.slice(directiveStart, cursor);
-        const logicalDirective = rawDirective
-          .replace(/\\\n/g, " ")
-          .replace(/\/\*[\s\S]*?\*\//g, " ")
-          .replace(/\/\/.*$/gm, "")
-          .trim();
+        const logicalDirective = stripComments(rawDirective.replace(/\\\n/g, " ")).trim();
 
         const ifndefMatch = logicalDirective.match(/^#\s*ifndef\s+([A-Za-z_][A-Za-z0-9_]*)\b/);
         if (ifndefMatch?.[1]) {

@@ -197,7 +197,9 @@ async function extractZipSafe(
   const warnings: string[] = [];
   const symlinkEntries = new Map<string, string>();
   const cleanPathsByRaw = new Map<string, string>();
+  const seenCleanPaths = new Set<string>();
   const maxRawEntries = Math.max(limits.maxFiles * 10, 50_000);
+  const MAX_SYMLINK_TARGET_BYTES = 4096;
 
   const unzipped = unzipSync(u8, {
     filter(info) {
@@ -219,19 +221,23 @@ async function extractZipSafe(
         return false;
       }
 
-      if (isZipSymlink(info)) {
-        if (Math.max(info.originalSize, info.size) > limits.maxFileBytes) {
-          throw new Error(
-            `Archive symlink "${cleanRel}" exceeds maxFileBytes limit (${limits.maxFileBytes})`,
-          );
-        }
-        symlinkEntries.set(info.name, cleanRel);
-        return true;
-      }
-
       fileCount += 1;
       if (fileCount > limits.maxFiles) {
         throw new Error(`Archive exceeds maxFiles limit (${limits.maxFiles})`);
+      }
+
+      if (isZipSymlink(info)) {
+        if (Math.max(info.originalSize, info.size) > Math.min(limits.maxFileBytes, MAX_SYMLINK_TARGET_BYTES)) {
+          throw new Error(
+            `Archive symlink "${cleanRel}" exceeds safe symlink size limit`,
+          );
+        }
+        declaredTotalBytes += Math.max(info.originalSize, info.size);
+        if (declaredTotalBytes > limits.maxTotalBytes) {
+          throw new Error(`Archive exceeds maxTotalBytes limit (${limits.maxTotalBytes})`);
+        }
+        symlinkEntries.set(info.name, cleanRel);
+        return true;
       }
 
       const declaredMax = Math.max(info.originalSize, info.size);
@@ -241,14 +247,16 @@ async function extractZipSafe(
         );
       }
 
-      declaredTotalBytes += info.originalSize;
+      declaredTotalBytes += Math.max(info.originalSize, info.size);
       if (declaredTotalBytes > limits.maxTotalBytes) {
         throw new Error(`Archive exceeds maxTotalBytes limit (${limits.maxTotalBytes})`);
       }
 
-      if (cleanPathsByRaw.has(info.name)) {
+      const dedupKey = cleanRel.toLowerCase();
+      if (seenCleanPaths.has(dedupKey)) {
         throw new Error(`Invalid archive: duplicate file entry "${cleanRel}"`);
       }
+      seenCleanPaths.add(dedupKey);
       cleanPathsByRaw.set(info.name, cleanRel);
       return true;
     },
@@ -341,6 +349,7 @@ async function extractTarSafe(
       }
     };
 
+    let sourceReadStream: fs.ReadStream | null = null;
     const fail = (err: unknown): void => {
       if (settled) {
         return;
@@ -348,6 +357,9 @@ async function extractTarSafe(
       settled = true;
       cleanupPartialOnError();
       const error = err instanceof Error ? err : new Error(String(err));
+      if (sourceReadStream) {
+        sourceReadStream.destroy();
+      }
       parser.abort(error);
       reject(error);
     };
@@ -542,9 +554,9 @@ async function extractTarSafe(
     });
 
     if (typeof source === "string") {
-      const readStream = fs.createReadStream(source);
-      readStream.on("error", fail);
-      readStream.pipe(parser);
+      sourceReadStream = fs.createReadStream(source);
+      sourceReadStream.on("error", fail);
+      sourceReadStream.pipe(parser);
     } else {
       try {
         parser.end(source);

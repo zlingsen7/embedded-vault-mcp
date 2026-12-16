@@ -39,6 +39,7 @@ const SOURCE_CHAR_BUDGET = 6800;
 const CODE_SEARCH_CHAR_BUDGET = 4000;
 const NOTES_CHAR_BUDGET = 4800;
 const MAX_CODE_SEARCH_FILE_BYTES = 2 * 1024 * 1024;
+const MAX_CODE_REGEX_LENGTH = 500;
 
 export interface QueryScopeOverride {
   project?: string;
@@ -246,16 +247,115 @@ function skipRegexEscape(pattern: string, slashIdx: number): number {
   return nextIdx + 1;
 }
 
+function readRepeatingQuantifier(pattern: string, idx: number): number {
+  const ch = pattern[idx];
+  if (ch === "+" || ch === "*") {
+    return pattern[idx + 1] === "?" ? 2 : 1;
+  }
+  if (ch === "{") {
+    const match = pattern.slice(idx).match(QUANTIFIER_BRACE_RE);
+    if (match && match[1] !== undefined) {
+      const min = Number.parseInt(match[1], 10);
+      const hasComma = match[0].includes(",");
+      const max = match[2] ? Number.parseInt(match[2], 10) : Number.POSITIVE_INFINITY;
+      if (min > 1 || (hasComma && max > 1)) {
+        const len = match[0].length;
+        return pattern[idx + len] === "?" ? len + 1 : len;
+      }
+    }
+  }
+  return 0;
+}
+
+function hasNestedQuantifier(pattern: string): boolean {
+  const stack: boolean[] = [false];
+  let inCharClass = false;
+  for (let i = 0; i < pattern.length; ) {
+    const ch = pattern[i]!;
+    if (ch === "\\") {
+      i = skipRegexEscape(pattern, i);
+      continue;
+    }
+    if (inCharClass) {
+      if (ch === "]") inCharClass = false;
+      i += 1;
+      continue;
+    }
+    if (ch === "[") {
+      inCharClass = true;
+      i += 1;
+      continue;
+    }
+    if (ch === "(") {
+      stack.push(false);
+      i += 1;
+      continue;
+    }
+    if (ch === ")") {
+      const innerHadQuant = stack.length > 1 ? stack.pop()! : false;
+      i += 1;
+      const q = readRepeatingQuantifier(pattern, i);
+      if (q > 0) {
+        if (innerHadQuant) return true;
+        stack[stack.length - 1] = true;
+        i += q;
+      } else if (innerHadQuant) {
+        stack[stack.length - 1] = true;
+      }
+      continue;
+    }
+    const q = readRepeatingQuantifier(pattern, i);
+    if (q > 0) {
+      stack[stack.length - 1] = true;
+      i += q;
+      continue;
+    }
+    i += 1;
+  }
+  return false;
+}
+
+function* mergeSortedAssets(
+  first: Iterable<AssetRecord>,
+  second: Iterable<AssetRecord>,
+): Generator<AssetRecord> {
+  const iterA = first[Symbol.iterator]();
+  const iterB = second[Symbol.iterator]();
+  let nextA = iterA.next();
+  let nextB = iterB.next();
+  while (!nextA.done && !nextB.done) {
+    const a = nextA.value;
+    const b = nextB.value;
+    if (a.packId < b.packId || (a.packId === b.packId && a.relPath <= b.relPath)) {
+      yield a;
+      nextA = iterA.next();
+    } else {
+      yield b;
+      nextB = iterB.next();
+    }
+  }
+  while (!nextA.done) {
+    yield nextA.value;
+    nextA = iterA.next();
+  }
+  while (!nextB.done) {
+    yield nextB.value;
+    nextB = iterB.next();
+  }
+}
+
 export function extractRequiredCodeTokens(pattern: string): string[] | null {
   if (!pattern) {
     return null;
   }
 
-  let isRegex = true;
-  try {
-    new RegExp(pattern, "i");
-  } catch {
-    isRegex = false;
+  let isRegex = pattern.length <= MAX_CODE_REGEX_LENGTH && !hasNestedQuantifier(pattern);
+  if (isRegex) {
+    try {
+      new RegExp(pattern, "i");
+    } catch {
+      isRegex = false;
+    }
   }
 
   if (!isRegex) {
@@ -387,7 +487,7 @@ export class QueryService {
   // Only verified short excerpts are retained. Authorization and the file digest are checked on every request.
   private readonly pageCache = new Map<string, { until: number; finding: PageFinding }>();
   private lastOverview?: { key: string; value: QueryResult };
-  private lastCodeSearch?: { key: string; ids: number[]; skipped: number };
+  private lastCodeSearch?: { key: string; ids: number[]; nonFtsPacks: PackId[]; skipped: number };
 
   constructor(
     private readonly vault: VaultManager,
@@ -584,9 +684,15 @@ export class QueryService {
     return result;
   }
 
-  private currentPdf(asset: AssetRecord, opts: FilteredScope, verifyContent: boolean): boolean {
+  private currentPdf(
+    asset: AssetRecord,
+    opts: FilteredScope,
+    verifyContent: boolean,
+    resolvedScope?: ResolvedScope,
+  ): boolean {
     try {
-      if (!this.resolveCallScope(opts).allowedPackIds.includes(asset.packId)) return false;
+      const scope = resolvedScope ?? this.resolveCallScope(opts);
+      if (!scope.allowedPackIds.includes(asset.packId)) return false;
       const current = this.db.getAssetByPath(asset.packId, asset.relPath);
       if (current?.category !== "pdf" || current.contentHash !== asset.contentHash ||
           current.absPath !== asset.absPath || current.origin !== asset.origin) return false;
@@ -606,8 +712,12 @@ export class QueryService {
         })) return false;
       }
       const stat = fs.lstatSync(file);
-      return stat.isFile() && stat.size === asset.sizeBytes && stat.mtimeMs === asset.mtimeMs &&
-        (!verifyContent || sha256File(file) === asset.contentHash);
+      if (!stat.isFile()) return false;
+      if (stat.size === asset.sizeBytes && Math.abs(stat.mtimeMs - asset.mtimeMs) < 1 && asset.contentHash) {
+        return true;
+      }
+      if (!verifyContent) return false;
+      return stat.size === asset.sizeBytes && sha256File(file) === asset.contentHash;
     } catch {
       return false;
     }
@@ -630,7 +740,7 @@ export class QueryService {
     const hints = manualHints(opts);
     const ranked = rankManuals(pdfs, labels, names, hints);
     const selected = ranked.slice(0, clampBounded(opts.limit, 3, 1, 5))
-      .filter(({ asset }) => this.currentPdf(asset, opts, true));
+      .filter(({ asset }) => this.currentPdf(asset, opts, true, scope));
     if (!selected.length) {
       return this.buildResult(ranked.length ? "手册已变化或不可读，请重新索引。" : "当前范围内没有匹配的 PDF 手册。",
         OVERVIEW_CHAR_BUDGET, scope, 0);
@@ -649,18 +759,24 @@ export class QueryService {
       if (saved?.verified) findings.set(asset, saved);
       else pending.push(asset);
     }
+    const stale = new Set<AssetRecord>();
     if (pending.length) {
       const session = typeof this.pdfSession === "function" ? this.pdfSession : this.pdfSession?.run;
       const fresh = await locatePages(pending, hints.terms,
-        asset => this.currentPdf(asset, opts, false), session, signal);
+        asset => {
+          const ok = this.currentPdf(asset, opts, false);
+          if (!ok) stale.add(asset);
+          return ok;
+        }, session, signal);
       for (const [i, asset] of pending.entries()) findings.set(asset, fresh[i]);
     }
     const lines = ["候选手册 · 仅引用已核实的 PDF 页序（从 1 开始），修订信息来自文件名。"];
     if (hints.terms.length) lines.push("建议检索词 " + hints.terms.join(" / "));
     const manuals: NonNullable<QueryResultMeta["manuals"]> = [];
+    const postScope = pending.length ? this.resolveCallScope(opts) : scope;
     for (const [i, { asset, reason, revision }] of selected.entries()) {
-      // A fully cached lookup is synchronous and has already hashed each selected file above.
-      if (pending.length && !this.currentPdf(asset, opts, true)) continue;
+      // A fully cached lookup is synchronous and has already verified each selected file above.
+      if (stale.has(asset) || (pending.length && !this.currentPdf(asset, opts, true, postScope))) continue;
       const finding = findings.get(asset);
       if (!finding) continue;
       const key = keys[i];
@@ -1110,8 +1226,33 @@ export class QueryService {
         `Cannot read binary PDF "${asset.packId}:${asset.relPath}" as source; pass "${asset.absPath}" to pdf-mcp.`,
       );
     }
-    if (!fs.statSync(asset.absPath, { throwIfNoEntry: false })?.isFile()) {
+    const MAX_READ_SOURCE_BYTES = 10 * 1024 * 1024;
+    let lstat: fs.Stats;
+    try {
+      lstat = fs.lstatSync(asset.absPath);
+    } catch {
       throw new Error(`Source file missing on disk for "${asset.packId}:${asset.relPath}"`);
+    }
+    if (lstat.isSymbolicLink()) {
+      throw new Error(`Symlink traversal rejected for "${asset.packId}:${asset.relPath}"`);
+    }
+    if (!lstat.isFile()) {
+      throw new Error(`Source file missing on disk for "${asset.packId}:${asset.relPath}"`);
+    }
+    if (lstat.size > MAX_READ_SOURCE_BYTES) {
+      throw new Error(
+        `Source file "${asset.packId}:${asset.relPath}" exceeds ${MAX_READ_SOURCE_BYTES} byte read limit (${lstat.size} bytes)`,
+      );
+    }
+    if (asset.origin === "vault") {
+      const parsedPack = parsePackId(asset.packId);
+      const packRoot = this.vault.packRootDir(parsedPack.kind, parsedPack.slug);
+      const realPackRoot = fs.realpathSync.native(packRoot);
+      const realFile = fs.realpathSync.native(asset.absPath);
+      const relCheck = path.relative(realPackRoot, realFile);
+      if (relCheck === ".." || relCheck.startsWith(`..${path.sep}`) || path.isAbsolute(relCheck)) {
+        throw new Error(`Path traversal rejected for "${asset.packId}:${asset.relPath}"`);
+      }
     }
 
     let startLine = opts.startLine ?? assetAndRange.startLine;
@@ -1210,6 +1351,13 @@ export class QueryService {
     const limit = clampBounded(opts.limit, 15, 1, 30);
     const targetPeripheral = opts.peripheral?.trim().toLowerCase() || undefined;
 
+    if (pattern.length > MAX_CODE_REGEX_LENGTH) {
+      throw new Error(`Search pattern exceeds maximum length of ${MAX_CODE_REGEX_LENGTH} characters.`);
+    }
+    if (hasNestedQuantifier(pattern)) {
+      throw new Error("Search pattern rejected: nested quantifiers are not allowed.");
+    }
+
     let regex: RegExp | null = null;
     try {
       regex = new RegExp(pattern, "i");
@@ -1227,12 +1375,12 @@ export class QueryService {
           ? ["example"]
           : ["sdk", "example"];
 
-    const loadScopedCodeAssets = (): AssetRecord[] =>
+    const loadScopedCodeAssets = (packIds: PackId[] = scope.allowedPackIds): AssetRecord[] =>
       codeScope === "all"
         ? this.db
-            .listAssets({ packIds: scope.allowedPackIds, metadata: opts?.metadata })
+            .listAssets({ packIds, metadata: opts?.metadata })
             .filter((asset) => asset.category === "sdk" || asset.category === "example")
-        : this.db.listAssets({ packIds: scope.allowedPackIds, metadata: opts?.metadata, category: codeScope });
+        : this.db.listAssets({ packIds, metadata: opts?.metadata, category: codeScope });
 
     const searchScope = { packIds: scope.allowedPackIds, metadata: opts?.metadata };
     const requiredTokens = extractRequiredCodeTokens(pattern);
@@ -1246,18 +1394,33 @@ export class QueryService {
         const packs = this.db.listPackIdsWithCodeAssetsMaxSize({
           packIds: scope.allowedPackIds, categories, maxSizeInclusive: MAX_CODE_SEARCH_FILE_BYTES,
         });
-        if (packs.every(pid => this.db.hasAnyCodeFts([pid]))) {
-          const ids = packs.length ? this.db.searchCodeCandidateAssetIds({ ...searchScope, categories, ftsQuery }) : [];
+        const ftsPacks: PackId[] = [];
+        const nonFtsPacks: PackId[] = [];
+        for (const pid of packs) {
+          if (this.db.hasAnyCodeFts([pid])) ftsPacks.push(pid as PackId);
+          else nonFtsPacks.push(pid as PackId);
+        }
+        if (packs.length === 0 || ftsPacks.length > 0) {
+          const ids = ftsPacks.length
+            ? this.db.searchCodeCandidateAssetIds({ packIds: ftsPacks, metadata: opts?.metadata, categories, ftsQuery })
+            : [];
           const skipped = this.db.countLargeCodeAssets({
             ...searchScope, categories, minSizeExclusive: MAX_CODE_SEARCH_FILE_BYTES,
           });
-          candidates = { key, ids, skipped };
+          candidates = { key, ids, nonFtsPacks, skipped };
           // Cache only a bounded list of candidate IDs. Source text is always read from disk.
           if (ids.length <= 8192 && key.length <= 8192) this.lastCodeSearch = candidates;
         }
       }
     }
-    const assets = candidates ? this.db.codeCandidates(candidates.ids, searchScope) : loadScopedCodeAssets();
+    const assets: Iterable<AssetRecord> = candidates
+      ? candidates.nonFtsPacks.length > 0
+        ? mergeSortedAssets(
+            this.db.codeCandidates(candidates.ids, searchScope),
+            loadScopedCodeAssets(candidates.nonFtsPacks).filter((a) => a.sizeBytes <= MAX_CODE_SEARCH_FILE_BYTES),
+          )
+        : this.db.codeCandidates(candidates.ids, searchScope)
+      : loadScopedCodeAssets();
     let skippedLarge = candidates?.skipped ?? 0;
 
     interface CodeMatch {
@@ -1371,6 +1534,10 @@ export class QueryService {
 
   getBoardNotes(opts?: GetBoardNotesOptions): QueryResult {
     const scope = this.resolveCallScope(opts);
+    const hasPrivateScope = scope.allowedPackIds.some((id) => id.startsWith("project:"));
+    if (opts?.topic?.trim() || hasPrivateScope) {
+      return this.findBoardNotes(scope, opts);
+    }
     return this.db.queryCache.compute(
       ["notes", scope, opts],
       () => this.findBoardNotes(scope, opts),
@@ -1535,11 +1702,20 @@ export class QueryService {
     if (!trimmed || trimmed.includes("\0")) {
       throw new Error(`Invalid source ref "${rawRef}"`);
     }
+    if (trimmed.startsWith("/") || trimmed.startsWith("\\") || /^[a-zA-Z]:/.test(trimmed)) {
+      throw new Error(`Absolute paths are not allowed in source ref "${rawRef}"`);
+    }
 
     const firstColon = trimmed.indexOf(":");
     const secondColon = firstColon > 0 ? trimmed.indexOf(":", firstColon + 1) : -1;
 
-    const packId = secondColon > firstColon + 1 ? PackIdSchema.parse(trimmed.slice(0, secondColon)) : undefined;
+    const parsedPack = secondColon > firstColon + 1
+      ? PackIdSchema.safeParse(trimmed.slice(0, secondColon))
+      : null;
+    if (parsedPack && !parsedPack.success) {
+      throw new Error(`Invalid source ref "${rawRef}"`);
+    }
+    const packId = parsedPack?.success ? parsedPack.data : undefined;
     if (packId && !scope.allowedPackIds.includes(packId)) {
       throw new Error(`Access denied: pack "${packId}" is outside active scope (${scope.mode})`);
     }

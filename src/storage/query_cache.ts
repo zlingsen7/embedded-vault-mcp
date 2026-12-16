@@ -3,20 +3,34 @@ import { DatabaseSync, type StatementSync } from "node:sqlite";
 
 const digest = (text: string) => createHash("sha256").update(text).digest("hex");
 const ttlMs = 24 * 60 * 60 * 1000;
+const retryBackoffMs = 250;
+
+function isTransientBusyError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const e = err as { errcode?: unknown; errstr?: unknown; message?: unknown };
+  if (typeof e.errcode === "number") {
+    const primary = e.errcode & 0xff;
+    if (primary === 5 || primary === 6) return true;
+  }
+  const text = `${String(e.errstr ?? "")} ${String(e.message ?? "")}`;
+  return /SQLITE_BUSY|SQLITE_LOCKED|database is locked|database table is locked/i.test(text);
+}
 
 // Separate from vault.db so read-only queries never contend with an ongoing index transaction.
 export class QueryCache {
   private connection?: DatabaseSync;
   private statements?: { read: StatementSync; put: StatementSync; prune: StatementSync };
   private disabled = false;
+  private retryOpenAfter = 0;
   constructor(private readonly file: string, private readonly generation: () => string | undefined) {}
 
   private open() {
     if (this.disabled) return;
     if (this.statements) return this.statements;
+    if (this.retryOpenAfter > 0 && Date.now() < this.retryOpenAfter) return;
     try {
       const db = this.connection = new DatabaseSync(this.file);
-      db.exec(`PRAGMA busy_timeout=0;
+      db.exec(`PRAGMA busy_timeout=50;
         PRAGMA journal_mode=WAL;
         PRAGMA synchronous=NORMAL;
         CREATE TABLE IF NOT EXISTS hits (
@@ -30,10 +44,15 @@ export class QueryCache {
           SELECT rowid FROM hits ORDER BY created DESC, rowid DESC LIMIT -1 OFFSET 256
         )`),
       };
+      this.retryOpenAfter = 0;
       return this.statements;
-    } catch {
+    } catch (err) {
       this.close();
-      this.disabled = true;
+      if (isTransientBusyError(err)) {
+        this.retryOpenAfter = Date.now() + retryBackoffMs;
+      } else {
+        this.disabled = true;
+      }
     }
   }
 
@@ -65,15 +84,28 @@ export class QueryCache {
 
   write(key: string | undefined, result: unknown) {
     if (!key) return;
+    let startedTx = false;
     try {
       const value = JSON.stringify(result);
       if (Buffer.byteLength(value) > 65536) return;
       const statements = this.open();
-      if (!statements) return;
+      if (!statements || !this.connection) return;
       const now = Date.now();
+      this.connection.exec("BEGIN IMMEDIATE");
+      startedTx = true;
       statements.put.run(key, now, value, digest(key + value));
       statements.prune.run(now - ttlMs);
-    } catch { /* Optional cache. The primary index remains authoritative. */ }
+      this.connection.exec("COMMIT");
+      startedTx = false;
+    } catch {
+      if (startedTx) {
+        try {
+          this.connection?.exec("ROLLBACK");
+        } catch {
+          this.close();
+        }
+      }
+    }
   }
 
   compute<T>(parts: unknown[], load: () => T, useful: (value: T) => boolean): T {

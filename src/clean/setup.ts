@@ -13,11 +13,24 @@ export const RESOLVED_CLI_BIN = resolveCliBin(import.meta.url);
 export const RESOLVED_MCP_BIN = resolveMcpBin(import.meta.url);
 export const BUNDLED_CLEAN_SKILL_PATH = resolveCleanSkillPath(import.meta.url);
 
-function quoteCliArg(arg: string): string {
-  if (!/[\s"'$`\\]/.test(arg)) {
+function quoteCliArg(arg: string, platform: NodeJS.Platform = process.platform): string {
+  if (arg.length === 0) {
+    return '""';
+  }
+  if (!/[\s"'$`\\|&;<>()^%]/.test(arg)) {
     return arg;
   }
-  return `"${arg.replace(/"/g, '\\"')}"`;
+  if (platform !== "win32") {
+    return `'${arg.replace(/'/g, `'\\''`)}'`;
+  }
+  const escaped = arg
+    .replace(/(\\*)"/g, '$1$1\\"')
+    .replace(/(\\+)$/, "$1$1");
+  return `"${escaped}"`;
+}
+
+function replaceLiteral(input: string, search: string, replacement: string): string {
+  return input.split(search).join(replacement);
 }
 
 export interface ClientMcpConfigs {
@@ -39,20 +52,13 @@ export function buildAllMcpClientConfigs(
   const mcpBinPath = opts?.mcpBinPath ?? RESOLVED_MCP_BIN;
   const args = [mcpBinPath, "--vault", vaultDir, ...scopeArgs];
 
-  const windowsApp = process.platform === "win32" && !!process.versions.electron;
-  const linuxApp =
-    process.platform === "linux" && !!process.versions.electron && !process.env.APPIMAGE;
-  const bundledElectron = windowsApp || linuxApp;
-  const command = bundledElectron
-    ? process.execPath
-    : (opts?.nodeCommand ?? resolveNodeCommand(import.meta.url));
+  const command = opts?.nodeCommand ?? resolveNodeCommand(import.meta.url);
 
   const mcpConfigJson = JSON.stringify(
     {
       mcpServers: {
         [serverName]: {
           command,
-          ...(bundledElectron ? { env: { ELECTRON_RUN_AS_NODE: "1" } } : {}),
           args,
         },
       },
@@ -61,16 +67,15 @@ export function buildAllMcpClientConfigs(
     2,
   );
 
-  const quotedExec = [command, ...args].map(quoteCliArg).join(" ");
-  const cliCommand = windowsApp
-    ? `& { $old=$env:ELECTRON_RUN_AS_NODE; try { $env:ELECTRON_RUN_AS_NODE='1'; & ${[command, ...args].map((arg) => "'" + arg.replaceAll("'", "''") + "'").join(" ")} } finally { $env:ELECTRON_RUN_AS_NODE=$old } }`
-    : linuxApp
-      ? `ELECTRON_RUN_AS_NODE=1 ${quotedExec}`
+  const quotedServer = quoteCliArg(serverName);
+  const quotedExec = [command, ...args].map((arg) => quoteCliArg(arg)).join(" ");
+  const cliCommand =
+    process.platform === "win32" && /\s/.test(command)
+      ? `& ${quotedExec}`
       : quotedExec;
 
-  const envFlag = bundledElectron ? " -e ELECTRON_RUN_AS_NODE=1" : "";
-  const claudeCommand = `claude mcp add ${serverName}${envFlag} -- ${quotedExec}`;
-  const codexCommand = `codex mcp add ${serverName}${bundledElectron ? " --env ELECTRON_RUN_AS_NODE=1" : ""} -- ${quotedExec}`;
+  const claudeCommand = `claude mcp add ${quotedServer} -- ${quotedExec}`;
+  const codexCommand = `codex mcp add ${quotedServer} -- ${quotedExec}`;
 
   return {
     vaultDir,
@@ -106,12 +111,12 @@ function renderInstalledSkill(
   inboxDir: string,
 ): string {
   const nodeInvocation = quoteCliArg(nodeCommand);
-  return template
-    .replaceAll('node "{{CLI_BIN}}"', `${nodeInvocation} "${cliBinPath}"`)
-    .replaceAll("{{NODE_BIN}}", nodeCommand)
-    .replaceAll("{{CLI_BIN}}", cliBinPath)
-    .replaceAll("{{VAULT_DIR}}", vaultDir)
-    .replaceAll("{{INBOX_DIR}}", inboxDir);
+  let out = replaceLiteral(template, 'node "{{CLI_BIN}}"', `${nodeInvocation} "${cliBinPath}"`);
+  out = replaceLiteral(out, "{{NODE_BIN}}", nodeCommand);
+  out = replaceLiteral(out, "{{CLI_BIN}}", cliBinPath);
+  out = replaceLiteral(out, "{{VAULT_DIR}}", vaultDir);
+  out = replaceLiteral(out, "{{INBOX_DIR}}", inboxDir);
+  return out;
 }
 
 export function runVaultSetup(opts?: SetupOptions): SetupResult {

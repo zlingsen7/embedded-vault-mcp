@@ -219,6 +219,10 @@ describe("GitHub release updater", () => {
     const chunkA = Buffer.alloc(1024, 0x41);
     const chunkB = Buffer.alloc(1024, 0x42);
     const fullSize = chunkA.length + chunkB.length;
+    const expectedHash = crypto
+      .createHash("sha256")
+      .update(Buffer.concat([chunkA, chunkB]))
+      .digest("hex");
     const downloadDir = makeTempDir("updater-stream-dl-");
     const observedPercents: number[] = [];
 
@@ -247,9 +251,20 @@ describe("GitHub release updater", () => {
                     "https://github.com/zlingsen7/embedded-vault-mcp/releases/download/v0.3.0/Embedded-Vault-0.3.0-lite-win-x64-Setup.exe",
                   size: fullSize,
                 },
+                {
+                  name: "Embedded-Vault-0.3.0-lite-win-x64-SHA256SUMS.txt",
+                  browser_download_url:
+                    "https://github.com/zlingsen7/embedded-vault-mcp/releases/download/v0.3.0/Embedded-Vault-0.3.0-lite-win-x64-SHA256SUMS.txt",
+                },
               ],
             }),
             { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (url.endsWith("SHA256SUMS.txt")) {
+          return new Response(
+            `${expectedHash}  Embedded-Vault-0.3.0-lite-win-x64-Setup.exe\n`,
+            { status: 200 },
           );
         }
         const stream = new ReadableStream<Uint8Array>({

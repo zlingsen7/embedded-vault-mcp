@@ -6,5 +6,3 @@ dist/
 *.db-shm
 .embedded-vault-dev/
 release/
-desktop/node_modules/
-desktop/.stage-app/

@@ -144,13 +144,7 @@ function writeFileAtomicSync(targetPath: string, content: string): void {
 
 function assertPackInManifest(vault: VaultManager, kind: PackKind, slug: string): void {
   const manifest = vault.readManifest();
-  const found =
-    kind === "chip"
-      ? manifest.chips[slug]
-      : kind === "component"
-        ? manifest.components[slug]
-        : manifest.projects[slug];
-  if (!found) {
+  if (!vault.getPackEntry(manifest, kind, slug)) {
     throw new Error(`Pack "${makePackId(kind, slug)}" not found in vault manifest`);
   }
 }
@@ -209,8 +203,12 @@ export function writeVaultNote(opts: WriteVaultNoteOptions): WriteVaultNoteResul
   resolveSafePath(notesDir, subRel);
   writeFileAtomicSync(targetAbs, finalContent);
 
-  const indexResult = new VaultIndexer(opts.vault, opts.db).indexPack(validKind, validSlug);
   const packRelPath = `notes/${subRel}`;
+  const indexResult = new VaultIndexer(opts.vault, opts.db).indexSingleNote(
+    validKind,
+    validSlug,
+    packRelPath,
+  );
   const asset = opts.db.getAssetByPath(packId, packRelPath);
   const noteSections = asset ? opts.db.listNoteSectionsByAsset(asset.id) : [];
 

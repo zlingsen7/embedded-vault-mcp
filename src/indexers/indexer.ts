@@ -349,7 +349,7 @@ export class VaultIndexer {
         const ext = path.extname(candidate.absPath).toLowerCase();
 
         const pdfSubtype = candidate.category === "pdf"
-          ? pdfOverride ?? classifyPdfSubtype(path.basename(candidate.absPath))
+          ? pdfOverride ?? classifyPdfSubtype(candidate.relPath)
           : null;
         if (candidate.category === "example") exampleCategoryTouched = true;
 
@@ -415,7 +415,22 @@ export class VaultIndexer {
           if (opts?.importedPaths?.has(candidate.relPath)) {
             throw new Error(`Failed to index "${candidate.relPath}": ${msg}`, { cause: err });
           }
+          if (isCodeCategory) {
+            this.db.deleteCodeContentForAsset(asset.id);
+            this.db.replaceSymbolsForAsset(asset.id, packId, []);
+            this.db.replaceCodeRefs(asset.id, packId, []);
+          } else if (candidate.category === "svd") {
+            this.db.replaceRegistersForAsset(asset.id, packId, []);
+          } else if (candidate.category === "note") {
+            this.db.replaceNoteSectionsForAsset(asset.id, packId, []);
+          }
+          this.db.upsertAsset({
+            ...asset,
+            mtimeMs: -1,
+            contentHash: "",
+          });
           warnings.push(`Failed to index "${candidate.relPath}": ${msg}`);
+          continue;
         }
 
         indexedAssets += 1;
@@ -447,7 +462,8 @@ export class VaultIndexer {
         if (projectConfig) {
           for (const localExPath of projectConfig.localAssets.examples) {
             const resolved = path.resolve(localExPath);
-            if (fs.existsSync(resolved) && fs.statSync(resolved).isDirectory()) {
+            const stat = fs.lstatSync(resolved, { throwIfNoEntry: false });
+            if (stat && !stat.isSymbolicLink() && stat.isDirectory()) {
               exampleRoots.push(resolved);
             }
           }
@@ -485,6 +501,110 @@ export class VaultIndexer {
       examplesIndexed,
       noteSectionsIndexed,
       warnings,
+    };
+  }
+
+  indexSingleNote(kind: PackKind, slug: string, relPath: string): PackIndexResult {
+    const validKind = PackKindSchema.parse(kind);
+    const validSlug = PackSlugSchema.parse(slug);
+    const manifest = this.vault.readManifest();
+    if (!this.vault.getPackEntry(manifest, validKind, validSlug)) {
+      throw new Error(`Pack "${makePackId(validKind, validSlug)}" not found in vault manifest`);
+    }
+
+    const packId = makePackId(validKind, validSlug);
+    const normalized = toPosix(relPath).replace(/^\/+/, "");
+    const noteSubdir = `${CATEGORY_SUBDIRS.note}/`;
+    const subRel = normalized.startsWith(noteSubdir) ? normalized.slice(noteSubdir.length) : normalized;
+    if (!subRel) {
+      throw new Error(`Invalid empty note path "${relPath}"`);
+    }
+    const packRelPath = `${CATEGORY_SUBDIRS.note}/${subRel}`;
+    const notesDir = this.vault.categoryDir(validKind, validSlug, "note");
+    const absPath = resolveSafePath(notesDir, subRel);
+    const stat = fs.lstatSync(absPath, { throwIfNoEntry: false });
+
+    let indexedAssets = 0;
+    let skippedAssets = 0;
+    let removedAssets = 0;
+    let noteSectionsIndexed = 0;
+
+    if (!stat) {
+      this.db.runInTransaction(() => {
+        const existing = this.db.getAssetByPath(packId, packRelPath);
+        if (existing && this.db.deleteAssetById(existing.id)) {
+          removedAssets = 1;
+        }
+      });
+      return {
+        packId,
+        indexedAssets,
+        skippedAssets,
+        removedAssets,
+        symbolsIndexed: 0,
+        registersIndexed: 0,
+        examplesIndexed: 0,
+        noteSectionsIndexed,
+        warnings: [],
+      };
+    }
+
+    if (stat.isSymbolicLink() || !stat.isFile()) {
+      throw new Error(`Note path "${packRelPath}" is not a regular file`);
+    }
+
+    const buf = fs.readFileSync(absPath);
+    const contentHash = crypto.createHash("sha256").update(buf).digest("hex");
+    const sizeBytes = stat.size;
+    const mtimeMs = stat.mtimeMs;
+
+    this.db.runInTransaction(() => {
+      const existing = this.db.getAssetByPath(packId, packRelPath);
+      if (
+        existing &&
+        existing.category === "note" &&
+        existing.absPath === absPath &&
+        existing.sizeBytes === sizeBytes &&
+        existing.contentHash === contentHash
+      ) {
+        if (existing.mtimeMs !== mtimeMs) {
+          this.db.upsertAsset({ ...existing, mtimeMs });
+        }
+        skippedAssets = 1;
+        return;
+      }
+
+      if (existing && existing.category !== "note") {
+        this.db.deleteAssetById(existing.id);
+      }
+
+      const sections = parseNoteSections(buf.toString("utf8"), packRelPath);
+      const asset = this.db.upsertAsset({
+        packId,
+        category: "note",
+        relPath: packRelPath,
+        absPath,
+        sizeBytes,
+        mtimeMs,
+        contentHash,
+        pdfSubtype: null,
+        summary: null,
+        origin: "vault",
+      });
+      noteSectionsIndexed = this.db.replaceNoteSectionsForAsset(asset.id, packId, sections);
+      indexedAssets = 1;
+    });
+
+    return {
+      packId,
+      indexedAssets,
+      skippedAssets,
+      removedAssets,
+      symbolsIndexed: 0,
+      registersIndexed: 0,
+      examplesIndexed: 0,
+      noteSectionsIndexed,
+      warnings: [],
     };
   }
 

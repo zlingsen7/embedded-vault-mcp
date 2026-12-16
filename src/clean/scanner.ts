@@ -160,6 +160,8 @@ export async function scanRawSource(
   let extractedDir: string | null = null;
   let remainingFiles = limits.maxFiles;
   let remainingBytes = limits.maxTotalBytes;
+  let warnedMaxFiles = false;
+  let warnedMaxBytes = false;
 
   const ensureExtractDir = (): string => {
     if (extractedDir) return extractedDir;
@@ -177,7 +179,18 @@ export async function scanRawSource(
     const cleanRel = validateArchiveEntryPath(relPath);
     if (!cleanRel || isJunkArchivePath(cleanRel)) return;
     if (remainingFiles <= 0) {
-      warnings.push(`Reached maxFiles scan limit (${limits.maxFiles}); remaining files skipped.`);
+      if (!warnedMaxFiles) {
+        warnedMaxFiles = true;
+        warnings.push(`Reached maxFiles scan limit (${limits.maxFiles}); remaining files skipped.`);
+      }
+      return;
+    }
+    if (remainingBytes < 0 || remainingBytes - sizeBytes < 0) {
+      remainingBytes = -1;
+      if (!warnedMaxBytes) {
+        warnedMaxBytes = true;
+        warnings.push(`Reached maxTotalBytes scan limit (${limits.maxTotalBytes}); remaining files skipped.`);
+      }
       return;
     }
     remainingFiles -= 1;

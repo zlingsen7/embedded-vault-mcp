@@ -227,7 +227,7 @@ async function getSchemaTokenEstimate(vault: VaultManager, db: VaultDb): Promise
   }
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   const mcpServer = createEmbeddedMcpServer({ vault, db });
-  const client = new Client({ name: "panel-schema-probe", version: "0.2.0" });
+  const client = new Client({ name: "panel-schema-probe", version: "0.3.0" });
   try {
     await mcpServer.connect(serverTransport);
     await client.connect(clientTransport);
@@ -243,15 +243,7 @@ async function getSchemaTokenEstimate(vault: VaultManager, db: VaultDb): Promise
 
 function assertPackExistsInManifest(vault: VaultManager, kind: PackKind, slug: string): void {
   const manifest = vault.readManifest();
-  const found =
-    kind === "chip"
-      ? manifest.chips[slug]
-      : kind === "component"
-        ? manifest.components[slug]
-        : kind === "board"
-          ? manifest.boards[slug]
-          : manifest.projects[slug];
-  if (!found) {
+  if (!vault.getPackEntry(manifest, kind, slug)) {
     throw new HttpError(404, `Pack "${makePackId(kind, slug)}" not found`);
   }
 }
@@ -355,10 +347,93 @@ function readBodyWithLimit(req: http.IncomingMessage, maxBytes: number): Promise
   });
 }
 
+function isLoopbackHostHeader(rawHost: string): boolean {
+  const trimmed = rawHost.trim().toLowerCase();
+  if (!trimmed) return false;
+  if (trimmed.startsWith("[")) {
+    const closeIdx = trimmed.indexOf("]");
+    if (closeIdx < 0) return false;
+    const hostPart = trimmed.slice(0, closeIdx + 1);
+    const portPart = trimmed.slice(closeIdx + 1);
+    if (hostPart !== "[::1]") return false;
+    return portPart === "" || /^:\d+$/.test(portPart);
+  }
+  const colonIdx = trimmed.lastIndexOf(":");
+  const hostPart = colonIdx >= 0 ? trimmed.slice(0, colonIdx) : trimmed;
+  const portPart = colonIdx >= 0 ? trimmed.slice(colonIdx) : "";
+  if (hostPart !== "127.0.0.1" && hostPart !== "localhost") return false;
+  return portPart === "" || /^:\d+$/.test(portPart);
+}
+
+function isLoopbackBindHost(host: string): boolean {
+  const normalized = host.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  return normalized === "127.0.0.1" || normalized === "localhost" || normalized === "::1";
+}
+
+function assertLocalRequestSecurity(
+  req: http.IncomingMessage,
+  method: string,
+  allowRemoteHost: boolean,
+): void {
+  const hostHeader = req.headers.host;
+  if (!allowRemoteHost && hostHeader && !isLoopbackHostHeader(hostHeader)) {
+    throw new HttpError(403, `Forbidden Host header: "${hostHeader}"`);
+  }
+
+  const secFetchSite = String(req.headers["sec-fetch-site"] ?? "").trim().toLowerCase();
+  if (secFetchSite === "cross-site") {
+    throw new HttpError(403, "Cross-site requests are not allowed");
+  }
+
+  const originHeader = req.headers.origin;
+  if (originHeader) {
+    let parsedOrigin: URL;
+    try {
+      parsedOrigin = new URL(originHeader);
+    } catch {
+      throw new HttpError(403, "Invalid Origin header");
+    }
+    if (parsedOrigin.protocol !== "http:" && parsedOrigin.protocol !== "https:") {
+      throw new HttpError(403, "Forbidden Origin protocol");
+    }
+    if (!allowRemoteHost && !isLoopbackHostHeader(parsedOrigin.host)) {
+      throw new HttpError(403, `Cross-origin request blocked: "${originHeader}"`);
+    }
+    if (hostHeader && parsedOrigin.host.toLowerCase() !== hostHeader.trim().toLowerCase()) {
+      throw new HttpError(403, `Origin mismatch: "${originHeader}"`);
+    }
+  }
+
+  if (method !== "GET" && method !== "HEAD" && secFetchSite && secFetchSite !== "same-origin" && secFetchSite !== "none") {
+    throw new HttpError(403, `Cross-site mutating request blocked (${secFetchSite})`);
+  }
+}
+
+const SECURITY_HEADERS: http.OutgoingHttpHeaders = {
+  "X-Content-Type-Options": "nosniff",
+  "X-Frame-Options": "DENY",
+  "Referrer-Policy": "no-referrer",
+};
+
+const STATIC_CSP =
+  "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'";
+
 async function readJsonBody(
   req: http.IncomingMessage,
   opts?: { maxBytes?: number; allowEmpty?: boolean },
 ): Promise<unknown> {
+  const contentType = String(req.headers["content-type"] ?? "").trim().toLowerCase();
+  const isBrowserRequest = Boolean(req.headers.origin || req.headers["sec-fetch-site"]);
+  if (
+    contentType.startsWith("application/x-www-form-urlencoded") ||
+    contentType.startsWith("multipart/form-data") ||
+    (isBrowserRequest &&
+      contentType &&
+      !contentType.startsWith("application/json") &&
+      !contentType.includes("+json"))
+  ) {
+    throw new HttpError(415, "Expected Content-Type: application/json");
+  }
   const buf = await readBodyWithLimit(req, opts?.maxBytes ?? DEFAULT_JSON_BODY_LIMIT);
   const raw = buf.toString("utf8").trim();
   if (!raw) {
@@ -430,9 +505,9 @@ async function stageInspectedBundle(
 function sendJson(res: http.ServerResponse, statusCode: number, data: unknown): void {
   const body = JSON.stringify(data);
   res.writeHead(statusCode, {
+    ...SECURITY_HEADERS,
     "Content-Type": "application/json; charset=utf-8",
     "Cache-Control": "no-store",
-    "X-Content-Type-Options": "nosniff",
   });
   res.end(body);
 }
@@ -497,10 +572,11 @@ function sendCachedPayload(
 ): void {
   if (etagMatches(req.headers["if-none-match"], entry.etag)) {
     res.writeHead(304, {
+      ...SECURITY_HEADERS,
+      "Content-Security-Policy": STATIC_CSP,
       ETag: entry.etag,
       "Cache-Control": "no-cache",
       Vary: "Accept-Encoding",
-      "X-Content-Type-Options": "nosniff",
     });
     res.end();
     return;
@@ -509,12 +585,13 @@ function sendCachedPayload(
   const useGzip = Boolean(entry.gzip) && acceptsGzip(req);
   const payload = useGzip ? entry.gzip! : entry.raw;
   const headers: http.OutgoingHttpHeaders = {
+    ...SECURITY_HEADERS,
+    "Content-Security-Policy": STATIC_CSP,
     "Content-Type": contentType,
     "Content-Length": payload.length,
     ETag: entry.etag,
     "Cache-Control": "no-cache",
     Vary: "Accept-Encoding",
-    "X-Content-Type-Options": "nosniff",
   };
   if (useGzip) {
     headers["Content-Encoding"] = "gzip";
@@ -558,7 +635,9 @@ function sendError(res: http.ServerResponse, err: unknown): void {
   }
   const message = err instanceof Error ? err.message : String(err);
   let status = 500;
-  if (/access denied|outside (?:the )?active(?: pinned)? scope|scope violation|write denied/i.test(message)) {
+  if (/SQLITE_BUSY|database is locked/i.test(message)) {
+    status = 503;
+  } else if (/access denied|outside (?:the )?active(?: pinned)? scope|scope violation|write denied/i.test(message)) {
     status = 403;
   } else if (/not found|missing on disk/i.test(message)) {
     status = 404;
@@ -1119,10 +1198,31 @@ export function createPanelServer(opts: PanelServerOptions): PanelServerHandle {
     }),
   ];
 
+  const allowRemoteHost = process.env.EMB_ALLOW_REMOTE_PANEL === "1";
+  const shutdownToken = process.env.EMB_PANEL_SHUTDOWN_TOKEN?.trim() || null;
+
   const server = http.createServer(async (req, res) => {
     try {
       const method = (req.method ?? "GET").toUpperCase();
+      assertLocalRequestSecurity(req, method, allowRemoteHost);
       const url = new URL(req.url ?? "/", "http://127.0.0.1");
+
+      if (method === "POST" && url.pathname === "/api/internal/shutdown" && shutdownToken) {
+        const provided = String(req.headers["x-shutdown-token"] ?? "");
+        const expectedBuf = Buffer.from(shutdownToken, "utf8");
+        const providedBuf = Buffer.from(provided, "utf8");
+        if (
+          expectedBuf.length !== providedBuf.length ||
+          !crypto.timingSafeEqual(expectedBuf, providedBuf)
+        ) {
+          throw new HttpError(403, "Invalid shutdown token");
+        }
+        sendJson(res, 200, { ok: true });
+        setImmediate(() => {
+          process.emit("SIGTERM" as NodeJS.Signals);
+        });
+        return;
+      }
 
       if (method === "GET" && !url.pathname.startsWith("/api/")) {
         const staticMeta = STATIC_ASSETS[url.pathname];
@@ -1172,6 +1272,7 @@ export function createPanelServer(opts: PanelServerOptions): PanelServerHandle {
       if (
         url.pathname === "/api/query" ||
         url.pathname === "/api/open-inbox" ||
+        url.pathname === "/api/update/apply" ||
         (method === "GET" && url.pathname !== "/api/export")
       ) {
         await serve();
@@ -1188,7 +1289,7 @@ export function createPanelServer(opts: PanelServerOptions): PanelServerHandle {
   });
 
   const close = async (): Promise<void> => {
-    await Promise.all([jobs.close(), pdf.close(), new Promise<void>((resolve, reject) => {
+    await new Promise<void>((resolve, reject) => {
       if (!server.listening) {
         resolve();
         return;
@@ -1201,7 +1302,8 @@ export function createPanelServer(opts: PanelServerOptions): PanelServerHandle {
         resolve();
       });
       server.closeAllConnections?.();
-    })]);
+    });
+    await Promise.all([jobs.close(), pdf.close()]);
   };
 
   return { server, close };
@@ -1211,6 +1313,11 @@ export async function startPanelServer(
   opts: StartPanelServerOptions = {},
 ): Promise<StartedPanelServer> {
   const host = opts.host ?? "127.0.0.1";
+  if (!isLoopbackBindHost(host) && process.env.EMB_ALLOW_REMOTE_PANEL !== "1") {
+    throw new Error(
+      `Refusing to bind unauthenticated panel server to non-loopback host "${host}". Set EMB_ALLOW_REMOTE_PANEL=1 to override.`,
+    );
+  }
   const port = opts.port ?? 4173;
   const vault =
     opts.vault ??

@@ -39,6 +39,7 @@ const state = {
   activePackId: null,
   packAssets: [],
   filteredAssets: [],
+  packLoading: false,
   packCache: new Map(),
   packFetchSeq: 0,
   fileListObserver: null,
@@ -52,6 +53,7 @@ const state = {
   sidebarCollapsed: false,
   theme: "light",
   modalOnClose: null,
+  modalCanClose: null,
   updateInfo: null,
   updateChecking: false,
 };
@@ -218,7 +220,7 @@ function dismissUpdateVersion(version) {
 function renderUpdateButton() {
   const node = document.getElementById("btn-check-update");
   if (!node) return;
-  const current = state.updateInfo?.currentVersion || state.overview?.appVersion || "0.2.0";
+  const current = state.updateInfo?.currentVersion || state.overview?.appVersion || "0.3.0";
   const hasUpdate = Boolean(state.updateInfo?.hasUpdate && state.updateInfo?.latestVersion);
   node.className = hasUpdate ? "btn update-pill sm" : "btn ghost sm";
   node.textContent = hasUpdate ? `新版本 v${state.updateInfo.latestVersion}` : `v${current}`;
@@ -364,7 +366,7 @@ function openUpdateModal(opts = {}) {
     clearNode(body);
     clearNode(footerWrap);
     const info = state.updateInfo;
-    const current = info?.currentVersion || state.overview?.appVersion || "0.2.0";
+    const current = info?.currentVersion || state.overview?.appVersion || "0.3.0";
 
     if (!info) {
       body.appendChild(el("p", { text: "正在向 GitHub 查询最新版本..." }));
@@ -541,6 +543,7 @@ async function openPackView(packId) {
   if (!findPackEntry(packId)) {
     state.activeView = "ingest";
     state.activePackId = null;
+    state.packLoading = false;
     return renderAll();
   }
   const reqSeq = ++state.packFetchSeq;
@@ -551,42 +554,56 @@ async function openPackView(packId) {
 
   const cached = state.packCache.get(packId);
   if (cached) {
+    state.packLoading = false;
     state.packAssets = cached.assets;
+    renderAll();
+  } else {
+    state.packLoading = true;
+    state.packAssets = [];
     renderAll();
   }
 
   const headers = {};
   if (cached?.etag) headers["If-None-Match"] = cached.etag;
 
-  const res = await fetch(`/api/packs/${encodeURIComponent(packId)}/assets`, { headers });
-  if (res.status === 304 && cached) return;
+  try {
+    const res = await fetch(`/api/packs/${encodeURIComponent(packId)}/assets`, { headers });
+    if (res.status === 304 && cached) return;
 
-  const text = await res.text();
-  let data = null;
-  if (text) {
-    try { data = JSON.parse(text); } catch { data = { error: text }; }
-  }
-  if (!res.ok) {
-    invalidatePackCache(packId);
-    throw new Error(data?.error || `HTTP ${res.status}`);
-  }
-
-  const etag = res.headers.get("etag") || "";
-  if (cached && etag && etag === cached.etag) return;
-
-  const assets = preparePackAssets(data.assets || []);
-  state.packCache.set(packId, { etag, assets });
-
-  if (state.activeView !== "pack" || state.activePackId !== packId || state.packFetchSeq !== reqSeq) return;
-  state.packAssets = assets;
-  if (cached) {
-    const fileList = document.querySelector("#main-canvas .file-list");
-    if (fileList) {
-      renderFileList(fileList, packId);
-      return;
+    const text = await res.text();
+    let data = null;
+    if (text) {
+      try { data = JSON.parse(text); } catch { data = { error: text }; }
     }
+    if (!res.ok) {
+      invalidatePackCache(packId);
+      throw new Error(data?.error || `HTTP ${res.status}`);
+    }
+
+    const etag = res.headers.get("etag") || "";
+    if (cached && etag && etag === cached.etag) return;
+
+    const assets = preparePackAssets(data.assets || []);
+    state.packCache.set(packId, { etag, assets });
+
+    if (state.activeView !== "pack" || state.activePackId !== packId || state.packFetchSeq !== reqSeq) return;
+    state.packLoading = false;
+    state.packAssets = assets;
+    if (cached) {
+      const fileList = document.querySelector("#main-canvas .file-list");
+      if (fileList) {
+        renderFileList(fileList, packId);
+        return;
+      }
+    }
+    renderAll();
+  } catch (err) {
+    if (state.activeView === "pack" && state.activePackId === packId && state.packFetchSeq === reqSeq) {
+      state.packLoading = false;
+      if (!cached) renderAll();
+    }
+    showToast(`加载资料包失败：${err.message}`, "error");
   }
-  renderAll();
 }
 
 async function collectDroppedFiles(dataTransfer) {
@@ -1479,9 +1496,9 @@ function renderIngestView() {
       ),
       el("li", {},
         el("strong", { text: "让 Claude Code / Codex 自动清洗并入库：" }),
-        "打开你的 AI 命令行助手，直接发送下面这句话（首次使用请先在项目目录运行一次 ",
+        "打开你的 AI 命令行助手，直接发送下面这句话（桌面版首次启动会自动安装清洗技能；源码开发模式可运行 ",
         el("code", { className: "mono", text: "npm run setup" }),
-        " 安装清洗技能）：",
+        "）：",
         el("div", { className: "ai-copy-row" },
           el("code", { className: "mono ai-copy-text", text: aiPrompt }),
           btn("复制指令", () => void copyText(aiPrompt, " AI 清洗指令"), "btn primary sm"),
@@ -1539,7 +1556,6 @@ function renderIngestView() {
 
   const fileInput = makeFilePicker(false);
   const dirInput = makeFilePicker(true);
-  const desktopBridge = window.embeddedVaultDesktop;
 
   const localPathInput = el("input", { className: "input mono", type: "text", placeholder: "或输入本地路径导入，如 D:\\STM32Cube_FW_F4" });
   const stageLocalPath = async (rawPath) => {
@@ -1554,17 +1570,6 @@ function renderIngestView() {
     }
   };
   const scanLocalPath = () => stageLocalPath(localPathInput.value);
-  const pickDesktopDirectory = async () => {
-    try {
-      const picked = await desktopBridge.pickPath("directory");
-      if (picked) {
-        localPathInput.value = picked;
-        await stageLocalPath(picked);
-      }
-    } catch (err) {
-      showToast(`选择目录失败：${err.message}`, "error");
-    }
-  };
 
   const dropzone = el(
     "div",
@@ -1589,7 +1594,7 @@ function renderIngestView() {
       "div",
       { className: "dropzone-actions" },
       btn("选择文件", () => fileInput.click()),
-      btn("选择文件夹", () => (desktopBridge?.pickPath ? void pickDesktopDirectory() : dirInput.click()), "btn ghost"),
+      btn("选择文件夹", () => dirInput.click(), "btn ghost"),
     ),
   );
 
@@ -1599,7 +1604,6 @@ function renderIngestView() {
     "div",
     { className: "path-row" },
     localPathInput,
-    desktopBridge?.pickPath ? btn("浏览目录", () => void pickDesktopDirectory(), "btn ghost") : null,
     btn("导入路径", () => void scanLocalPath()),
   );
 
@@ -1631,13 +1635,25 @@ function renderMountRow(slug, project) {
     ...Object.values(m.boards || {}).map((c) => ({ ...c, kindLabel: "开发板" })),
   ].sort((a, b) => a.name.localeCompare(b.name));
 
+  let saving = false;
+  const pills = [];
+  const setPillsDisabled = (disabled) => {
+    for (const pill of pills) pill.disabled = disabled;
+  };
+
   const saveUses = async (chips, components, boards) => {
+    if (saving) return;
+    saving = true;
+    setPillsDisabled(true);
     try {
       await apiMutate("PATCH", `/api/projects/${encodeURIComponent(slug)}`, { uses: { chips, components, boards } });
       await refreshOverview();
       renderAll();
     } catch (err) {
       showToast(`更新挂载失败：${err.message}`, "error");
+    } finally {
+      saving = false;
+      setPillsDisabled(false);
     }
   };
 
@@ -1654,28 +1670,30 @@ function renderMountRow(slug, project) {
       : item.kind === "component"
         ? project.uses.components.includes(item.slug)
         : projectBoards.includes(item.slug);
-    row.appendChild(
-      el(
-        "button",
-        {
-          className: `mount-pill ${active ? "active" : ""}`,
-          type: "button",
-          on: {
-            click: () => {
-              const chips = new Set(project.uses.chips);
-              const comps = new Set(project.uses.components);
-              const boards = new Set(projectBoards);
-              const set = item.kind === "chip" ? chips : item.kind === "component" ? comps : boards;
-              if (set.has(item.slug)) set.delete(item.slug);
-              else set.add(item.slug);
-              void saveUses(Array.from(chips), Array.from(comps), Array.from(boards));
-            },
+    const pill = el(
+      "button",
+      {
+        className: `mount-pill ${active ? "active" : ""}`,
+        type: "button",
+        on: {
+          click: () => {
+            if (saving) return;
+            const latestUses = state.overview?.manifest?.projects?.[slug]?.uses || project.uses || {};
+            const chips = new Set(latestUses.chips || []);
+            const comps = new Set(latestUses.components || []);
+            const boards = new Set(latestUses.boards || []);
+            const set = item.kind === "chip" ? chips : item.kind === "component" ? comps : boards;
+            if (set.has(item.slug)) set.delete(item.slug);
+            else set.add(item.slug);
+            void saveUses(Array.from(chips), Array.from(comps), Array.from(boards));
           },
         },
-        el("span", { className: "mount-pill-kind", text: item.kindLabel }),
-        item.name,
-      ),
+      },
+      el("span", { className: "mount-pill-kind", text: item.kindLabel }),
+      item.name,
     );
+    pills.push(pill);
+    row.appendChild(pill);
   }
   return row;
 }
@@ -1717,6 +1735,12 @@ function metadataText(asset) {
 function renderFileList(listEl, packId) {
   disconnectFileListObserver();
   clearNode(listEl);
+
+  if (state.packLoading) {
+    state.filteredAssets = [];
+    listEl.appendChild(el("div", { className: "empty-state", text: "正在加载资料列表…" }));
+    return;
+  }
 
   const query = state.assetSearch.trim().toLowerCase();
   const filtered = [];
@@ -2032,6 +2056,7 @@ function runModalOnClose() {
 function showModal(title, bodyNode, footerNodes, opts = {}) {
   runModalOnClose();
   state.modalOnClose = opts.onClose || null;
+  state.modalCanClose = opts.canClose || null;
   const root = document.getElementById("modal-root");
   document.getElementById("modal-card").classList.toggle("wide", Boolean(opts.wide));
   document.getElementById("modal-title").textContent = title;
@@ -2044,9 +2069,13 @@ function showModal(title, bodyNode, footerNodes, opts = {}) {
   root.classList.remove("hidden");
 }
 
-function closeModal() {
+function closeModal(force = false) {
+  const root = document.getElementById("modal-root");
+  if (root.classList.contains("hidden")) return;
+  if (force !== true && state.modalCanClose && !state.modalCanClose()) return;
+  state.modalCanClose = null;
   runModalOnClose();
-  document.getElementById("modal-root").classList.add("hidden");
+  root.classList.add("hidden");
 }
 
 function openCreatePackModal(mode, onCreated, draft) {
@@ -2264,7 +2293,7 @@ async function openInspectAssetModal(asset) {
     const footer = [btn("关闭", closeModal, "btn primary")];
 
     if (asset.category === "pdf") {
-      body.append(el("pre", { className: "code-block", text: asset.absPath }), el("p", { className: "muted", attrs: { style: "margin:10px 0 0;font-size:12px" }, text: "供 pdf-mcp 按需分页读取本地 PDF 原文。" }));
+      body.append(el("pre", { className: "code-block", text: asset.absPath }), el("p", { className: "muted", attrs: { style: "margin:10px 0 0;font-size:12px" }, text: "供内置 PDF 引擎按需分页核对原文。" }));
       footer.unshift(btn("复制路径", () => void copyText(asset.absPath, " PDF 路径")));
     } else if (data.isBinary) {
       body.appendChild(el("p", { className: "muted", text: "二进制文件不支持文本预览。" }));
@@ -2480,7 +2509,8 @@ function openTransferModal(initialTab = "export", preloadedBundle = null, defaul
       link.click();
       link.remove();
       setTimeout(() => URL.revokeObjectURL(blobUrl), 5000);
-      closeModal();
+      busy = false;
+      closeModal(true);
       showToast(`已下载 ${filename}`, "success");
     } catch (err) {
       busy = false;
@@ -2501,7 +2531,8 @@ function openTransferModal(initialTab = "export", preloadedBundle = null, defaul
       inspectedBundle = null;
       state.packCache.clear();
       await refreshOverview();
-      closeModal();
+      busy = false;
+      closeModal(true);
       const skipNote = res.skippedPacks.length > 0 ? `，跳过 ${res.skippedPacks.length} 个` : "";
       showToast(`已导入 ${res.importedPacks.length} 个知识包（${res.filesImported} 个文件）${skipNote}`, "success");
       if (res.importedPacks.length === 1) await openPackView(res.importedPacks[0]);
@@ -2553,7 +2584,7 @@ function openTransferModal(initialTab = "export", preloadedBundle = null, defaul
         exportScope === "all"
           ? "打包所有公共库、私有项目与关联本地文件为便携 .zip 备份。"
           : isProject && includeShared
-            ? "导出该项目及其挂载的公共芯片/器件包（自动剔除本机工作区路径）。"
+            ? "导出该项目及其挂载的公共芯片/外设/开发板包（自动剔除本机工作区路径）。"
             : isProject
               ? "仅导出该私有项目自身的资料、本地绑定文件与笔记。"
               : "导出该公共知识包用于跨项目或跨设备分享。";
@@ -2566,7 +2597,8 @@ function openTransferModal(initialTab = "export", preloadedBundle = null, defaul
         disabled: busy,
         on: { click: () => void triggerExportDownload() },
       });
-      setFooter([btn("关闭", closeModal, "btn ghost"), downloadBtn]);
+      const closeBtn = el("button", { className: "btn ghost", type: "button", text: "关闭", disabled: busy, on: { click: () => closeModal() } });
+      setFooter([closeBtn, downloadBtn]);
       return;
     }
 
@@ -2611,7 +2643,8 @@ function openTransferModal(initialTab = "export", preloadedBundle = null, defaul
         })),
       );
       container.appendChild(dz);
-      setFooter([btn("关闭", closeModal, "btn ghost")]);
+      const closeBtn = el("button", { className: "btn ghost", type: "button", text: "关闭", disabled: busy, on: { click: () => closeModal() } });
+      setFooter([closeBtn]);
       return;
     }
 
@@ -2681,10 +2714,12 @@ function openTransferModal(initialTab = "export", preloadedBundle = null, defaul
       disabled: busy || inspectedBundle.packs.length === 0,
       on: { click: () => void runBundleImport() },
     });
-    setFooter([btn("取消", closeModal, "btn ghost"), importBtn]);
+    const cancelBtn = el("button", { className: "btn ghost", type: "button", text: "取消", disabled: busy, on: { click: () => closeModal() } });
+    setFooter([cancelBtn, importBtn]);
   };
 
   showModal("导出 / 导入资料库", container, [], {
+    canClose: () => !busy,
     onClose: () => {
       if (inspectedBundle?.bundleId) {
         discardStagedBundle(inspectedBundle.bundleId);

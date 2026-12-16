@@ -26,13 +26,13 @@ description: 清洗和整理嵌入式原始资料（芯片手册、外设模块�
 如果用户指定了目录或压缩包路径，扫指定路径；如果用户没给路径，默认扫描收件箱 `{{INBOX_DIR}}`：
 
 ```bash
-node "{{CLI_BIN}}" scan "<用户指定的路径或收件箱>"
+node "{{CLI_BIN}}" scan "<用户指定的路径或收件箱>" --vault "{{VAULT_DIR}}"
 ```
 
 - 该命令会自动安全解压 `.zip` / `.tar` / `.tar.gz` / `.tgz`（含嵌套压缩包）到临时目录，自动过滤编译产物（`Debug/`, `Release/`, `.o`, `.elf`, `.hex`, `node_modules` 等），并输出分组清单（PDF、SVD、SDK 目录、例程目录、文本说明和自动识别线索）。
 - 也可以先查一下库里已有哪些包，避免重复建名：
   ```bash
-  node "{{CLI_BIN}}" pack list
+  node "{{CLI_BIN}}" pack list --vault "{{VAULT_DIR}}"
   ```
 
 ### 第 2 步：划分资产角色（芯片 / 外设 / 开发板）
@@ -163,21 +163,37 @@ node "{{CLI_BIN}}" extract-pdf "<pdf绝对路径>" --pages "1-4,25-28"
       ]
     }
   ],
-  "projects": [],
-  "archiveInbox": true
+  "projects": [
+    {
+      "slug": "smart-car",
+      "name": "智能小车",
+      "description": "可选：项目简介",
+      "uses": {
+        "chips": ["stm32f407"],
+        "components": ["mpu6050"],
+        "boards": ["explorer-f407"]
+      },
+      "workspacePath": "/abs/path/to/workspace",
+      "syncWorkspace": true
+    }
+  ],
+  "archiveInbox": false,
+  "archiveSources": []
 }
 ```
 
-然后执行一键入库（自动建包、写入清洗笔记、过滤垃圾并复制原始源码/SVD/例程/PDF、写入已确认元数据、刷新 SQLite 全文索引；如果本次整理的是收件箱 `{{INBOX_DIR}}`，设置 `"archiveInbox": true` 或追加 `--archive-inbox` 会在入库成功后自动把已处理的原始资料归档到 `{{INBOX_DIR}}/_done/YYYY-MM-DD/`，保留原件不删除，同时保持收件箱干净）：
+然后执行一键入库（自动建包、写入清洗笔记、过滤垃圾并复制原始源码/SVD/例程/PDF、写入已确认元数据、刷新 SQLite 全文索引）：
 
 ```bash
-node "{{CLI_BIN}}" ingest "<plan.json路径>"
+node "{{CLI_BIN}}" ingest "<plan.json路径>" --vault "{{VAULT_DIR}}"
 ```
 
 **注意事项**：
+- **收件箱归档开关**：模板默认 `"archiveInbox": false`（避免整理外部目录时误动收件箱）；**仅当本次整理的是收件箱 `{{INBOX_DIR}}`** 时，才把 `"archiveInbox": true`（或追加 `--archive-inbox`），或用 `"archiveSources": ["/abs/path/in/inbox/..."]` 仅归档指定条目。入库无冲突成功后会自动把已处理的收件箱资料移动到 `{{INBOX_DIR}}/_done/YYYY-MM-DD/`，保留原件不删除。
+- **`projects` 字段说明**：如果不需要建项目可留空数组 `"projects": []`；若需建项目或更新挂载，每个条目支持 `slug`（必填）、`name`（必填）、`description`（可选）、`uses`（可选，含 `chips` / `components` / `boards` 字符串数组）、`workspacePath`（可选，本地代码工作区目录）、`syncWorkspace`（可选布尔值，为 `true` 时将 `.embedded-mcp.yaml` 同步到工作区）。
 - 如果原始文件需要覆盖已有同名旧文件，可在对应 file 条目加 `"replace": true`；默认不覆盖冲突文件以保证安全。
 - `notes` 里的 `content` 如果太长，也可以先写成 `.md` 文件再用 `"sourceFile": "/abs/path/to/file.md"` 引用。
-- 如果用户同时说明了当前正在做的项目（例如“我准备用这些做一个智能小车项目”），可以顺手在 `projects` 里建好项目并挂载对应的 `chips` / `components` / `boards`，再用 `node "{{CLI_BIN}}" mcp-config --project <slug>` 输出一条可直接执行的 MCP 接入命令给用户！
+- 如果用户同时说明了当前正在做的项目（例如“我准备用这些做一个智能小车项目”），可以顺手在 `projects` 里建好项目并挂载对应的 `chips` / `components` / `boards`，再用 `node "{{CLI_BIN}}" mcp-config --vault "{{VAULT_DIR}}" --project <slug>` 输出一条可直接执行的 MCP 接入命令给用户！
 
 ---
 

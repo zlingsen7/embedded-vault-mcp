@@ -14,7 +14,6 @@ import {
   PdfSubtype,
   PdfSubtypeSchema,
   RegisterField,
-  RegisterFieldSchema,
   RegisterRecord,
   SymbolKind,
   SymbolKindSchema,
@@ -51,8 +50,14 @@ export interface SourceRef extends CodeRef {
   version: string;
 }
 
-const CURRENT_SCHEMA_VERSION = 6;
+const CURRENT_SCHEMA_VERSION = 7;
 const VALID_SYMBOL_KINDS: ReadonlySet<string> = new Set(SymbolKindSchema.options);
+
+const MIGRATION_V7_SQL = `
+CREATE INDEX IF NOT EXISTS idx_registers_pack_periph_nocase ON registers(pack_id, peripheral COLLATE NOCASE);
+CREATE INDEX IF NOT EXISTS idx_confirmed_meta_sdk_ver ON confirmed_metadata(sdk COLLATE NOCASE, version COLLATE NOCASE);
+CREATE INDEX IF NOT EXISTS idx_confirmed_meta_model ON confirmed_metadata(model COLLATE NOCASE);
+`;
 
 // LIKE prefix searches and register lookups use SQLite's ASCII case folding.
 const MIGRATION_V5_SQL = `
@@ -278,7 +283,6 @@ CREATE VIRTUAL TABLE IF NOT EXISTS code_fts USING fts5(
 );
 `;
 
-const RegisterFieldsArraySchema = z.array(RegisterFieldSchema);
 const StringArraySchema = z.array(z.string());
 
 type SqlRow = Record<string, SQLOutputValue>;
@@ -520,16 +524,21 @@ export class VaultDb {
       this.inTransaction ? undefined : this.prepare("SELECT value FROM schema_meta WHERE key='generation'").get()?.value as string);
   }
 
-  static sanitizeFtsQuery(raw: string): string {
-    return sanitizeFtsQuery(raw);
-  }
+  private static readonly MAX_STMT_CACHE = 256;
 
   private prepare(sql: string): StatementSync {
     let stmt = this.stmtCache.get(sql);
-    if (!stmt) {
-      stmt = this.db.prepare(sql);
+    if (stmt) {
+      this.stmtCache.delete(sql);
       this.stmtCache.set(sql, stmt);
+      return stmt;
     }
+    stmt = this.db.prepare(sql);
+    if (this.stmtCache.size >= VaultDb.MAX_STMT_CACHE) {
+      const oldest = this.stmtCache.keys().next().value;
+      if (oldest !== undefined) this.stmtCache.delete(oldest);
+    }
+    this.stmtCache.set(sql, stmt);
     return stmt;
   }
 
@@ -547,23 +556,33 @@ export class VaultDb {
       );
     `);
 
-    const row = this.db
-      .prepare("SELECT value FROM schema_meta WHERE key = ?")
-      .get("schema_version");
+    const readVersion = (): number => {
+      const row = this.db
+        .prepare("SELECT value FROM schema_meta WHERE key = ?")
+        .get("schema_version");
+      return row && typeof row.value === "string" ? Number.parseInt(row.value, 10) : 0;
+    };
 
-    const currentVersion =
-      row && typeof row.value === "string" ? Number.parseInt(row.value, 10) : 0;
-
-    if (currentVersion === CURRENT_SCHEMA_VERSION) {
+    const initialVersion = readVersion();
+    if (initialVersion === CURRENT_SCHEMA_VERSION) {
       return;
     }
-    if (currentVersion > CURRENT_SCHEMA_VERSION) {
+    if (initialVersion > CURRENT_SCHEMA_VERSION) {
       throw new Error(
-        `Unsupported database schema version ${currentVersion} (expected <= ${CURRENT_SCHEMA_VERSION})`,
+        `Unsupported database schema version ${initialVersion} (expected <= ${CURRENT_SCHEMA_VERSION})`,
       );
     }
 
     this.runInTransaction(() => {
+      const currentVersion = readVersion();
+      if (currentVersion === CURRENT_SCHEMA_VERSION) {
+        return;
+      }
+      if (currentVersion > CURRENT_SCHEMA_VERSION) {
+        throw new Error(
+          `Unsupported database schema version ${currentVersion} (expected <= ${CURRENT_SCHEMA_VERSION})`,
+        );
+      }
       if (currentVersion < 1) {
         this.db.exec(MIGRATION_V1_SQL);
       }
@@ -580,6 +599,7 @@ export class VaultDb {
       if (currentVersion < 4) this.db.exec(MIGRATION_V4_SQL);
       if (currentVersion < 5) this.db.exec(MIGRATION_V5_SQL);
       if (currentVersion < 6) this.db.exec("INSERT OR REPLACE INTO schema_meta VALUES ('generation', hex(randomblob(16)))");
+      if (currentVersion < 7) this.db.exec(MIGRATION_V7_SQL);
       this.db
         .prepare(
           "INSERT INTO schema_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -769,27 +789,30 @@ export class VaultDb {
 
   deleteAssetById(assetId: number): boolean {
     return this.runInTransaction(() => {
-      this.prepare("DELETE FROM code_fts WHERE rowid = ?").run(assetId);
+      const ftsRes = this.prepare("DELETE FROM code_fts WHERE rowid = ?").run(assetId);
       const res = this.prepare("DELETE FROM assets WHERE id = ?").run(assetId);
-      this.writeVersion += 1;
-      return Number(res.changes) > 0;
+      const deleted = Number(res.changes) > 0;
+      if (deleted || Number(ftsRes.changes) > 0) {
+        this.writeVersion += 1;
+      }
+      return deleted;
     });
   }
 
   deletePackData(packId: string): { assetsDeleted: number; examplesDeleted: number } {
     const validPackId = PackIdSchema.parse(packId);
     return this.runInTransaction(() => {
-      this.prepare("DELETE FROM code_fts WHERE pack_id = ?").run(validPackId);
+      const ftsRes = this.prepare(
+        "DELETE FROM code_fts WHERE rowid IN (SELECT id FROM assets WHERE pack_id = ?)",
+      ).run(validPackId);
       const assetsRes = this.prepare("DELETE FROM assets WHERE pack_id = ?").run(validPackId);
       const examplesRes = this.prepare("DELETE FROM examples WHERE pack_id = ?").run(validPackId);
-      this.prepare("DELETE FROM symbols WHERE pack_id = ?").run(validPackId);
-      this.prepare("DELETE FROM registers WHERE pack_id = ?").run(validPackId);
-      this.prepare("DELETE FROM note_sections WHERE pack_id = ?").run(validPackId);
-      this.writeVersion += 1;
-      return {
-        assetsDeleted: Number(assetsRes.changes),
-        examplesDeleted: Number(examplesRes.changes),
-      };
+      const assetsDeleted = Number(assetsRes.changes);
+      const examplesDeleted = Number(examplesRes.changes);
+      if (assetsDeleted > 0 || examplesDeleted > 0 || Number(ftsRes.changes) > 0) {
+        this.writeVersion += 1;
+      }
+      return { assetsDeleted, examplesDeleted };
     });
   }
 
@@ -964,12 +987,20 @@ export class VaultDb {
 
   replaceCodeRefs(assetId: number, packId: PackId, refs: CodeRef[], skipDelete = false): void {
     this.runInTransaction(() => {
-      this.prepare("INSERT OR IGNORE INTO code_ref_files(asset_id) VALUES (?)").run(assetId);
-      if (!skipDelete) this.prepare("DELETE FROM code_refs WHERE asset_id = ?").run(assetId);
+      let changed = Number(
+        this.prepare("INSERT OR IGNORE INTO code_ref_files(asset_id) VALUES (?)").run(assetId).changes,
+      );
+      if (!skipDelete) {
+        changed += Number(this.prepare("DELETE FROM code_refs WHERE asset_id = ?").run(assetId).changes);
+      }
       const put = this.prepare(`INSERT OR IGNORE INTO code_refs(asset_id, pack_id, line, kind, target, peripheral, owner)
         VALUES (?, ?, ?, ?, ?, ?, ?)`);
-      for (const ref of refs) put.run(assetId, packId, ref.line, ref.kind, ref.target, ref.peripheral, ref.owner);
-      this.writeVersion++;
+      for (const ref of refs) {
+        changed += Number(
+          put.run(assetId, packId, ref.line, ref.kind, ref.target, ref.peripheral, ref.owner).changes,
+        );
+      }
+      if (changed > 0) this.writeVersion++;
     });
   }
 

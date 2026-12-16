@@ -491,19 +491,6 @@ body {
   flex: 1;
 }
 
-.explainer {
-  margin-top: 18px;
-  padding-top: 14px;
-  border-top: 1px solid var(--border);
-  font-size: 12px;
-  color: var(--text-muted);
-  line-height: 1.7;
-}
-
-.explainer p {
-  margin: 0;
-}
-
 .staged-section {
   margin-top: 28px;
   padding-top: 22px;
@@ -945,6 +932,11 @@ body {
   border-color: var(--primary);
 }
 
+.mount-pill:disabled {
+  opacity: 0.55;
+  cursor: wait;
+}
+
 .mount-pill-kind {
   font-size: 10.5px;
   opacity: 0.7;
@@ -1091,7 +1083,7 @@ body {
   overflow: hidden;
   text-overflow: ellipsis;
   color: var(--text-muted);
-  font: 11.5px/1.6 var(--sans, sans-serif);
+  font: 11.5px/1.6 var(--font, sans-serif);
 }
 
 .file-meta {

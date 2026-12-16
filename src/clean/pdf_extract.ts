@@ -91,7 +91,8 @@ async function openPdfDocument(pdfPath: string): Promise<{
   }
 
   ensurePdfWorkerConfigured();
-  const data = new Uint8Array(fs.readFileSync(absPath));
+  const buf = fs.readFileSync(absPath);
+  const data = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
   const pdfJsDir = resolvePdfJsDir(import.meta.url);
   const cMapDir = path.join(pdfJsDir, "cmaps");
   const standardFontDir = path.join(pdfJsDir, "standard_fonts");
@@ -106,7 +107,13 @@ async function openPdfDocument(pdfPath: string): Promise<{
       : {}),
   });
 
-  const doc = await task.promise;
+  let doc: PdfDocument;
+  try {
+    doc = await task.promise;
+  } catch (err) {
+    await task.destroy().catch(() => {});
+    throw err;
+  }
   return {
     doc,
     close: async () => {
@@ -138,6 +145,8 @@ export interface OpenedPdfSession {
   close(): Promise<void>;
 }
 
+const MAX_SESSION_PAGE_CACHE = 64;
+
 export async function openPdfSession(pdfPath: string): Promise<OpenedPdfSession> {
   const { doc, close, absPath, sizeBytes } = await openPdfDocument(pdfPath);
   const pageCache = new Map<number, string>();
@@ -159,8 +168,16 @@ export async function openPdfSession(pdfPath: string): Promise<OpenedPdfSession>
     },
     async getPageText(pageNum: number) {
       const cached = pageCache.get(pageNum);
-      if (cached !== undefined) return cached;
+      if (cached !== undefined) {
+        pageCache.delete(pageNum);
+        pageCache.set(pageNum, cached);
+        return cached;
+      }
       const text = await extractPageText(doc, pageNum);
+      if (pageCache.size >= MAX_SESSION_PAGE_CACHE) {
+        const oldest = pageCache.keys().next().value;
+        if (oldest !== undefined) pageCache.delete(oldest);
+      }
       pageCache.set(pageNum, text);
       return text;
     },

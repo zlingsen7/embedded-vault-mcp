@@ -16,7 +16,8 @@ export interface ManualCandidate {
 }
 
 const docNumber = /(?:^|[^a-z0-9])((?:rm|pm|ds|es|an|um)\d{3,})(?![a-z0-9])/i;
-const chipNumber = /(?:stm32|gd32|ch32|nrf|esp32|rp2|at32|mm32)[a-z0-9-]*/i;
+const chipNumber = /(?<![a-z0-9])(?:stm32|gd32|ch32|nrf|esp32|rp2|at32|mm32|imx|lpc|s32k|msp430|msp432|tm4c|tms320|cc26|cc13|sam(?:[a-z]\d|\d)|atmega|attiny|pic\d|ra\d|rx\d|rl78|xmc|tc\d|psoc|efm32|efr32)[a-z0-9-]*/i;
+const embeddedRegPattern = /(?<![A-Za-z0-9_])([A-Z]{2,10}\d*|[A-Z]\d[A-Z]\d*)_([A-Z][A-Z0-9]{1,15})(?![A-Za-z0-9_])/;
 const compact = (s: string) => s.toLowerCase().replace(/[\s_.-]/g, "");
 const typeLabel: Record<PdfSubtype, string> = {
   reference_manual: "参考手册", schematic: "原理图", app_note: "应用笔记",
@@ -47,20 +48,23 @@ export function manualHints(opts: ManualRequest) {
   const query = opts.query?.replace(/\s+/g, " ").trim().slice(0, 240) ?? "";
   const doc = query.match(docNumber)?.[1]?.toUpperCase();
   const chip = query.match(chipNumber)?.[0]?.toUpperCase();
-  const embedded = query.match(/(?:^|[^a-z0-9])([a-z]{2,10}\d*)_([a-z][a-z0-9_]{1,30})(?![a-z0-9])/i);
+  const topic = query.replace(docNumber, " ").replace(chipNumber, " ").trim();
+  const embedded = topic.match(embeddedRegPattern);
   const raw = opts.register?.replace(/\s+/g, " ").trim().toUpperCase() || embedded?.[2]?.toUpperCase() || "";
-  const parts = raw.match(/^([A-Z]{2,10}\d*)_(.+)$/);
+  const parts = raw.match(/^([A-Z]{2,10}\d*|[A-Z]\d[A-Z]\d*)_(.+)$/);
   const peripheral = (opts.peripheral?.replace(/\s+/g, " ").trim() || parts?.[1] || embedded?.[1] || "").toUpperCase();
   const family = peripheral.replace(/\d+$/, "");
   const register = parts?.[2] ?? raw;
-  const topic = query.replace(docNumber, " ").replace(chipNumber, " ").trim();
+  const topicTerms = topic ? splitTopicTerms(topic) : [];
+  const extraTopicTerms = topicTerms.filter((t) => t.length >= 2 && !/[？?。！!]$/.test(t));
   const words = register && family
     ? [family + "_" + register, peripheral + "_" + register,
-      register === "CR1" ? family + " control register" : ""]
+      register === "CR1" ? family + " control register" : "",
+      ...extraTopicTerms]
     : register
-      ? [register]
-      : topic
-        ? splitTopicTerms(topic)
+      ? [register, ...extraTopicTerms]
+      : topicTerms.length > 0
+        ? topicTerms
         : [peripheral];
   return {
     doc, chip, topic, subtype: desiredType(query, register || peripheral),

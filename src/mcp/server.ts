@@ -17,6 +17,7 @@ export interface EmbeddedMcpServerOptions {
   vault: VaultManager;
   db: VaultDb;
   defaultScope?: QueryScopeOverride;
+  pdfSessions?: LocalPdfSessions;
 }
 
 export interface ParsedMcpCliOptions {
@@ -61,7 +62,7 @@ export const VAULT_TOOL_SCHEMAS = {
       register: z.string().optional(),
       kind: SymbolKindSchema.optional(),
       scope: z.enum(["sdk", "example", "all"]).optional(),
-      limit: z.number().int().optional(),
+      limit: z.number().int().min(1).optional(),
       depth: z.number().int().min(1).max(3).optional(),
       compact: z.boolean().optional(),
       project: z.string().optional(),
@@ -72,9 +73,9 @@ export const VAULT_TOOL_SCHEMAS = {
     .object({
       ref: z.string(),
       symbol: z.string().optional(),
-      startLine: z.number().int().optional(),
-      endLine: z.number().int().optional(),
-      maxLines: z.number().int().optional(),
+      startLine: z.number().int().min(1).optional(),
+      endLine: z.number().int().min(1).optional(),
+      maxLines: z.number().int().min(1).optional(),
       stripLicense: z.boolean().optional(),
       project: z.string().optional(),
       packId: z.string().optional(),
@@ -184,7 +185,7 @@ export function createEmbeddedMcpServer(opts: EmbeddedMcpServerOptions): McpServ
     { instructions: MCP_SERVER_INSTRUCTIONS },
   );
 
-  const pdf = new LocalPdfSessions();
+  const pdf = opts.pdfSessions ?? new LocalPdfSessions();
   const queryService = new QueryService(opts.vault, opts.db, opts.defaultScope, pdf);
   server.server.onclose = () => { void pdf.close(); };
   const isPinned = Boolean(
@@ -338,11 +339,13 @@ export async function runStdioMcpFromArgs(argv: readonly string[]): Promise<void
     }
   };
 
+  const pdf = new LocalPdfSessions();
   try {
     const server = await startStdioMcpServer({
       vault,
       db,
       defaultScope: parsed.defaultScope,
+      pdfSessions: pdf,
     });
 
     const onclose = server.server.onclose;
@@ -355,6 +358,7 @@ export async function runStdioMcpFromArgs(argv: readonly string[]): Promise<void
       try {
         await server.close();
       } finally {
+        await pdf.close().catch(() => {});
         closeDb();
       }
       process.exit(0);
@@ -367,6 +371,7 @@ export async function runStdioMcpFromArgs(argv: readonly string[]): Promise<void
       void shutdown();
     });
   } catch (err) {
+    await pdf.close().catch(() => {});
     closeDb();
     throw err;
   }

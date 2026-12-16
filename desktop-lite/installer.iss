@@ -1,6 +1,6 @@
 ﻿; Embedded Vault Lite Windows Installer (Inno Setup 6)
 #ifndef AppVersion
-  #define AppVersion "0.2.0"
+  #define AppVersion "0.3.0"
 #endif
 #ifndef SourceDir
   #define SourceDir "..\release\Embedded-Vault-lite-win-x64"
@@ -9,7 +9,7 @@
   #define OutputDir "..\release"
 #endif
 #ifndef OutputBaseFilename
-  #define OutputBaseFilename "Embedded-Vault-0.2.0-lite-win-x64-Setup"
+  #define OutputBaseFilename "Embedded-Vault-0.3.0-lite-win-x64-Setup"
 #endif
 
 [Setup]
@@ -27,7 +27,7 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 OutputDir={#OutputDir}
 OutputBaseFilename={#OutputBaseFilename}
-SetupIconFile=..\desktop\icon.ico
+SetupIconFile=icon.ico
 UninstallDisplayIcon={app}\Embedded Vault.exe
 UninstallDisplayName=Embedded Vault
 Compression=lzma2/ultra64

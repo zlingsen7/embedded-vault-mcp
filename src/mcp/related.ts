@@ -120,20 +120,35 @@ export function collectRelated(db: VaultDb, scope: RefScope, opts: ManualRequest
   let entities = !register ? db.relatedEntities(scope, "function", query) : [];
   if (!register && !entities.length) entities = db.relatedEntities(scope, "example", directory);
   if (!register && !entities.length && query) {
-    const qualified = query.match(/^([a-z]+\d+)_([a-z][a-z0-9_]*)$/i);
+    const qualified = !peripheral ? query.match(/^([a-z][a-z0-9]*)_([a-z][a-z0-9_]*)$/i) : null;
     if (qualified) {
-      peripheral = qualified[1].toUpperCase();
-      register = qualified[2].toUpperCase();
-    } else if (peripheral) {
-      register = query.toUpperCase();
-    } else {
-      const matches = db.relatedEntities(scope, "register", query);
-      if (matches.length) return ambiguous(matches, query);
+      const candPeriph = qualified[1].toUpperCase();
+      const candReg = qualified[2].toUpperCase();
+      const matchedRegs = db.relatedEntities(scope, "register", candReg, candPeriph);
+      const hasRegister = matchedRegs.length > 0
+        || db.findCodeRefs(scope, { kind: "register", target: candReg, peripheral: candPeriph }).length > 0;
+      if (hasRegister || /^[a-z]+\d+$/i.test(qualified[1])) {
+        peripheral = candPeriph;
+        register = candReg;
+        entities = matchedRegs;
+      }
+    }
+    if (!register) {
+      if (peripheral) {
+        register = query.toUpperCase();
+      } else {
+        const matches = db.relatedEntities(scope, "register", query);
+        if (matches.length) return ambiguous(matches, query);
+      }
     }
   }
   if (register) {
-    entities = db.relatedEntities(scope, "register", register, peripheral);
-    if (!peripheral) return ambiguous(entities, register);
+    if (!entities.length) entities = db.relatedEntities(scope, "register", register, peripheral);
+    if (!peripheral) {
+      return entities.length
+        ? ambiguous(entities, register)
+        : { subject: register + " · 未找到精确定义", links };
+    }
   }
   const subject = register ? peripheral + "." + register : query;
   if (new Set(entities.map(group)).size > 1) return ambiguous(entities, subject);
@@ -253,7 +268,10 @@ export function collectRelated(db: VaultDb, scope: RefScope, opts: ManualRequest
   const ordered = links.sort((a, b) => a.rank - b.rank || compareRefs(a.ref, b.ref)
     || a.reason.localeCompare(b.reason));
   const unique = new Map<string, Link>();
-  for (const link of ordered) unique.set(link.ref + "\n" + link.reason, link);
+  for (const link of ordered) {
+    const key = link.ref + "\n" + link.reason;
+    if (!unique.has(key)) unique.set(key, link);
+  }
   const title = subject + (!root ? " · 未找到精确定义" : "");
   return {
     subject: title, links: [...unique.values()], limited,

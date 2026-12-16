@@ -37,7 +37,7 @@ export function resolveSafePath(baseDir: string, relPath: string): string {
   if (baseDir.includes("\0") || relPath.includes("\0")) {
     throw new Error("Path contains null byte");
   }
-  if (path.isAbsolute(relPath)) {
+  if (path.isAbsolute(relPath) || /^[a-zA-Z]:/.test(relPath)) {
     throw new Error(`Path traversal rejected: absolute path "${relPath}" is not allowed`);
   }
 
@@ -49,12 +49,20 @@ export function resolveSafePath(baseDir: string, relPath: string): string {
     throw new Error(`Path traversal rejected: "${relPath}" escapes "${baseDir}"`);
   }
 
-  // Check the nearest existing ancestor, including junctions on Windows.
   let probe = resolvedTarget;
-  while (probe !== resolvedBase && !fs.existsSync(probe)) {
-    const parent = path.dirname(probe);
-    if (parent === probe) break;
-    probe = parent;
+  let nearestLstat: fs.Stats | null = null;
+  while (probe !== resolvedBase) {
+    try {
+      nearestLstat = fs.lstatSync(probe);
+      break;
+    } catch {
+      const parent = path.dirname(probe);
+      if (parent === probe) break;
+      probe = parent;
+    }
+  }
+  if (nearestLstat && nearestLstat.isSymbolicLink()) {
+    throw new Error(`Symlink traversal rejected: "${relPath}" traverses a symlink`);
   }
   if (probe !== resolvedBase && fs.existsSync(resolvedBase)) {
     const realRel = path.relative(fs.realpathSync.native(resolvedBase), fs.realpathSync.native(probe));
@@ -233,20 +241,35 @@ export class VaultManager {
     return structuredClone(this.manifestSnapshot());
   }
 
+  getPackEntry(
+    manifest: VaultManifest,
+    kind: PackKind,
+    slug: string,
+  ): VaultManifest["chips"][string] | VaultManifest["projects"][string] | undefined {
+    switch (kind) {
+      case "chip":
+        return manifest.chips[slug];
+      case "component":
+        return manifest.components[slug];
+      case "board":
+        return manifest.boards[slug];
+      case "project":
+        return manifest.projects[slug];
+      default: {
+        const _exhaustive: never = kind;
+        throw new Error(`Unsupported pack kind: ${String(_exhaustive)}`);
+      }
+    }
+  }
+
   packNames(packIds: PackId[]): Map<PackId, string> {
     const manifest = this.manifestSnapshot();
-    return new Map(packIds.map(id => {
-      const { kind, slug } = parsePackId(id);
-      const entries =
-        kind === "chip"
-          ? manifest.chips
-          : kind === "component"
-            ? manifest.components
-            : kind === "board"
-              ? manifest.boards
-              : manifest.projects;
-      return [id, entries[slug]?.name ?? ""];
-    }));
+    return new Map(
+      packIds.map((id) => {
+        const { kind, slug } = parsePackId(id);
+        return [id, this.getPackEntry(manifest, kind, slug)?.name ?? ""];
+      }),
+    );
   }
 
   writeManifest(manifest: VaultManifest): void {

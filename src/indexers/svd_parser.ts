@@ -9,6 +9,7 @@ const svdParser = new XMLParser({
   attributeNamePrefix: "@_",
   parseTagValue: false,
   parseAttributeValue: false,
+  processEntities: false,
   trimValues: true,
   isArray: (tagName) => ARRAY_TAGS.has(tagName),
 });
@@ -207,8 +208,10 @@ export function parseSvdRegisters(xmlContent: string): RegisterInput[] {
     if (!name) {
       continue;
     }
+    if (!byName.has(name)) {
+      orderedNames.push(name);
+    }
     byName.set(name, pNode);
-    orderedNames.push(name);
   }
 
   const resolvedCache = new Map<string, RegisterInput[]>();

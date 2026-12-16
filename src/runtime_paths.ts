@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -68,11 +69,22 @@ export function resolveNodeCommand(metaUrl: string): string {
 }
 
 function isDirWritable(dir: string): boolean {
+  const probePath = path.join(
+    dir,
+    `.emb-vault-write-probe-${process.pid}-${crypto.randomUUID()}.tmp`,
+  );
+  let created = false;
   try {
-    fs.accessSync(dir, fs.constants.W_OK);
+    const fd = fs.openSync(probePath, "wx");
+    created = true;
+    fs.closeSync(fd);
     return true;
   } catch {
     return false;
+  } finally {
+    if (created) {
+      fs.rmSync(probePath, { force: true });
+    }
   }
 }
 

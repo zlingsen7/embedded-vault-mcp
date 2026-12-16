@@ -219,7 +219,7 @@ export function isVaultBundleZip(zipBuffer: Buffer): boolean {
       return false;
     }
     const manifestBytes = unzipped[rawManifestKey];
-    if (!manifestBytes) {
+    if (!manifestBytes || manifestBytes.byteLength > MAX_BUNDLE_JSON_PROBE_BYTES) {
       return false;
     }
     const parsed: unknown = JSON.parse(strFromU8(manifestBytes));

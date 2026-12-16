@@ -155,6 +155,9 @@ export function compareSemver(a: string, b: string): number {
 }
 
 export function isTrustedGitHubUrl(rawUrl: string): boolean {
+  if (/[\r\n\0&|^%<>!`]/.test(rawUrl)) {
+    return false;
+  }
   try {
     const parsed = new URL(rawUrl);
     if (parsed.protocol !== "https:") return false;
@@ -174,15 +177,47 @@ export function readAppVersion(metaUrl = import.meta.url): string {
   } catch {
     // Fallback to default version.
   }
-  return "0.2.0";
+  return "0.3.0";
+}
+
+function pickChecksumAsset(
+  assets: readonly GitHubReleaseAsset[],
+  installer: GitHubReleaseAsset | null,
+  platform: NodeJS.Platform,
+): GitHubReleaseAsset | null {
+  const checksums = assets.filter((a) => /sha256sums/i.test(a.name) && /\.txt$/i.test(a.name));
+  if (checksums.length === 0) return null;
+  if (checksums.length === 1) return checksums[0]!;
+
+  if (installer) {
+    const lowerInstaller = installer.name.toLowerCase();
+    if (lowerInstaller.includes("lite")) {
+      const liteMatch = checksums.find((a) => /lite/i.test(a.name));
+      if (liteMatch) return liteMatch;
+    }
+    if (lowerInstaller.includes("standalone")) {
+      const standaloneMatch = checksums.find((a) => /standalone/i.test(a.name));
+      if (standaloneMatch) return standaloneMatch;
+    }
+  }
+
+  const platformRegex =
+    platform === "win32"
+      ? /(win|windows)/i
+      : platform === "linux"
+        ? /linux/i
+        : /(mac|darwin|arm64)/i;
+  const platformMatch = checksums.find((a) => platformRegex.test(a.name));
+  if (platformMatch) return platformMatch;
+
+  return checksums.find((a) => /^sha256sums\.txt$/i.test(a.name)) ?? checksums[0]!;
 }
 
 export function pickReleaseAssets(
   assets: readonly GitHubReleaseAsset[],
   platform: NodeJS.Platform = process.platform,
 ): { installer: GitHubReleaseAsset | null; checksum: GitHubReleaseAsset | null } {
-  const checksum =
-    assets.find((a) => /sha256sums/i.test(a.name) && /\.txt$/i.test(a.name)) ?? null;
+  let installer: GitHubReleaseAsset | null = null;
 
   if (platform === "win32") {
     const matchers = [
@@ -194,18 +229,21 @@ export function pickReleaseAssets(
     ];
     for (const match of matchers) {
       const found = assets.find((a) => match(a.name));
-      if (found) return { installer: found, checksum };
+      if (found) {
+        installer = found;
+        break;
+      }
     }
   } else if (platform === "linux") {
-    const found =
+    installer =
       assets.find((a) => /linux.*\.(AppImage|tar\.gz|deb|zip)$/i.test(a.name)) ?? null;
-    if (found) return { installer: found, checksum };
   } else if (platform === "darwin") {
-    const found = assets.find((a) => /(mac|darwin|arm64).*\.(dmg|zip)$/i.test(a.name)) ?? null;
-    if (found) return { installer: found, checksum };
+    installer =
+      assets.find((a) => /(mac|darwin|arm64).*\.(dmg|zip)$/i.test(a.name)) ?? null;
   }
 
-  return { installer: null, checksum };
+  const checksum = pickChecksumAsset(assets, installer, platform);
+  return { installer, checksum };
 }
 
 export function parseSha256Sums(content: string, assetName: string): string | null {
@@ -226,21 +264,27 @@ function defaultLaunchInstaller(installerPath: string): void {
     stdio: "ignore",
     windowsHide: false,
   });
+  child.on("error", () => {});
   child.unref();
 }
 
 function defaultOpenExternalUrl(url: string): void {
+  if (!isTrustedGitHubUrl(url)) {
+    throw new Error(`Refusing to open untrusted external URL: "${url}"`);
+  }
   if (process.platform === "win32") {
-    const child = spawn("cmd.exe", ["/c", "start", "", url], {
+    const child = spawn("explorer.exe", [url], {
       detached: true,
       stdio: "ignore",
       windowsHide: true,
     });
+    child.on("error", () => {});
     child.unref();
     return;
   }
   const cmd = process.platform === "darwin" ? "open" : "xdg-open";
   const child = spawn(cmd, [url], { detached: true, stdio: "ignore" });
+  child.on("error", () => {});
   child.unref();
 }
 
@@ -397,6 +441,7 @@ export class UpdateManager {
         hasUpdate &&
           this.platform === "win32" &&
           downloadUrl &&
+          checksumUrl &&
           installer &&
           /\.exe$/i.test(installer.name),
       );
@@ -544,54 +589,91 @@ export class UpdateManager {
         message: "正在下载更新安装包...",
       });
 
-      let buf: Buffer;
-      if (res.body) {
-        const reader = res.body.getReader();
-        const chunks: Uint8Array[] = [];
-        let downloaded = 0;
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          if (!value || value.byteLength === 0) continue;
-          downloaded += value.byteLength;
+      if (!info.checksumUrl) {
+        throw new Error("未找到 SHA-256 校验文件，已拒绝自动执行安装包");
+      }
+
+      const safeFileName = path.basename(info.assetName).replace(/[^a-zA-Z0-9._-]/g, "_");
+      fs.mkdirSync(this.downloadDir, { recursive: true });
+      const tmpPath = path.join(
+        this.downloadDir,
+        `.${safeFileName}.tmp.${process.pid}.${crypto.randomUUID()}`,
+      );
+      let installerPath = path.join(this.downloadDir, safeFileName);
+      const hasher = crypto.createHash("sha256");
+      let downloaded = 0;
+
+      const writeStream = fs.createWriteStream(tmpPath, { flags: "wx" });
+      const closeStream = (): Promise<void> =>
+        new Promise((resolve, reject) => {
+          writeStream.once("error", reject);
+          writeStream.end(() => resolve());
+        });
+      const writeChunk = (chunk: Uint8Array): Promise<void> =>
+        new Promise((resolve, reject) => {
+          const ok = writeStream.write(chunk, (err) => {
+            if (err) reject(err);
+          });
+          if (ok) {
+            resolve();
+          } else {
+            writeStream.once("drain", resolve);
+            writeStream.once("error", reject);
+          }
+        });
+
+      try {
+        if (res.body) {
+          const reader = res.body.getReader();
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (!value || value.byteLength === 0) continue;
+            downloaded += value.byteLength;
+            if (downloaded > MAX_INSTALLER_BYTES) {
+              await reader.cancel().catch(() => {});
+              throw new Error("更新安装包体积超出安全限制");
+            }
+            hasher.update(value);
+            await writeChunk(value);
+            const pct = totalBytes ? Math.min(100, Math.round((downloaded / totalBytes) * 100)) : null;
+            this.setProgress({
+              phase: "downloading",
+              downloadedBytes: downloaded,
+              totalBytes,
+              percent: pct,
+              assetName: info.assetName,
+              message: pct !== null ? `正在下载更新安装包（${pct}%）...` : "正在下载更新安装包...",
+            });
+          }
+        } else {
+          const buf = Buffer.from(await res.arrayBuffer());
+          downloaded = buf.byteLength;
           if (downloaded > MAX_INSTALLER_BYTES) {
-            await reader.cancel().catch(() => {});
             throw new Error("更新安装包体积超出安全限制");
           }
-          chunks.push(value);
-          const pct = totalBytes ? Math.min(100, Math.round((downloaded / totalBytes) * 100)) : null;
+          hasher.update(buf);
+          await writeChunk(buf);
           this.setProgress({
             phase: "downloading",
             downloadedBytes: downloaded,
-            totalBytes,
-            percent: pct,
+            totalBytes: totalBytes ?? downloaded,
+            percent: 100,
             assetName: info.assetName,
-            message: pct !== null ? `正在下载更新安装包（${pct}%）...` : "正在下载更新安装包...",
+            message: "下载完成（100%）",
           });
         }
-        buf = Buffer.concat(chunks);
-      } else {
-        buf = Buffer.from(await res.arrayBuffer());
-        this.setProgress({
-          phase: "downloading",
-          downloadedBytes: buf.byteLength,
-          totalBytes: totalBytes ?? buf.byteLength,
-          percent: 100,
-          assetName: info.assetName,
-          message: "下载完成（100%）",
-        });
-      }
 
-      if (buf.byteLength === 0 || buf.byteLength > MAX_INSTALLER_BYTES) {
-        throw new Error("下载的更新安装包大小异常");
-      }
+        await closeStream();
 
-      let sha256Verified = false;
-      if (info.checksumUrl) {
+        if (downloaded === 0 || downloaded > MAX_INSTALLER_BYTES) {
+          throw new Error("下载的更新安装包大小异常");
+        }
+
         this.setProgress({
           phase: "verifying",
-          downloadedBytes: buf.byteLength,
-          totalBytes: buf.byteLength,
+          downloadedBytes: downloaded,
+          totalBytes: downloaded,
           percent: 100,
           assetName: info.assetName,
           message: "正在校验安装包 SHA-256 完整性...",
@@ -601,37 +683,56 @@ export class UpdateManager {
           headers: { "User-Agent": `embedded-vault/${this.currentVersion}` },
           signal: AbortSignal.timeout(CHECK_TIMEOUT_MS),
         });
-        if (sumRes.ok) {
-          const expected = parseSha256Sums(await sumRes.text(), info.assetName);
-          if (expected) {
-            const actual = crypto.createHash("sha256").update(buf).digest("hex");
-            if (actual !== expected) {
-              throw new Error("更新安装包 SHA-256 校验失败，已中止安装");
-            }
-            sha256Verified = true;
-          }
+        if (!sumRes.ok) {
+          throw new Error(`下载 SHA-256 校验文件失败（HTTP ${sumRes.status}），已中止安装`);
         }
+        if (sumRes.url) {
+          this.assertUrlAllowed(sumRes.url);
+        }
+        const expected = parseSha256Sums(await sumRes.text(), info.assetName);
+        if (!expected) {
+          throw new Error(`SHA-256 校验文件中未包含 "${info.assetName}"，已中止安装`);
+        }
+        const actual = hasher.digest("hex");
+        if (actual !== expected) {
+          throw new Error("更新安装包 SHA-256 校验失败，已中止安装");
+        }
+
+        this.setProgress({
+          phase: "launching",
+          downloadedBytes: downloaded,
+          totalBytes: downloaded,
+          percent: 100,
+          assetName: info.assetName,
+          message: "正在启动安装程序...",
+        });
+
+        try {
+          fs.renameSync(tmpPath, installerPath);
+        } catch (renameErr) {
+          const code = (renameErr as NodeJS.ErrnoException)?.code;
+          if (code !== "EPERM" && code !== "EBUSY") {
+            throw renameErr;
+          }
+          const ext = path.extname(safeFileName);
+          const stem = ext ? safeFileName.slice(0, -ext.length) : safeFileName;
+          installerPath = path.join(
+            this.downloadDir,
+            `${stem}-${actual.slice(0, 8)}-${Date.now()}${ext}`,
+          );
+          fs.renameSync(tmpPath, installerPath);
+        }
+      } catch (innerErr) {
+        writeStream.destroy();
+        fs.rmSync(tmpPath, { force: true });
+        throw innerErr;
       }
-
-      this.setProgress({
-        phase: "launching",
-        downloadedBytes: buf.byteLength,
-        totalBytes: buf.byteLength,
-        percent: 100,
-        assetName: info.assetName,
-        message: "正在启动安装程序...",
-      });
-
-      const safeFileName = path.basename(info.assetName).replace(/[^a-zA-Z0-9._-]/g, "_");
-      fs.mkdirSync(this.downloadDir, { recursive: true });
-      const installerPath = path.join(this.downloadDir, safeFileName);
-      fs.writeFileSync(installerPath, buf);
 
       this.launchInstaller(installerPath);
       this.setProgress({
         phase: "done",
-        downloadedBytes: buf.byteLength,
-        totalBytes: buf.byteLength,
+        downloadedBytes: downloaded,
+        totalBytes: downloaded,
         percent: 100,
         assetName: info.assetName,
         message: "已启动安装程序，请按向导完成更新",
@@ -643,7 +744,7 @@ export class UpdateManager {
         releaseUrl: info.releaseUrl,
         installerPath,
         assetName: info.assetName,
-        sha256Verified,
+        sha256Verified: true,
       };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);

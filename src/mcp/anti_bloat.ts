@@ -205,12 +205,21 @@ export function sliceSourceWithBudget(
     if (usedChars + sepLen + formatted.length > maxChars - reserve) {
       if (linesReturned === 0) {
         const lineSuffix = "... [line truncated]";
-        const budget = Math.max(
-          16,
-          maxChars - usedChars - sepLen - (hasMoreAfter ? footerReserve : 0) - lineSuffix.length,
-        );
-        parts.push(`${formatted.slice(0, budget)}${lineSuffix}`);
-        linesReturned = 1;
+        const available = maxChars - usedChars - sepLen - reserve - lineSuffix.length;
+        let emitted: string;
+        if (available >= 1) {
+          emitted = `${formatted.slice(0, available)}${lineSuffix}`;
+        } else {
+          const hardAvail = Math.max(0, maxChars - usedChars - sepLen);
+          emitted = hardAvail > lineSuffix.length
+            ? `${formatted.slice(0, hardAvail - lineSuffix.length)}${lineSuffix}`
+            : formatted.slice(0, hardAvail);
+        }
+        if (emitted.length > 0) {
+          parts.push(emitted);
+          usedChars += sepLen + emitted.length;
+          linesReturned = 1;
+        }
         truncated = true;
         nextStartLine = windowLines[idx + 1]?.lineNo;
       } else {
