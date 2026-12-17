@@ -1,7 +1,16 @@
 import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 
-export const CURRENT_SCHEMA_VERSION = 8;
+export const CURRENT_SCHEMA_VERSION = 9;
+
+export const MIGRATION_V9_SQL = `
+DROP INDEX IF EXISTS idx_assets_pack_basename;
+CREATE INDEX IF NOT EXISTS idx_assets_pack_basename ON assets(pack_id, basename, rel_path);
+DROP INDEX IF EXISTS idx_assets_pack_category;
+DROP INDEX IF EXISTS idx_examples_pack;
+CREATE INDEX IF NOT EXISTS idx_symbols_pack_asset ON symbols(pack_id, asset_id);
+CREATE INDEX IF NOT EXISTS idx_symbols_pack_peripheral ON symbols(pack_id, peripheral COLLATE NOCASE);
+`;
 
 export const MIGRATION_V7_SQL = `
 CREATE INDEX IF NOT EXISTS idx_registers_pack_periph_nocase ON registers(pack_id, peripheral COLLATE NOCASE);
@@ -302,6 +311,9 @@ export function applyMigrations(connection: DatabaseSync): number {
         updateStmt.run(path.posix.basename(row.rel_path), row.id);
       }
       connection.exec("CREATE INDEX IF NOT EXISTS idx_assets_pack_basename ON assets(pack_id, basename)");
+    }
+    if (currentVersion < 9) {
+      connection.exec(MIGRATION_V9_SQL);
     }
     connection
       .prepare(

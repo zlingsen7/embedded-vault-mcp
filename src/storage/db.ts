@@ -185,7 +185,16 @@ export class VaultDb {
     return stmt;
   }
 
+  optimize(): void {
+    try {
+      this.db.exec("PRAGMA optimize;");
+    } catch {
+      // Ignore read-only or busy errors during optional planner optimization.
+    }
+  }
+
   close(): void {
+    this.optimize();
     this.queryCache.close();
     this.stmtCache.clear();
     this.db.close();
@@ -596,9 +605,15 @@ export class VaultDb {
   syncExampleRefs(packId: PackId, dirs: Map<string, string>): void {
     if (!this.inTransaction) return this.runInTransaction(() => this.syncExampleRefs(packId, dirs));
     const rows = this.prepare("SELECT id, abs_path FROM assets WHERE pack_id = ? AND category = 'example'").all(packId);
-    const update = this.prepare("UPDATE code_ref_files SET example_dir = ? WHERE asset_id = ?");
-    for (const row of rows) update.run(dirs.get(row.abs_path as string) ?? null, row.id);
-    if (rows.length) this.writeVersion++;
+    const update = this.prepare(
+      "UPDATE code_ref_files SET example_dir = ? WHERE asset_id = ? AND example_dir IS NOT ?",
+    );
+    let changed = 0;
+    for (const row of rows) {
+      const nextDir = dirs.get(row.abs_path as string) ?? null;
+      changed += Number(update.run(nextDir, row.id, nextDir).changes);
+    }
+    if (changed > 0) this.writeVersion++;
   }
 
   relatedEntities(scope: RefScope, type: "function" | "register" | "example", name: string, peripheral?: string): RelatedEntity[] {
@@ -794,6 +809,27 @@ export class VaultDb {
     return Number(res.changes);
   }
 
+  countAssetsByCategory(category: AssetCategory, packIds?: string[]): number {
+    const validCategory = AssetCategorySchema.parse(category);
+    if (packIds && packIds.length === 0) {
+      return 0;
+    }
+    const filter = packFilterClause("pack_id", packIds);
+    if (!filter) {
+      return 0;
+    }
+    const conditions = ["category = ?"];
+    const params: SQLInputValue[] = [validCategory];
+    if (filter.clause) {
+      conditions.push(filter.clause);
+      params.push(...filter.params);
+    }
+    const row = this.prepare(
+      `SELECT COUNT(*) AS cnt FROM assets WHERE ${conditions.join(" AND ")}`,
+    ).get(...params);
+    return row ? (row.cnt as number) : 0;
+  }
+
   countExamplesForPack(packId: string): number {
     const validPackId = PackIdSchema.parse(packId);
     const row = this.prepare("SELECT COUNT(*) AS cnt FROM examples WHERE pack_id = ?").get(
@@ -954,7 +990,7 @@ export class VaultDb {
       params.push(SymbolKindSchema.parse(opts.kind));
     }
     if (opts.peripheral) {
-      conditions.push("LOWER(s.peripheral) = LOWER(?)");
+      conditions.push("s.peripheral = ? COLLATE NOCASE");
       params.push(opts.peripheral);
     }
 
@@ -1000,7 +1036,7 @@ export class VaultDb {
       params.push(SymbolKindSchema.parse(opts.kind));
     }
     if (opts.peripheral?.trim()) {
-      conditions.push("LOWER(peripheral) = LOWER(?)");
+      conditions.push("peripheral = ? COLLATE NOCASE");
       params.push(opts.peripheral.trim());
     }
 
@@ -1094,7 +1130,7 @@ export class VaultDb {
       params.push(...filter.params);
     }
     if (opts?.peripheral?.trim()) {
-      conditions.push("LOWER(peripheral) = LOWER(?)");
+      conditions.push("peripheral = ? COLLATE NOCASE");
       params.push(opts.peripheral.trim());
     }
 
@@ -1136,7 +1172,7 @@ export class VaultDb {
     const andPack = filter.clause ? `AND ${filter.clause}` : "";
     const params: SQLInputValue[] = [...filter.params, ...filter.params, ...examples.params];
     const rows = this.prepare(
-      `SELECT DISTINCT peripheral FROM (
+      `SELECT peripheral FROM (
          SELECT peripheral FROM symbols WHERE peripheral IS NOT NULL AND TRIM(peripheral) != '' ${andPack}
          UNION
          SELECT peripheral FROM registers WHERE peripheral IS NOT NULL AND TRIM(peripheral) != '' ${andPack}
@@ -1172,7 +1208,7 @@ export class VaultDb {
       params.push(...filter.params);
     }
     if (opts.peripheral) {
-      conditions.push("LOWER(r.peripheral) = LOWER(?)");
+      conditions.push("r.peripheral = ? COLLATE NOCASE");
       params.push(opts.peripheral);
     }
 
@@ -1211,7 +1247,7 @@ export class VaultDb {
       params.push(...filter.params);
     }
     if (opts.peripheral) {
-      conditions.push("LOWER(e.peripheral) = LOWER(?)");
+      conditions.push("e.peripheral = ? COLLATE NOCASE");
       params.push(opts.peripheral);
     }
 

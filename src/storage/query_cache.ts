@@ -19,9 +19,19 @@ function isTransientBusyError(err: unknown): boolean {
 // Separate from vault.db so read-only queries never contend with an ongoing index transaction.
 export class QueryCache {
   private connection?: DatabaseSync;
-  private statements?: { read: StatementSync; put: StatementSync; prune: StatementSync };
+  private statements?: {
+    read: StatementSync;
+    put: StatementSync;
+    prune: StatementSync;
+    count: StatementSync;
+    dataVersion: StatementSync;
+  };
   private disabled = false;
   private retryOpenAfter = 0;
+  private knownRows = -1;
+  private lastDataVersion = -1;
+  private readonly l1 = new Map<string, { value: unknown; expiresAt: number }>();
+  private static readonly MAX_L1 = 64;
   constructor(private readonly file: string, private readonly generation: () => string | undefined) {}
 
   private open() {
@@ -30,9 +40,10 @@ export class QueryCache {
     if (this.retryOpenAfter > 0 && Date.now() < this.retryOpenAfter) return;
     try {
       const db = this.connection = new DatabaseSync(this.file);
-      db.exec(`PRAGMA busy_timeout=50;
+      db.exec(`PRAGMA busy_timeout=100;
         PRAGMA journal_mode=WAL;
         PRAGMA synchronous=NORMAL;
+        PRAGMA temp_store=MEMORY;
         CREATE TABLE IF NOT EXISTS hits (
           key TEXT PRIMARY KEY, created INTEGER NOT NULL, value TEXT NOT NULL, checksum TEXT NOT NULL
         );
@@ -43,7 +54,12 @@ export class QueryCache {
         prune: db.prepare(`DELETE FROM hits WHERE created <= ? OR rowid IN (
           SELECT rowid FROM hits ORDER BY created DESC, rowid DESC LIMIT -1 OFFSET 256
         )`),
+        count: db.prepare("SELECT COUNT(*) AS n FROM hits"),
+        dataVersion: db.prepare("PRAGMA data_version"),
       };
+      this.knownRows = -1;
+      this.lastDataVersion = -1;
+      this.l1.clear();
       this.retryOpenAfter = 0;
       return this.statements;
     } catch (err) {
@@ -57,9 +73,31 @@ export class QueryCache {
   }
 
   close() {
+    this.l1.clear();
+    this.knownRows = -1;
+    this.lastDataVersion = -1;
     this.statements = undefined;
     this.connection?.close();
     this.connection = undefined;
+  }
+
+  private syncL1Version(statements: NonNullable<QueryCache["statements"]>): void {
+    const row = statements.dataVersion.get() as { data_version?: number } | undefined;
+    const version = typeof row?.data_version === "number" ? row.data_version : -1;
+    if (version !== this.lastDataVersion) {
+      this.l1.clear();
+      this.knownRows = -1;
+      this.lastDataVersion = version;
+    }
+  }
+
+  private rememberL1(key: string, value: unknown, expiresAt: number): void {
+    this.l1.delete(key);
+    if (this.l1.size >= QueryCache.MAX_L1) {
+      const oldest = this.l1.keys().next().value;
+      if (oldest !== undefined) this.l1.delete(oldest);
+    }
+    this.l1.set(key, { value, expiresAt });
   }
 
   key(parts: unknown[]): string | undefined {
@@ -75,9 +113,25 @@ export class QueryCache {
   read<T>(key?: string): T | undefined {
     if (!key) return;
     try {
-      const row = this.open()?.read.get(key, Date.now() - ttlMs);
+      const statements = this.open();
+      if (!statements) return;
+      const now = Date.now();
+      const hit = this.l1.get(key);
+      if (hit && hit.expiresAt > now) {
+        this.syncL1Version(statements);
+        const stillHit = this.l1.get(key);
+        if (stillHit && stillHit.expiresAt > now) {
+          this.l1.delete(key);
+          this.l1.set(key, stillHit);
+          return structuredClone(stillHit.value) as T;
+        }
+      }
+      const row = statements.read.get(key, now - ttlMs);
       if (row && typeof row.value === "string" && row.checksum === digest(key + row.value)) {
-        return JSON.parse(row.value) as T;
+        const parsed = JSON.parse(row.value) as T;
+        this.syncL1Version(statements);
+        this.rememberL1(key, structuredClone(parsed), now + ttlMs);
+        return parsed;
       }
     } catch { /* A missing, busy or damaged cache must not break a query. */ }
   }
@@ -94,9 +148,20 @@ export class QueryCache {
       this.connection.exec("BEGIN IMMEDIATE");
       startedTx = true;
       statements.put.run(key, now, value, digest(key + value));
-      statements.prune.run(now - ttlMs);
+      if (this.knownRows < 0) {
+        const cntRow = statements.count.get() as { n?: number } | undefined;
+        this.knownRows = typeof cntRow?.n === "number" ? cntRow.n : 257;
+      } else {
+        this.knownRows += 1;
+      }
+      if (this.knownRows > 256) {
+        statements.prune.run(now - ttlMs);
+        const cntRow = statements.count.get() as { n?: number } | undefined;
+        this.knownRows = typeof cntRow?.n === "number" ? cntRow.n : 256;
+      }
       this.connection.exec("COMMIT");
       startedTx = false;
+      this.l1.delete(key);
     } catch {
       if (startedTx) {
         try {
