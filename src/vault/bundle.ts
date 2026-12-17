@@ -35,7 +35,7 @@ import {
   validateArchiveEntryPath,
 } from "../ingest/archive.js";
 import { VaultDb } from "../storage/db.js";
-import { toPosix } from "./fs_utils.js";
+import { moveFileAcrossDevices, toPosix } from "./fs_utils.js";
 import { VaultManager, resolveSafePath } from "./layout.js";
 
 export const VAULT_BUNDLE_FORMAT = "embedded-vault-bundle" as const;
@@ -43,6 +43,10 @@ export const VAULT_BUNDLE_VERSION = 1 as const;
 export const DEFAULT_BUNDLE_MAX_BYTES = 512 * 1024 * 1024;
 const DEFAULT_BUNDLE_MAX_FILE_BYTES = 128 * 1024 * 1024;
 const DEFAULT_BUNDLE_MAX_FILES = 20_000;
+const ALREADY_COMPRESSED_EXTENSIONS = new Set([
+  ".pdf", ".png", ".jpg", ".jpeg", ".webp", ".gif",
+  ".zip", ".gz", ".tgz", ".7z", ".rar", ".bz2", ".xz",
+]);
 const MAX_BUNDLE_JSON_PROBE_BYTES = 8 * 1024 * 1024;
 const BUNDLE_MANIFEST_FILENAME = "bundle.json";
 
@@ -260,13 +264,13 @@ function walkDirFilesSafe(rootDir: string): string[] {
         continue;
       }
       const fullPath = path.join(current.abs, entry.name);
-      const realEntry = fs.realpathSync(fullPath);
-      const relReal = path.relative(realRoot, realEntry);
-      if (relReal === ".." || relReal.startsWith(`..${path.sep}`) || path.isAbsolute(relReal)) {
-        continue;
-      }
       if (entry.isDirectory()) {
         if (entry.name.toLowerCase() === "node_modules") {
+          continue;
+        }
+        const realEntry = fs.realpathSync(fullPath);
+        const relReal = path.relative(realRoot, realEntry);
+        if (relReal === ".." || relReal.startsWith(`..${path.sep}`) || path.isAbsolute(relReal)) {
           continue;
         }
         stack.push({ abs: fullPath, rel });
@@ -311,7 +315,7 @@ function localAssetZipPrefix(
 
 function pickUniqueZipPath(
   candidatePath: string,
-  existingFiles: Record<string, Uint8Array>,
+  existingFiles: Record<string, unknown>,
 ): string {
   if (!Object.hasOwn(existingFiles, candidatePath)) {
     return candidatePath;
@@ -438,7 +442,7 @@ export function exportVaultBundle(
     }
   }
 
-  const zipFiles: Record<string, Uint8Array> = {};
+  const zipFiles: Record<string, Uint8Array | [Uint8Array, { level: 0 }]> = {};
   const confirmed: NonNullable<VaultBundleManifest["confirmed"]> = {};
   let fileCount = 0;
   let totalBytes = 0;
@@ -451,7 +455,9 @@ export function exportVaultBundle(
     if (totalBytes + data.length > maxBytes) {
       throw new Error(`Vault bundle exceeds maxBytes limit (${maxBytes} bytes)`);
     }
-    zipFiles[cleanZipPath] = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+    const view = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+    const ext = path.posix.extname(cleanZipPath).toLowerCase();
+    zipFiles[cleanZipPath] = ALREADY_COMPRESSED_EXTENSIONS.has(ext) ? [view, { level: 0 }] : view;
     fileCount += 1;
     totalBytes += data.length;
   };
@@ -1010,12 +1016,24 @@ export async function importVaultBundle(
       vault.writeManifest(manifest);
 
       const packFiles = filesByPack.get(item.packId) ?? [];
+      const catDirCache = new Map<AssetCategory, string>();
+      const createdDirs = new Set<string>();
+      const importedDestByRel = new Map<string, string>();
       for (const file of packFiles) {
         assertValidWindowsTargetPath(file.subRel);
-        const catDir = vault.categoryDir(item.kind, item.slug, file.category);
+        let catDir = catDirCache.get(file.category);
+        if (!catDir) {
+          catDir = vault.categoryDir(item.kind, item.slug, file.category);
+          catDirCache.set(file.category, catDir);
+        }
         const destAbs = resolveSafePath(catDir, file.subRel);
-        fs.mkdirSync(path.dirname(destAbs), { recursive: true });
-        fs.copyFileSync(file.srcAbs, destAbs);
+        const parentDir = path.dirname(destAbs);
+        if (!createdDirs.has(parentDir)) {
+          fs.mkdirSync(parentDir, { recursive: true });
+          createdDirs.add(parentDir);
+        }
+        moveFileAcrossDevices(file.srcAbs, destAbs);
+        importedDestByRel.set(fileKey(`${CATEGORY_SUBDIRS[file.category]}/${file.subRel}`), destAbs);
         filesImported += 1;
       }
 
@@ -1027,7 +1045,10 @@ export async function importVaultBundle(
           const entry = incoming.get(key);
           const old = files.get(key);
           if (entry) files.set(key, entry);
-          else if (old && old.sha256 !== sha256File(file.srcAbs)) files.delete(key);
+          else if (old) {
+            const destAbs = importedDestByRel.get(key);
+            if (!destAbs || old.sha256 !== sha256File(destAbs)) files.delete(key);
+          }
         }
       }, () => indexer.indexPack(item.kind, item.slug, { force: true }));
       indexResults.push(idxRes);

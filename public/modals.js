@@ -123,12 +123,20 @@ export function openUpdateModal(opts = {}) {
   let busy = false;
   let restarting = false;
   let pollTimer = null;
+  let pollController = null;
+  let polling = false;
+  let lastUpdatedAt = "";
   let modalOpen = true;
 
   const stopPolling = () => {
+    polling = false;
     if (pollTimer !== null) {
-      clearInterval(pollTimer);
+      clearTimeout(pollTimer);
       pollTimer = null;
+    }
+    if (pollController) {
+      pollController.abort();
+      pollController = null;
     }
   };
 
@@ -163,9 +171,20 @@ export function openUpdateModal(opts = {}) {
 
   const pollOnce = async () => {
     try {
-      const prog = await apiJson("/api/update/progress");
-      if (modalOpen) renderProgress(prog);
+      pollController = new AbortController();
+      const prog = await apiJson("/api/update/progress", { signal: pollController.signal });
+      if (modalOpen && prog && prog.updatedAt !== lastUpdatedAt) {
+        lastUpdatedAt = prog.updatedAt || "";
+        renderProgress(prog);
+      }
     } catch {}
+  };
+  const schedulePoll = () => {
+    if (!polling || !modalOpen) return;
+    pollTimer = setTimeout(async () => {
+      await pollOnce();
+      schedulePoll();
+    }, 200);
   };
 
   const startDownload = async () => {
@@ -174,7 +193,8 @@ export function openUpdateModal(opts = {}) {
     renderModalBody();
     renderProgress({ phase: "downloading", downloadedBytes: 0, totalBytes: state.updateInfo?.assetSizeBytes ?? null, percent: 0, message: "正在连接 GitHub 下载安装包..." });
     stopPolling();
-    pollTimer = setInterval(() => { void pollOnce(); }, 200);
+    polling = true;
+    schedulePoll();
     try {
       const res = await triggerApplyUpdate();
       if (res?.willRestart) {

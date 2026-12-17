@@ -42,6 +42,19 @@ export function cancelScheduledSearchRender() {
   }
 }
 
+const MAX_PACK_CACHE_ENTRIES = 12;
+const INSPECT_PAGE_SIZE = 100;
+let inspectAssetReqSeq = 0;
+
+function setPackCacheEntry(packId, entry) {
+  state.packCache.delete(packId);
+  if (state.packCache.size >= MAX_PACK_CACHE_ENTRIES) {
+    const oldest = state.packCache.keys().next().value;
+    if (oldest !== undefined) state.packCache.delete(oldest);
+  }
+  state.packCache.set(packId, entry);
+}
+
 function preparePackAssets(assets) {
   for (const asset of assets) {
     asset._searchKey = [asset.relPath, ...Object.values(asset.metadata ?? {})].join(" ").toLowerCase();
@@ -100,7 +113,7 @@ export async function openPackView(packId) {
     if (cached && etag && etag === cached.etag) return;
 
     const assets = preparePackAssets(data.assets || []);
-    state.packCache.set(packId, { etag, assets });
+    setPackCacheEntry(packId, { etag, assets });
 
     if (state.activeView !== "pack" || state.activePackId !== packId || state.packFetchSeq !== reqSeq) return;
     state.packLoading = false;
@@ -589,12 +602,38 @@ export function openNoteModal(packId, existingAsset, existingContent = "") {
   }, 20);
 }
 
-const buildInspectSection = (summaryText, rows) =>
-  el("details", { className: "inspect-section" }, el("summary", { text: summaryText }), el("table", { className: "review-table" }, el("tbody", {}, rows)));
+const buildLazyInspectSection = (summaryText, items, renderRow) => {
+  const tbody = el("tbody", {});
+  const table = el("table", { className: "review-table" }, tbody);
+  const moreWrap = el("div", { attrs: { style: "margin-top:8px" } });
+  const details = el("details", { className: "inspect-section" }, el("summary", { text: summaryText }), table, moreWrap);
+  let rendered = 0;
+  const renderMore = () => {
+    const end = Math.min(items.length, rendered + INSPECT_PAGE_SIZE);
+    const frag = document.createDocumentFragment();
+    for (let i = rendered; i < end; i += 1) {
+      frag.appendChild(renderRow(items[i]));
+    }
+    tbody.appendChild(frag);
+    rendered = end;
+    clearNode(moreWrap);
+    if (rendered < items.length) {
+      moreWrap.appendChild(
+        btn(`加载更多 (${rendered} / ${items.length})`, renderMore, "btn ghost small"),
+      );
+    }
+  };
+  details.addEventListener("toggle", () => {
+    if (details.open && rendered === 0) renderMore();
+  });
+  return details;
+};
 
 export async function openInspectAssetModal(asset) {
+  const reqSeq = ++inspectAssetReqSeq;
   try {
     const data = await apiJson(`/api/assets/content?packId=${encodeURIComponent(asset.packId)}&relPath=${encodeURIComponent(asset.relPath)}`);
+    if (reqSeq !== inspectAssetReqSeq) return;
     if (asset.category === "note" && asset.origin === "vault" && !data.isBinary) return openNoteModal(asset.packId, asset, data.content || "");
 
     const body = el(
@@ -623,26 +662,29 @@ export async function openInspectAssetModal(asset) {
     }
 
     if (data.symbols?.length > 0) {
-      body.appendChild(buildInspectSection(
+      body.appendChild(buildLazyInspectSection(
         `符号 (${data.symbols.length})`,
-        data.symbols.map((s) => el("tr", {},
+        data.symbols,
+        (s) => el("tr", {},
           el("td", { className: "review-path", text: s.name }),
           el("td", { className: "review-meta", text: `${s.kind} · L${s.startLine}-${s.endLine}` }),
-          el("td", { className: "review-meta mono", text: s.signature }))),
+          el("td", { className: "review-meta mono", text: s.signature })),
       ));
     }
     if (data.registers?.length > 0) {
-      body.appendChild(buildInspectSection(
+      body.appendChild(buildLazyInspectSection(
         `寄存器 (${data.registers.length})`,
-        data.registers.map((r) => el("tr", {},
+        data.registers,
+        (r) => el("tr", {},
           el("td", { className: "review-path", text: `${r.peripheral}.${r.registerName}` }),
           el("td", { className: "review-meta mono", text: r.addressOffset }),
-          el("td", { className: "review-meta", text: `${r.fields?.length || 0} 位域` }))),
+          el("td", { className: "review-meta", text: `${r.fields?.length || 0} 位域` })),
       ));
     }
 
     showModal(asset.relPath, body, footer, { wide: true });
   } catch (err) {
+    if (reqSeq !== inspectAssetReqSeq) return;
     showToast(`读取失败：${err.message}`, "error");
   }
 }

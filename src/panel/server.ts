@@ -3,6 +3,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
+import { promisify } from "node:util";
 import zlib from "node:zlib";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
@@ -187,26 +188,35 @@ const QueryBodySchema = z.object({
   params: z.record(z.string(), z.unknown()).optional(),
 });
 
+const gzipAsync = promisify(zlib.gzip);
 let cachedSchemaTokenEstimate: number | null = null;
+let cachedSchemaTokenPromise: Promise<number> | null = null;
 
 async function getSchemaTokenEstimate(vault: VaultManager, db: VaultDb): Promise<number> {
   if (cachedSchemaTokenEstimate !== null) {
     return cachedSchemaTokenEstimate;
   }
-  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-  const mcpServer = createEmbeddedMcpServer({ vault, db });
-  const client = new Client({ name: "panel-schema-probe", version: "0.3.3" });
-  try {
-    await mcpServer.connect(serverTransport);
-    await client.connect(clientTransport);
-    const listed = await client.listTools();
-    cachedSchemaTokenEstimate =
-      estimateTokens(JSON.stringify(listed.tools)) + estimateTokens(MCP_SERVER_INSTRUCTIONS);
-    return cachedSchemaTokenEstimate;
-  } finally {
-    await client.close().catch(() => {});
-    await mcpServer.close().catch(() => {});
+  if (cachedSchemaTokenPromise) {
+    return cachedSchemaTokenPromise;
   }
+  cachedSchemaTokenPromise = (async () => {
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const mcpServer = createEmbeddedMcpServer({ vault, db });
+    const client = new Client({ name: "panel-schema-probe", version: "0.3.3" });
+    try {
+      await mcpServer.connect(serverTransport);
+      await client.connect(clientTransport);
+      const listed = await client.listTools();
+      cachedSchemaTokenEstimate =
+        estimateTokens(JSON.stringify(listed.tools)) + estimateTokens(MCP_SERVER_INSTRUCTIONS);
+      return cachedSchemaTokenEstimate;
+    } finally {
+      cachedSchemaTokenPromise = null;
+      await client.close().catch(() => {});
+      await mcpServer.close().catch(() => {});
+    }
+  })();
+  return cachedSchemaTokenPromise;
 }
 
 function assertPackExistsInManifest(vault: VaultManager, kind: PackKind, slug: string): void {
@@ -450,7 +460,7 @@ async function readMultipartUploadedFiles(
   const fetchReq = new Request(`http://127.0.0.1${routeLabel}`, {
     method: "POST",
     headers,
-    body: new Uint8Array(rawBody),
+    body: new Uint8Array(rawBody.buffer as ArrayBuffer, rawBody.byteOffset, rawBody.byteLength),
   });
   let formData: FormData;
   try {
@@ -519,7 +529,7 @@ async function stageInspectedBundle(
   fs.mkdirSync(stagingRoot, { recursive: true });
   const bundleId = crypto.randomUUID();
   const stagedPath = resolveSafePath(stagingRoot, `bundle-${bundleId}.zip`);
-  fs.writeFileSync(stagedPath, zipBuffer);
+  await fs.promises.writeFile(stagedPath, zipBuffer);
   return { bundleId, ...inspectResult };
 }
 
@@ -585,12 +595,12 @@ function acceptsGzip(req: http.IncomingMessage): boolean {
   return /\bgzip\b/i.test(raw) && !/\bgzip\s*;\s*q=0(?:\.0+)?(?:\s|,|$)/i.test(raw);
 }
 
-function sendCachedPayload(
+async function sendCachedPayload(
   req: http.IncomingMessage,
   res: http.ServerResponse,
   entry: CachedPayload,
   contentType: string,
-): void {
+): Promise<void> {
   if (etagMatches(req.headers["if-none-match"], entry.etag)) {
     res.writeHead(304, {
       ...SECURITY_HEADERS,
@@ -603,7 +613,13 @@ function sendCachedPayload(
     return;
   }
 
-  const useGzip = Boolean(entry.gzip) && acceptsGzip(req);
+  let useGzip = false;
+  if (acceptsGzip(req) && entry.raw.length >= GZIP_MIN_BYTES) {
+    if (!entry.gzip) {
+      entry.gzip = await gzipAsync(entry.raw, { level: 1 });
+    }
+    useGzip = true;
+  }
   const payload = useGzip ? entry.gzip! : entry.raw;
   const headers: http.OutgoingHttpHeaders = {
     ...SECURITY_HEADERS,
@@ -778,7 +794,6 @@ export function createPanelServer(opts: PanelServerOptions): PanelServerHandle {
     const entry: ApiResponseCacheEntry = {
       versionKey,
       raw,
-      ...(raw.length >= GZIP_MIN_BYTES ? { gzip: zlib.gzipSync(raw) } : {}),
       etag: createEtag(raw),
     };
     if (apiResponseCache.has(routeKey)) {
@@ -820,13 +835,13 @@ export function createPanelServer(opts: PanelServerOptions): PanelServerHandle {
       const versionKey = `${getManifestStatKey(vault)}|${db.getChangeVersion()}`;
       const cached = getCachedApiResponse("overview", versionKey);
       if (cached) {
-        sendCachedPayload(req, res, cached, "application/json; charset=utf-8");
+        await sendCachedPayload(req, res, cached, "application/json; charset=utf-8");
         return;
       }
 
       const manifest = vault.readManifest();
       const stats = db.getStats();
-      const pdfCount = db.listAssets({ category: "pdf" }).length;
+      const pdfCount = db.countAssetsByCategory("pdf");
       const dbSizeBytes = fs.existsSync(vault.dbPath) ? fs.statSync(vault.dbPath).size : 0;
       const entry = setCachedApiResponse("overview", versionKey, {
         appVersion: updater.currentVersion,
@@ -838,7 +853,7 @@ export function createPanelServer(opts: PanelServerOptions): PanelServerHandle {
         dbSizeBytes,
         schemaTokenEstimate,
       });
-      sendCachedPayload(req, res, entry, "application/json; charset=utf-8");
+      await sendCachedPayload(req, res, entry, "application/json; charset=utf-8");
     }),
 
     compileRoute("GET", "/api/update/check", async ({ res, url }) => {
@@ -1055,7 +1070,7 @@ export function createPanelServer(opts: PanelServerOptions): PanelServerHandle {
       sendJson(res, 200, { discarded: true, bundleId });
     }),
 
-    compileRoute("GET", "/api/packs/:packId/assets", ({ req, res, params, url }) => {
+    compileRoute("GET", "/api/packs/:packId/assets", async ({ req, res, params, url }) => {
       const { kind, slug } = parsePackId(params.packId ?? "");
       assertPackExistsInManifest(vault, kind, slug);
       const packId = makePackId(kind, slug);
@@ -1066,7 +1081,7 @@ export function createPanelServer(opts: PanelServerOptions): PanelServerHandle {
       const versionKey = `${getManifestStatKey(vault)}|${db.getChangeVersion()}`;
       const cached = getCachedApiResponse(routeKey, versionKey);
       if (cached) {
-        sendCachedPayload(req, res, cached, "application/json; charset=utf-8");
+        await sendCachedPayload(req, res, cached, "application/json; charset=utf-8");
         return;
       }
 
@@ -1089,7 +1104,7 @@ export function createPanelServer(opts: PanelServerOptions): PanelServerHandle {
       });
       const examples = db.listExamples({ packIds: [packId], limit: 200 });
       const entry = setCachedApiResponse(routeKey, versionKey, { packId, assets, examples });
-      sendCachedPayload(req, res, entry, "application/json; charset=utf-8");
+      await sendCachedPayload(req, res, entry, "application/json; charset=utf-8");
     }),
 
     compileRoute("GET", "/api/assets/content", ({ res, url }) => {
@@ -1260,7 +1275,7 @@ export function createPanelServer(opts: PanelServerOptions): PanelServerHandle {
           };
           staticCache.set(fileAbs, cached);
         }
-        sendCachedPayload(req, res, cached, cached.contentType);
+        await sendCachedPayload(req, res, cached, cached.contentType);
         return;
       }
 
