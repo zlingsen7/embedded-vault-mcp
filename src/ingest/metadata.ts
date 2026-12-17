@@ -46,10 +46,41 @@ const rank = { high: 3, medium: 2, low: 1 };
 const parent = (name: string) => name.slice(0, Math.max(0, name.lastIndexOf("/")));
 const basename = (name: string) => name.slice(name.lastIndexOf("/") + 1);
 
+const XML_COMMENT_FILE_RE = /\.(?:xml|svd|html?|md)$/i;
+const IDF_CMAKE_PART_RES = ["MAJOR", "MINOR", "PATCH"].map(
+  (part) => new RegExp(`^[ \\t]*set[ \\t]*\\([ \\t]*IDF_VERSION_${part}[ \\t]+"?(\\d{1,5})"?[ \\t]*\\)`, "im"),
+);
+const IDF_HEADER_PART_RES = ["MAJOR", "MINOR", "PATCH"].map(
+  (part) => new RegExp(`^[ \\t]*#[ \\t]*define[ \\t]+ESP_IDF_VERSION_${part}[ \\t]+\\(?(\\d{1,5})\\)?(?:[ \\t\\r]|$)`, "im"),
+);
+const SDKCONFIG_TARGET_RE = /^[ \t]*CONFIG_IDF_TARGET[ \t]*=[ \t]*["']?(esp32(?:[a-z]\d+)?|esp8266)["']?[ \t\r]*$/im;
+const IOC_USER_NAME_RE = /^[ \t]*Mcu\.UserName[ \t]*=[ \t]*(STM32[A-Z0-9]+)[ \t\r]*$/im;
+const IOC_NAME_RE = /^[ \t]*Mcu\.Name[ \t]*=[ \t]*(STM32[A-Z0-9]+)[ \t\r]*$/im;
+
+function stripDelimitedComments(text: string, open: string, close: string): string {
+  let start = text.indexOf(open);
+  if (start === -1) return text;
+  let out = "";
+  let cursor = 0;
+  while (start !== -1) {
+    out += text.slice(cursor, start);
+    const end = text.indexOf(close, start + open.length);
+    if (end === -1) {
+      return out + text.slice(start);
+    }
+    cursor = end + close.length;
+    start = text.indexOf(open, cursor);
+  }
+  return out + text.slice(cursor);
+}
+
 function parseInput(input: MetadataInput) {
   const name = input.container ? `${input.container}/${input.relPath}` : input.relPath;
   const base = basename(name);
-  const text = (input.snippet ?? "").slice(0, 16384).replace(/<!--[\s\S]*?-->/g, "");
+  const rawSnippet = (input.snippet ?? "").slice(0, 16384);
+  const text = XML_COMMENT_FILE_RE.test(base)
+    ? stripDelimitedComments(rawSnippet, "<!--", "-->")
+    : rawSnippet;
   const manifest = /^package\.xml$/i.test(base) ? /<PackDescription\b[^>]*>/i.exec(text)?.[0] : undefined;
   const project = config.test(base) || /\.ioc$/i.test(base);
   return { id: input.id, name, base, text, manifest, project };
@@ -141,28 +172,23 @@ function inferFields(root: string, entries: Entry[], isSdkRoot: boolean): Metada
     const standaloneHeader = /^esp_idf_version\.h$/i.test(base) && (!isSdkRoot || parent(name) === root);
     if (standaloneHeader || idfHeader.test(name) || idfCmake.test(name)) {
       const cmake = idfCmake.test(name);
-      const clean = text.replace(/\/\*[\s\S]*?\*\//g, "");
-      const parts = ["MAJOR", "MINOR", "PATCH"].map(part => {
-        const pattern = cmake
-          ? `^\\s*set\\s*\\(\\s*IDF_VERSION_${part}\\s+"?(\\d{1,5})"?\\s*\\)`
-          : `^\\s*#\\s*define\\s+ESP_IDF_VERSION_${part}\\s+\\(?(\\d{1,5})\\)?(?:\\s|$)`;
-        return new RegExp(pattern, "im").exec(clean)?.[1];
-      });
+      const clean = stripDelimitedComments(text, "/*", "*/");
+      const partRes = cmake ? IDF_CMAKE_PART_RES : IDF_HEADER_PART_RES;
+      const parts = partRes.map((re) => re.exec(clean)?.[1]);
       if (parts.every(Boolean)) {
         record(name, cmake ? "IDF_VERSION 三段版本" : "ESP_IDF_VERSION 三段宏", "high", "sdk",
           { ...idf, version: parts.join(".") });
       }
     }
     if (config.test(base)) {
-      const raw = /^\s*CONFIG_IDF_TARGET\s*=\s*["']?(esp32(?:[a-z]\d+)?|esp8266)["']?\s*$/im.exec(text)?.[1];
+      const raw = SDKCONFIG_TARGET_RE.exec(text)?.[1];
       if (raw) record(name, "CONFIG_IDF_TARGET", "high", "project", {
         ...idf, series: raw.slice(0, 5).toUpperCase() === "ESP32" ? "ESP32" : "ESP8266",
         model: raw.toUpperCase().replace(/^ESP32([A-Z])/, "ESP32-$1"),
       });
     }
     if (/\.ioc$/i.test(base)) {
-      const model = (/^\s*Mcu\.UserName\s*=\s*(STM32[A-Z0-9]+)\s*$/im.exec(text) ??
-        /^\s*Mcu\.Name\s*=\s*(STM32[A-Z0-9]+)\s*$/im.exec(text))?.[1];
+      const model = (IOC_USER_NAME_RE.exec(text) ?? IOC_NAME_RE.exec(text))?.[1];
       if (model && model.length >= 9) record(name, "CubeMX 工程目标", "high", "project", {
         ...st, series: model.slice(0, 7).toUpperCase(), model: model.toUpperCase(),
       });

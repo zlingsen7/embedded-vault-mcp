@@ -212,6 +212,32 @@ function isTypeBlockHeader(cleanPrefix: string): boolean {
   return findFirstTopParen(withoutAttrs) === -1;
 }
 
+function isIdentStart(ch: string): boolean {
+  const code = ch.charCodeAt(0);
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 95;
+}
+
+function isIdentChar(ch: string): boolean {
+  const code = ch.charCodeAt(0);
+  return isIdentStart(ch) || (code >= 48 && code <= 57);
+}
+
+function extractTrailingIdentifier(text: string): string | null {
+  let end = text.length;
+  while (end > 0 && /\s/.test(text[end - 1]!)) end -= 1;
+  while (end > 0 && text[end - 1] === "]") {
+    const open = text.lastIndexOf("[", end - 2);
+    if (open === -1) return null;
+    end = open;
+    while (end > 0 && /\s/.test(text[end - 1]!)) end -= 1;
+  }
+  const identEnd = end;
+  while (end > 0 && isIdentChar(text[end - 1]!)) end -= 1;
+  if (end === identEnd) return null;
+  const candidate = text.slice(end, identEnd);
+  return isIdentStart(candidate[0]!) ? candidate : null;
+}
+
 function parseTypeDeclaration(cleanStmt: string): Pick<SymbolInput, "name" | "kind" | "signature"> | null {
   const withoutTrailingSemi = cleanStmt.replace(/;\s*$/, "").trim();
   const isTypedef = /^typedef\b/.test(withoutTrailingSemi);
@@ -232,9 +258,9 @@ function parseTypeDeclaration(cleanStmt: string): Pick<SymbolInput, "name" | "ki
     let name: string | null = null;
     if (isTypedef && afterBrace) {
       const aliasParts = afterBrace.split(",").map((p) => p.trim());
-      const firstAlias = aliasParts[0]?.match(/([A-Za-z_][A-Za-z0-9_]*)(?:\s*\[[^\]]*\])*\s*$/);
-      if (firstAlias?.[1]) {
-        name = firstAlias[1];
+      const firstAlias = aliasParts[0] ? extractTrailingIdentifier(aliasParts[0]) : null;
+      if (firstAlias) {
+        name = firstAlias;
       }
     }
     if (!name) {
@@ -266,8 +292,7 @@ function parseTypeDeclaration(cleanStmt: string): Pick<SymbolInput, "name" | "ki
   const fnPtrMatch = withoutAttrs.match(/\(\s*\*\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)/);
   let name = fnPtrMatch?.[1] ?? null;
   if (!name) {
-    const tailMatch = withoutAttrs.match(/([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[[^\]]*\])*\s*$/);
-    name = tailMatch?.[1] ?? null;
+    name = extractTrailingIdentifier(withoutAttrs);
   }
   if (!name || CONTROL_KEYWORDS.has(name)) {
     return null;
@@ -289,7 +314,16 @@ function isIncludeGuardMacro(
   if (hasParams || body.length > 0) {
     return false;
   }
-  if (/^_*[A-Z0-9_]+_H(?:_INCLUDED)?_*$/i.test(name)) {
+  let start = 0;
+  let end = name.length;
+  while (start < end && name[start] === "_") start += 1;
+  while (end > start && name[end - 1] === "_") end -= 1;
+  const trimmed = name.slice(start, end).toUpperCase();
+  if (
+    trimmed.length > 2 &&
+    /^[A-Z0-9_]+$/.test(trimmed) &&
+    (trimmed.endsWith("_H") || trimmed.endsWith("_H_INCLUDED"))
+  ) {
     return true;
   }
   return lastIfndefName === name;

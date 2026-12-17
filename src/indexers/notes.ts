@@ -2,8 +2,34 @@ import path from "node:path";
 import { NoteSectionInput } from "../storage/db.js";
 
 const MARKDOWN_EXTENSIONS = new Set([".md", ".markdown"]);
-const HEADING_PATTERN = /^(#{1,4})\s+(.+?)\s*#*$/;
-const FENCE_OPEN_PATTERN = /^\s*(`{3,}|~{3,})/;
+const HEADING_OPEN_PATTERN = /^(#{1,4})[ \t]+(.+)$/;
+const FENCE_OPEN_PATTERN = /^[ \t]*(`{3,}|~{3,})/;
+
+function parseHeadingLine(line: string): { level: number; heading: string } | null {
+  const match = HEADING_OPEN_PATTERN.exec(line);
+  if (!match || !match[1] || !match[2]) return null;
+  const raw = match[2];
+  let end = raw.length;
+  while (end > 0 && (raw[end - 1] === " " || raw[end - 1] === "\t")) end -= 1;
+  while (end > 0 && raw[end - 1] === "#") end -= 1;
+  while (end > 0 && (raw[end - 1] === " " || raw[end - 1] === "\t")) end -= 1;
+  const heading = raw.slice(0, end).trim();
+  if (!heading) return null;
+  return { level: match[1].length, heading };
+}
+
+function isClosingFenceLine(line: string, fence: { char: string; minLen: number }): boolean {
+  let i = 0;
+  while (i < line.length && (line[i] === " " || line[i] === "\t")) i += 1;
+  let run = 0;
+  while (i < line.length && line[i] === fence.char) {
+    run += 1;
+    i += 1;
+  }
+  if (run < fence.minLen) return false;
+  while (i < line.length && (line[i] === " " || line[i] === "\t")) i += 1;
+  return i === line.length;
+}
 
 function trimTrailingBlankLineIndex(lines: readonly string[], startIdx: number, endIdx: number): number {
   let cursor = endIdx;
@@ -32,12 +58,12 @@ export function parseNoteSections(content: string, relPath: string): NoteSection
   }
 
   const anchors: HeadingAnchor[] = [];
-  let activeFence: RegExp | null = null;
+  let activeFence: { char: string; minLen: number } | null = null;
 
   for (let i = 0; isMarkdown && i < lines.length; i += 1) {
     const line = lines[i] ?? "";
     if (activeFence) {
-      if (activeFence.test(line)) {
+      if (isClosingFenceLine(line, activeFence)) {
         activeFence = null;
       }
       continue;
@@ -45,16 +71,16 @@ export function parseNoteSections(content: string, relPath: string): NoteSection
 
     const fenceMatch = line.match(FENCE_OPEN_PATTERN);
     if (fenceMatch && fenceMatch[1]) {
-      activeFence = new RegExp(`^\\s*${fenceMatch[1][0]}{${fenceMatch[1].length},}\\s*$`);
+      activeFence = { char: fenceMatch[1][0]!, minLen: fenceMatch[1].length };
       continue;
     }
 
-    const headingMatch = line.match(HEADING_PATTERN);
-    if (headingMatch && headingMatch[1] && headingMatch[2]) {
+    const heading = parseHeadingLine(line);
+    if (heading) {
       anchors.push({
         lineIdx: i,
-        level: headingMatch[1].length,
-        heading: headingMatch[2].trim(),
+        level: heading.level,
+        heading: heading.heading,
       });
     }
   }

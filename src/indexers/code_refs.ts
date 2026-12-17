@@ -20,14 +20,15 @@ interface Token {
 }
 
 function unwrapParens(slice: readonly Token[]): readonly Token[] {
-  let cur = slice;
-  while (cur.length >= 2 && cur[0].value === "(" && cur[cur.length - 1].value === ")") {
+  let start = 0;
+  let end = slice.length;
+  while (end - start >= 2 && slice[start]!.value === "(" && slice[end - 1]!.value === ")") {
     let depth = 0;
     let wrapsAll = true;
-    for (let k = 0; k < cur.length - 1; k++) {
-      if (cur[k].value === "(") depth++;
-      else if (cur[k].value === ")") {
-        depth--;
+    for (let k = start; k < end - 1; k += 1) {
+      if (slice[k]!.value === "(") depth += 1;
+      else if (slice[k]!.value === ")") {
+        depth -= 1;
         if (depth === 0) {
           wrapsAll = false;
           break;
@@ -35,9 +36,10 @@ function unwrapParens(slice: readonly Token[]): readonly Token[] {
       }
     }
     if (!wrapsAll) break;
-    cur = cur.slice(1, -1);
+    start += 1;
+    end -= 1;
   }
-  return cur;
+  return start === 0 && end === slice.length ? slice : slice.slice(start, end);
 }
 
 function extractDirectPeripheral(tokens: readonly Token[], endIdx: number): string | null {
@@ -100,19 +102,136 @@ function extractDirectPeripheral(tokens: readonly Token[], endIdx: number): stri
   return null;
 }
 
+function countNewlines(text: string, from: number, to: number): number {
+  let count = 0;
+  for (let idx = from; idx < to; idx += 1) {
+    if (text.charCodeAt(idx) === 10) count += 1;
+  }
+  return count;
+}
+
+function tokenizeBody(body: string, firstLine: number): Token[] {
+  const tokens: Token[] = [];
+  const len = body.length;
+  let i = 0;
+  let line = firstLine;
+
+  while (i < len) {
+    const ch = body[i]!;
+    if (ch === "\n") {
+      line += 1;
+      i += 1;
+      continue;
+    }
+    if (ch === " " || ch === "\t" || ch === "\r" || ch === "\f" || ch === "\v") {
+      i += 1;
+      continue;
+    }
+    const next = body[i + 1];
+    if (ch === "/" && next === "*") {
+      const end = body.indexOf("*/", i + 2);
+      const nextIdx = end === -1 ? len : end + 2;
+      line += countNewlines(body, i + 2, nextIdx);
+      i = nextIdx;
+      continue;
+    }
+    if (ch === "/" && next === "/") {
+      let j = i + 2;
+      while (j < len) {
+        if (body[j] === "\\" && body[j + 1] === "\n") {
+          line += 1;
+          j += 2;
+          continue;
+        }
+        if (body[j] === "\n") break;
+        j += 1;
+      }
+      i = j;
+      continue;
+    }
+    if (ch === "R" && next === '"') {
+      let dEnd = i + 2;
+      while (
+        dEnd < len &&
+        dEnd - (i + 2) <= 16 &&
+        body[dEnd] !== "(" &&
+        body[dEnd] !== ")" &&
+        body[dEnd] !== "\\" &&
+        !/\s/.test(body[dEnd]!)
+      ) {
+        dEnd += 1;
+      }
+      if (dEnd < len && body[dEnd] === "(") {
+        const delim = body.slice(i + 2, dEnd);
+        const closer = `)${delim}"`;
+        const closeIdx = body.indexOf(closer, dEnd + 1);
+        const nextIdx = closeIdx === -1 ? len : closeIdx + closer.length;
+        line += countNewlines(body, dEnd + 1, nextIdx);
+        i = nextIdx;
+        continue;
+      }
+    }
+    if (ch === '"' || ch === "'") {
+      let j = i + 1;
+      while (j < len) {
+        if (body[j] === "\\") {
+          if (body[j + 1] === "\n") line += 1;
+          j += 2;
+          continue;
+        }
+        if (body[j] === "\n") line += 1;
+        if (body[j] === ch) {
+          j += 1;
+          break;
+        }
+        j += 1;
+      }
+      i = j;
+      continue;
+    }
+    if (ch === "#") {
+      let j = i + 1;
+      while (j < len) {
+        if (body[j] === "\\" && body[j + 1] === "\n") {
+          line += 1;
+          j += 2;
+          continue;
+        }
+        if (body[j] === "\n") break;
+        j += 1;
+      }
+      i = j;
+      continue;
+    }
+    const code = ch.charCodeAt(0);
+    if ((code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 95) {
+      let j = i + 1;
+      while (j < len) {
+        const c = body.charCodeAt(j);
+        if ((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c === 95) {
+          j += 1;
+        } else {
+          break;
+        }
+      }
+      tokens.push({ value: body.slice(i, j), line });
+      i = j;
+      continue;
+    }
+    if ((ch === "-" && next === ">") || (ch === ":" && next === ":")) {
+      tokens.push({ value: body.slice(i, i + 2), line });
+      i += 2;
+      continue;
+    }
+    tokens.push({ value: ch, line });
+    i += 1;
+  }
+  return tokens;
+}
+
 // Called only for a parsed function body. Keep token lines independent of the preview length.
 export function collectBodyRefs(body: string, firstLine: number, owner: string, relPath: string, out: CodeRef[]) {
-  const tokens: Token[] = [];
-  const lexer = /\/\*[\s\S]*?(?:\*\/|$)|\/\/(?:\\\n|[^\n])*|R"([^\s()\\]{0,16})\([\s\S]*?\)\1"|"(?:\\[\s\S]|[^"\\])*"?|'(?:\\[\s\S]|[^'\\])*'?|#(?:\\\n|[^\n])*|[A-Za-z_]\w*|->|::|\n|[^\s]/g;
-  let line = firstLine;
-  for (const match of body.matchAll(lexer)) {
-    const value = match[0];
-    if (value === "\n" || /^(?:\/[*/]|R"|["'#])/.test(value)) {
-      line += value === "\n" ? 1 : value.split("\n").length - 1;
-    } else {
-      tokens.push({ value, line });
-    }
-  }
+  const tokens = tokenizeBody(body, firstLine);
   const family = detectPeripheral(owner, relPath) ?? "";
   const word = (i: number) => tokens[i]?.value ?? "";
   for (let i = 0; i < tokens.length; i++) {
