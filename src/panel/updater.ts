@@ -248,7 +248,7 @@ export function readAppVersion(metaUrl = import.meta.url): string {
   } catch {
     // Fallback to default version.
   }
-  return "0.3.3";
+  return "0.3.4";
 }
 
 function pickChecksumAsset(

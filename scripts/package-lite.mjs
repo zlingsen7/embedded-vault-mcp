@@ -16,7 +16,7 @@ const skipInstaller = args.has("--no-installer");
 
 const rootPkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "package.json"), "utf8"));
 const envVersion = (process.env.RELEASE_VERSION ?? "").trim().replace(/^v/i, "");
-const version = envVersion || rootPkg.version || "0.3.3";
+const version = envVersion || rootPkg.version || "0.3.4";
 if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(version)) {
   throw new Error(`Invalid release version "${version}"`);
 }
