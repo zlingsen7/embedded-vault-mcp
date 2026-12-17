@@ -20,6 +20,10 @@ const DEFAULT_CACHE_TTL_MS = 30 * 60 * 1000;
 const CHECK_TIMEOUT_MS = 6_000;
 const DOWNLOAD_TIMEOUT_MS = 120_000;
 const MAX_INSTALLER_BYTES = 200 * 1024 * 1024;
+const MAX_CHECKSUM_BYTES = 64 * 1024;
+const MAX_SIGNATURE_BYTES = 4 * 1024;
+const MAX_REDIRECT_HOPS = 5;
+const GITHUB_REPO_RE = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
 
 const TRUSTED_GITHUB_HOSTS = new Set([
   "github.com",
@@ -59,6 +63,7 @@ export interface UpdateCheckResult {
   assetSizeBytes: number | null;
   downloadUrl: string | null;
   checksumUrl: string | null;
+  signatureUrl?: string | null;
   canAutoInstall: boolean;
   checkedAt: string;
   error?: string;
@@ -105,6 +110,7 @@ export interface UpdateManagerOptions {
   launchInstaller?: (installerPath: string, args: readonly string[]) => void;
   openExternalUrl?: (url: string) => void;
   allowUntrustedUrls?: boolean;
+  signaturePublicKeyPem?: string;
 }
 
 interface ParsedSemver {
@@ -165,7 +171,7 @@ export function compareSemver(a: string, b: string): number {
   return 0;
 }
 
-export function isTrustedGitHubUrl(rawUrl: string): boolean {
+export function isTrustedGitHubUrl(rawUrl: string, expectedRepo?: string): boolean {
   if (/[\x00-\x1f\x7f|^<>!`\s]/.test(rawUrl) || /%(?![0-9a-fA-F]{2})/.test(rawUrl)) {
     return false;
   }
@@ -174,10 +180,62 @@ export function isTrustedGitHubUrl(rawUrl: string): boolean {
     if (parsed.protocol !== "https:") return false;
     if (parsed.username || parsed.password || parsed.port) return false;
     if (parsed.pathname.includes("&")) return false;
-    return TRUSTED_GITHUB_HOSTS.has(parsed.hostname.toLowerCase());
+    const host = parsed.hostname.toLowerCase();
+    if (!TRUSTED_GITHUB_HOSTS.has(host)) return false;
+    if (expectedRepo) {
+      const repoLower = expectedRepo.toLowerCase();
+      const pathLower = parsed.pathname.toLowerCase();
+      if (host === "github.com" && !pathLower.startsWith(`/${repoLower}/`)) {
+        return false;
+      }
+      if (host === "api.github.com" && !pathLower.startsWith(`/repos/${repoLower}/`)) {
+        return false;
+      }
+    }
+    return true;
   } catch {
     return false;
   }
+}
+
+function defaultUpdateDownloadDir(platform: NodeJS.Platform): string {
+  if (platform === "win32" && process.env.LOCALAPPDATA) {
+    return path.join(process.env.LOCALAPPDATA, "EmbeddedVault", "Updates");
+  }
+  return path.join(os.homedir(), ".embedded-vault", "updates");
+}
+
+async function readBoundedResponseText(
+  res: Response,
+  maxBytes: number,
+  label: string,
+): Promise<string> {
+  const headerLength = Number.parseInt(res.headers.get("content-length") ?? "", 10);
+  if (Number.isFinite(headerLength) && headerLength > maxBytes) {
+    throw new Error(`${label}体积超出安全限制（${maxBytes} bytes limit）`);
+  }
+  if (!res.body) {
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (buf.byteLength > maxBytes) {
+      throw new Error(`${label}体积超出安全限制（${maxBytes} bytes limit）`);
+    }
+    return buf.toString("utf8");
+  }
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (!value || value.byteLength === 0) continue;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      await reader.cancel().catch(() => {});
+      throw new Error(`${label}体积超出安全限制（${maxBytes} bytes limit）`);
+    }
+    chunks.push(value);
+  }
+  return Buffer.concat(chunks).toString("utf8");
 }
 
 export function readAppVersion(metaUrl = import.meta.url): string {
@@ -312,6 +370,7 @@ export class UpdateManager {
   private readonly launchInstaller: (installerPath: string, args: readonly string[]) => void;
   private readonly openExternalUrl: (url: string) => void;
   private readonly allowUntrustedUrls: boolean;
+  private readonly signaturePublicKeyPem: string | null;
   private cached?: { until: number; result: UpdateCheckResult };
   private activeApply?: Promise<UpdateApplyResult>;
   private progress: UpdateProgressState = {
@@ -326,18 +385,24 @@ export class UpdateManager {
 
   constructor(opts?: UpdateManagerOptions) {
     this.currentVersion = normalizeVersion(opts?.currentVersion ?? readAppVersion());
-    this.repo = (opts?.repo ?? process.env.EMB_UPDATE_REPO?.trim() ?? DEFAULT_GITHUB_REPO).replace(
+    const rawRepo = (opts?.repo ?? process.env.EMB_UPDATE_REPO?.trim() ?? DEFAULT_GITHUB_REPO).replace(
       /^\/+|\/+$/g,
       "",
     );
+    if (!GITHUB_REPO_RE.test(rawRepo) || rawRepo.includes("..")) {
+      throw new Error(`Invalid GitHub update repo "${rawRepo}"`);
+    }
+    this.repo = rawRepo;
     this.apiBaseUrl = (opts?.apiBaseUrl ?? "https://api.github.com").replace(/\/+$/, "");
     this.platform = opts?.platform ?? process.platform;
     this.cacheTtlMs = opts?.cacheTtlMs ?? DEFAULT_CACHE_TTL_MS;
-    this.downloadDir = opts?.downloadDir ?? path.join(os.tmpdir(), "EmbeddedVault-Updates");
+    this.downloadDir = opts?.downloadDir ?? defaultUpdateDownloadDir(this.platform);
     this.fetchImpl = opts?.fetchImpl ?? fetch;
     this.launchInstaller = opts?.launchInstaller ?? defaultLaunchInstaller;
     this.openExternalUrl = opts?.openExternalUrl ?? defaultOpenExternalUrl;
     this.allowUntrustedUrls = opts?.allowUntrustedUrls === true;
+    const rawKey = (opts?.signaturePublicKeyPem ?? process.env.EMB_UPDATE_PUBLIC_KEY ?? "").trim();
+    this.signaturePublicKeyPem = rawKey || null;
   }
 
   private get defaultReleaseUrl(): string {
@@ -358,9 +423,33 @@ export class UpdateManager {
 
   private assertUrlAllowed(rawUrl: string): void {
     if (this.allowUntrustedUrls) return;
-    if (!isTrustedGitHubUrl(rawUrl)) {
+    if (!isTrustedGitHubUrl(rawUrl, this.repo)) {
       throw new Error(`拒绝访问非 GitHub 官方下载地址：${rawUrl}`);
     }
+  }
+
+  private async fetchTrusted(rawUrl: string, init: RequestInit): Promise<Response> {
+    let currentUrl = rawUrl;
+    for (let hop = 0; hop <= MAX_REDIRECT_HOPS; hop += 1) {
+      this.assertUrlAllowed(currentUrl);
+      const res = await this.fetchImpl(currentUrl, { ...init, redirect: "manual" });
+      if (res.url) {
+        this.assertUrlAllowed(res.url);
+      }
+      if (res.status >= 300 && res.status < 400) {
+        const location = res.headers.get("location");
+        if (!location) {
+          throw new Error(`更新请求重定向缺少 Location（HTTP ${res.status}）`);
+        }
+        if (hop === MAX_REDIRECT_HOPS) {
+          throw new Error("更新请求重定向次数过多");
+        }
+        currentUrl = new URL(location, currentUrl).toString();
+        continue;
+      }
+      return res;
+    }
+    throw new Error("更新请求重定向次数过多");
   }
 
   async checkForUpdate(opts?: { force?: boolean }): Promise<UpdateCheckResult> {
@@ -372,8 +461,7 @@ export class UpdateManager {
     const checkedAt = new Date().toISOString();
     const apiUrl = `${this.apiBaseUrl}/repos/${this.repo}/releases/latest`;
     try {
-      this.assertUrlAllowed(apiUrl);
-      const res = await this.fetchImpl(apiUrl, {
+      const res = await this.fetchTrusted(apiUrl, {
         headers: {
           Accept: "application/vnd.github+json",
           "User-Agent": `embedded-vault/${this.currentVersion}`,
@@ -436,25 +524,34 @@ export class UpdateManager {
       );
       const assets = Array.isArray(payload.assets) ? payload.assets : [];
       const { installer, checksum } = pickReleaseAssets(assets, this.platform);
+      const sigAsset = checksum
+        ? assets.find((a) => a.name.toLowerCase() === `${checksum.name.toLowerCase()}.sig`) ?? null
+        : null;
       const releaseUrl =
-        payload.html_url && (this.allowUntrustedUrls || isTrustedGitHubUrl(payload.html_url))
+        payload.html_url && (this.allowUntrustedUrls || isTrustedGitHubUrl(payload.html_url, this.repo))
           ? payload.html_url
           : this.defaultReleaseUrl;
       const downloadUrl =
         installer?.browser_download_url &&
-        (this.allowUntrustedUrls || isTrustedGitHubUrl(installer.browser_download_url))
+        (this.allowUntrustedUrls || isTrustedGitHubUrl(installer.browser_download_url, this.repo))
           ? installer.browser_download_url
           : null;
       const checksumUrl =
         checksum?.browser_download_url &&
-        (this.allowUntrustedUrls || isTrustedGitHubUrl(checksum.browser_download_url))
+        (this.allowUntrustedUrls || isTrustedGitHubUrl(checksum.browser_download_url, this.repo))
           ? checksum.browser_download_url
+          : null;
+      const signatureUrl =
+        sigAsset?.browser_download_url &&
+        (this.allowUntrustedUrls || isTrustedGitHubUrl(sigAsset.browser_download_url, this.repo))
+          ? sigAsset.browser_download_url
           : null;
       const canAutoInstall = Boolean(
         hasUpdate &&
           this.platform === "win32" &&
           downloadUrl &&
           checksumUrl &&
+          (!this.signaturePublicKeyPem || signatureUrl) &&
           installer &&
           /\.exe$/i.test(installer.name),
       );
@@ -472,6 +569,7 @@ export class UpdateManager {
         assetSizeBytes: typeof installer?.size === "number" ? installer.size : null,
         downloadUrl,
         checksumUrl,
+        signatureUrl,
         canAutoInstall,
         checkedAt,
       };
@@ -574,15 +672,12 @@ export class UpdateManager {
         message: "正在连接 GitHub 下载安装包...",
       });
 
-      const res = await this.fetchImpl(info.downloadUrl, {
+      const res = await this.fetchTrusted(info.downloadUrl, {
         headers: { "User-Agent": `embedded-vault/${this.currentVersion}` },
         signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS),
       });
       if (!res.ok) {
         throw new Error(`下载更新安装包失败（HTTP ${res.status}）`);
-      }
-      if (res.url) {
-        this.assertUrlAllowed(res.url);
       }
       const headerLength = Number.parseInt(res.headers.get("content-length") ?? "", 10);
       const totalBytes =
@@ -605,27 +700,54 @@ export class UpdateManager {
       if (!info.checksumUrl) {
         throw new Error("未找到 SHA-256 校验文件，已拒绝自动执行安装包");
       }
+      if (this.signaturePublicKeyPem && !info.signatureUrl) {
+        throw new Error("未找到数字签名文件，已拒绝自动执行安装包");
+      }
 
       const safeFileName = path.basename(info.assetName).replace(/[^a-zA-Z0-9._-]/g, "_");
-      fs.mkdirSync(this.downloadDir, { recursive: true });
+      fs.mkdirSync(this.downloadDir, { recursive: true, mode: 0o700 });
+      const dirStat = fs.lstatSync(this.downloadDir);
+      if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+        throw new Error("更新下载目录不可用或为符号链接");
+      }
       const tmpPath = path.join(
         this.downloadDir,
         `.${safeFileName}.tmp.${process.pid}.${crypto.randomUUID()}`,
       );
-      let installerPath = path.join(this.downloadDir, safeFileName);
+      let installerPath = "";
       const hasher = crypto.createHash("sha256");
       let downloaded = 0;
 
-      const writeStream = fs.createWriteStream(tmpPath, { flags: "wx" });
+      const writeStream = fs.createWriteStream(tmpPath, { flags: "wx", mode: 0o700 });
+      let streamError: Error | null = null;
+      writeStream.on("error", (err) => {
+        streamError = err;
+      });
       const closeStream = (): Promise<void> =>
         new Promise((resolve, reject) => {
-          writeStream.once("error", reject);
-          writeStream.end(() => resolve());
+          if (streamError) {
+            reject(streamError);
+            return;
+          }
+          const onError = (err: Error): void => reject(err);
+          writeStream.once("error", onError);
+          writeStream.end(() => {
+            writeStream.off("error", onError);
+            if (streamError) reject(streamError);
+            else resolve();
+          });
         });
       const writeChunk = (chunk: Uint8Array): Promise<void> =>
         new Promise((resolve, reject) => {
+          if (streamError) {
+            reject(streamError);
+            return;
+          }
           const ok = writeStream.write(chunk, (err) => {
-            if (err) reject(err);
+            if (err) {
+              streamError = err;
+              reject(err);
+            }
           });
           if (ok) {
             resolve();
@@ -699,18 +821,38 @@ export class UpdateManager {
           assetName: info.assetName,
           message: "正在校验安装包 SHA-256 完整性...",
         });
-        this.assertUrlAllowed(info.checksumUrl);
-        const sumRes = await this.fetchImpl(info.checksumUrl, {
+        const sumRes = await this.fetchTrusted(info.checksumUrl, {
           headers: { "User-Agent": `embedded-vault/${this.currentVersion}` },
           signal: AbortSignal.timeout(CHECK_TIMEOUT_MS),
         });
         if (!sumRes.ok) {
           throw new Error(`下载 SHA-256 校验文件失败（HTTP ${sumRes.status}），已中止安装`);
         }
-        if (sumRes.url) {
-          this.assertUrlAllowed(sumRes.url);
+        const sumsText = await readBoundedResponseText(sumRes, MAX_CHECKSUM_BYTES, "SHA-256 校验文件");
+        if (this.signaturePublicKeyPem) {
+          if (!info.signatureUrl) {
+            throw new Error("未找到数字签名文件，已中止安装");
+          }
+          const sigRes = await this.fetchTrusted(info.signatureUrl, {
+            headers: { "User-Agent": `embedded-vault/${this.currentVersion}` },
+            signal: AbortSignal.timeout(CHECK_TIMEOUT_MS),
+          });
+          if (!sigRes.ok) {
+            throw new Error(`下载数字签名文件失败（HTTP ${sigRes.status}），已中止安装`);
+          }
+          const rawSig = (await readBoundedResponseText(sigRes, MAX_SIGNATURE_BYTES, "数字签名文件")).trim();
+          const sigBuf = Buffer.from(rawSig, "base64");
+          const verified = crypto.verify(
+            null,
+            Buffer.from(sumsText, "utf8"),
+            this.signaturePublicKeyPem,
+            sigBuf,
+          );
+          if (!verified) {
+            throw new Error("更新包数字签名校验失败，已中止安装");
+          }
         }
-        const expected = parseSha256Sums(await sumRes.text(), info.assetName);
+        const expected = parseSha256Sums(sumsText, info.assetName);
         if (!expected) {
           throw new Error(`SHA-256 校验文件中未包含 "${info.assetName}"，已中止安装`);
         }
@@ -728,21 +870,13 @@ export class UpdateManager {
           message: "正在启动安装程序...",
         });
 
-        try {
-          fs.renameSync(tmpPath, installerPath);
-        } catch (renameErr) {
-          const code = (renameErr as NodeJS.ErrnoException)?.code;
-          if (code !== "EPERM" && code !== "EBUSY") {
-            throw renameErr;
-          }
-          const ext = path.extname(safeFileName);
-          const stem = ext ? safeFileName.slice(0, -ext.length) : safeFileName;
-          installerPath = path.join(
-            this.downloadDir,
-            `${stem}-${actual.slice(0, 8)}-${Date.now()}${ext}`,
-          );
-          fs.renameSync(tmpPath, installerPath);
-        }
+        const ext = path.extname(safeFileName);
+        const stem = ext ? safeFileName.slice(0, -ext.length) : safeFileName;
+        installerPath = path.join(
+          this.downloadDir,
+          `${stem}-${actual.slice(0, 12)}-${crypto.randomUUID().slice(0, 8)}${ext}`,
+        );
+        fs.renameSync(tmpPath, installerPath);
       } catch (innerErr) {
         writeStream.destroy();
         fs.rmSync(tmpPath, { force: true });
