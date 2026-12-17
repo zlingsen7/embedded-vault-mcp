@@ -171,6 +171,10 @@ export class VaultManager {
     ino: number;
     data: VaultManifest;
   } | null = null;
+  private readonly workspaceConfigCache = new Map<
+    string,
+    { mtimeMs: number; size: number; ino: number; data: WorkspaceLinkConfig }
+  >();
 
   constructor(vaultDir?: string) {
     const rawDir =
@@ -252,6 +256,30 @@ export class VaultManager {
 
   readManifest(): VaultManifest {
     return structuredClone(this.manifestSnapshot());
+  }
+
+  getLocalAssetRoots(
+    projectSlug: string,
+    category: AssetCategory,
+  ): { roots: readonly string[]; workspacePath?: string } {
+    const manifest = this.manifestSnapshot();
+    const project = Object.hasOwn(manifest.projects, projectSlug)
+      ? manifest.projects[projectSlug]
+      : undefined;
+    if (!project) {
+      return { roots: [] };
+    }
+    const roots =
+      category === "sdk"
+        ? project.localAssets.sdk
+        : category === "svd"
+          ? project.localAssets.svd
+          : category === "example"
+            ? project.localAssets.examples
+            : category === "note"
+              ? project.localAssets.notes
+              : project.localAssets.pdfs;
+    return { roots, workspacePath: project.workspacePath };
   }
 
   getPackEntry(
@@ -540,12 +568,34 @@ export class VaultManager {
   readWorkspaceConfig(workspaceDir: string): WorkspaceLinkConfig | null {
     const resolvedWs = path.resolve(workspaceDir);
     const configPath = resolveSafePath(resolvedWs, WORKSPACE_LINK_FILENAME);
-    if (!fs.existsSync(configPath)) {
+    const stat = fs.lstatSync(configPath, { throwIfNoEntry: false });
+    if (!stat || stat.isSymbolicLink() || !stat.isFile()) {
+      this.workspaceConfigCache.delete(configPath);
       return null;
+    }
+    const cached = this.workspaceConfigCache.get(configPath);
+    if (
+      cached &&
+      cached.mtimeMs === stat.mtimeMs &&
+      cached.size === stat.size &&
+      cached.ino === stat.ino
+    ) {
+      return cached.data;
     }
     const rawText = fs.readFileSync(configPath, "utf8");
     const parsed: unknown = YAML.parse(rawText);
-    return WorkspaceLinkConfigSchema.parse(parsed);
+    const validated = WorkspaceLinkConfigSchema.parse(parsed);
+    if (this.workspaceConfigCache.size >= 32) {
+      const oldest = this.workspaceConfigCache.keys().next().value;
+      if (oldest !== undefined) this.workspaceConfigCache.delete(oldest);
+    }
+    this.workspaceConfigCache.set(configPath, {
+      mtimeMs: stat.mtimeMs,
+      size: stat.size,
+      ino: stat.ino,
+      data: validated,
+    });
+    return validated;
   }
 
   syncWorkspaceConfig(projectSlug: string, workspaceDir?: string): ProjectConfig;
@@ -609,6 +659,7 @@ export class VaultManager {
     const linkConfig = buildWorkspaceLinkConfig(project, targetWs);
 
     writeFileAtomic(configPath, YAML.stringify(linkConfig));
+    this.workspaceConfigCache.delete(configPath);
 
     if (project.workspacePath !== targetWs) {
       const updated: ProjectConfig = {

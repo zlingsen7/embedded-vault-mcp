@@ -64,20 +64,35 @@ interface OutlineSection {
 
 function outlineSections(outline: readonly PdfOutlineItem[], pageCount: number): OutlineSection[] {
   const out: OutlineSection[] = [];
+  const stack: number[] = [];
   for (let i = 0; i < outline.length; i += 1) {
     const cur = outline[i]!;
     if (cur.page === null || cur.page < 1 || cur.page > pageCount) continue;
-    let endPage = pageCount;
-    for (let j = i + 1; j < outline.length; j += 1) {
-      const next = outline[j]!;
-      if (next.page !== null && next.page >= cur.page && next.level <= cur.level) {
-        endPage = Math.max(cur.page, next.page - 1);
+    while (stack.length > 0) {
+      const prevIdx = stack[stack.length - 1]!;
+      const prev = out[prevIdx]!;
+      if (cur.level <= prev.level && cur.page >= prev.start_page) {
+        prev.end_page = Math.max(prev.start_page, cur.page - 1);
+        stack.pop();
+      } else {
         break;
       }
     }
-    out.push({ title: cur.title, start_page: cur.page, end_page: endPage, title_source: "toc", level: cur.level });
+    const idx = out.length;
+    out.push({ title: cur.title, start_page: cur.page, end_page: pageCount, title_source: "toc", level: cur.level });
+    stack.push(idx);
   }
   return out;
+}
+
+const outlineSectionsCache = new WeakMap<OpenedPdfSession, OutlineSection[]>();
+
+async function getCachedOutlineSections(handle: OpenedPdfSession): Promise<OutlineSection[]> {
+  const cached = outlineSectionsCache.get(handle);
+  if (cached) return cached;
+  const sections = outlineSections(await handle.getOutline(), handle.pageCount);
+  outlineSectionsCache.set(handle, sections);
+  return sections;
 }
 
 function pickBestSection<T extends { title: string; start_page: number; end_page: number; level?: number }>(
@@ -190,11 +205,14 @@ async function runBuiltinPdfSession(
         });
         inFlightOpens.set(openKey, pending);
       }
-      const handle = await pending;
+      let handle = await pending;
+      if (handle.isClosed()) {
+        handle = await openPdfSession(pdfPath);
+      }
 
       let entry = pool.get(pdfPath);
       if (!entry || entry.handle !== handle) {
-        if (entry && entry.mtimeMs === stat.mtimeMs && entry.sizeBytes === stat.size) {
+        if (entry && entry.mtimeMs === stat.mtimeMs && entry.sizeBytes === stat.size && !entry.handle.isClosed()) {
           void handle.close().catch(() => {});
         } else {
           if (entry) {
@@ -245,6 +263,11 @@ async function runBuiltinPdfSession(
     return handle;
   };
 
+  const sessionBatchCache = new Map<
+    string,
+    { termsKey: string; matchesByTerm: Map<string, Array<{ page: number; section_path?: string[] }>> }
+  >();
+
   try {
     await work(async (name, args) => {
       signal.throwIfAborted();
@@ -277,8 +300,7 @@ async function runBuiltinPdfSession(
         const query = typeof args.query === "string" ? args.query.trim() : "";
         if (!query) return args.granularity === "section" ? { sections: [] } : { matches: [] };
         const termRe = buildTermRegex(query);
-        const outline = await handle.getOutline();
-        const sections = outlineSections(outline, handle.pageCount);
+        const sections = await getCachedOutlineSections(handle);
 
         if (args.granularity === "section") {
           return {
@@ -291,6 +313,77 @@ async function runBuiltinPdfSession(
         }
 
         const requestedMax = typeof args.max_results === "number" ? args.max_results : 3;
+        const batchTerms = Array.isArray(args._batch_terms)
+          ? (args._batch_terms as unknown[]).filter((t): t is string => typeof t === "string" && t.trim().length > 0)
+          : null;
+        if (batchTerms && batchTerms.length > 1) {
+          const termsKey = `${requestedMax}\0${batchTerms.join("\0")}`;
+          const cachedBatch = sessionBatchCache.get(pdfPath);
+          if (cachedBatch && cachedBatch.termsKey === termsKey) {
+            return { matches: cachedBatch.matchesByTerm.get(query) ?? [] };
+          }
+
+          // 1. Fast path for the requested query on TOC-referenced pages first.
+          const targetHitsFor = (q: string): number => (q.endsWith(" control register") ? requestedMax : 1);
+          const fastHits: Array<{ page: number; section_path?: string[] }> = [];
+          const fastChecked = new Set<number>();
+          const matchingSections = sections
+            .filter((sec) => !contents.test(sec.title.trim()) && termRe.test(sec.title))
+            .sort((a, b) => (a.end_page - a.start_page) - (b.end_page - b.start_page) || b.level - a.level);
+          for (const sec of matchingSections) {
+            for (let p = sec.start_page; p <= Math.min(sec.end_page, sec.start_page + 2); p += 1) {
+              if (p < 1 || p > handle.pageCount || fastChecked.has(p)) continue;
+              fastChecked.add(p);
+              signal.throwIfAborted();
+              const text = await handle.getPageText(p);
+              if (text && evidence(text, query, termRe)) {
+                const bestSec = pickBestSection(sections, p);
+                fastHits.push({ page: p, ...(bestSec ? { section_path: [bestSec.title] } : {}) });
+                if (fastHits.length >= targetHitsFor(query)) {
+                  return { matches: fastHits };
+                }
+              }
+            }
+          }
+
+          // 2. Single-pass linear scan evaluating all remaining batch terms per page to avoid LRU thrashing.
+          const compiled = batchTerms.map((term) => ({
+            term,
+            re: buildTermRegex(term),
+            targetHits: targetHitsFor(term),
+            hits: term === query ? [...fastHits] : ([] as Array<{ page: number; section_path?: string[] }>),
+          }));
+          const matchesByTerm = new Map<string, Array<{ page: number; section_path?: string[] }>>();
+          for (const item of compiled) {
+            matchesByTerm.set(item.term, item.hits);
+          }
+
+          for (let p = 1; p <= handle.pageCount; p += 1) {
+            const pendingItems = compiled.filter((item) => item.hits.length < item.targetHits);
+            if (pendingItems.length === 0) break;
+            signal.throwIfAborted();
+            const text = await handle.getPageText(p);
+            if (!text) continue;
+            let bestSecComputed = false;
+            let bestSec: OutlineSection | undefined;
+            for (const item of pendingItems) {
+              if (item.term === query && fastChecked.has(p)) continue;
+              if (!evidence(text, item.term, item.re)) continue;
+              if (!bestSecComputed) {
+                bestSec = pickBestSection(sections, p);
+                bestSecComputed = true;
+              }
+              item.hits.push({ page: p, ...(bestSec ? { section_path: [bestSec.title] } : {}) });
+            }
+            if (compiled[0]!.hits.length >= compiled[0]!.targetHits && query === compiled[0]!.term) {
+              break;
+            }
+          }
+
+          sessionBatchCache.set(pdfPath, { termsKey, matchesByTerm });
+          return { matches: matchesByTerm.get(query) ?? [] };
+        }
+
         // tryPage already checks evidence(); stop on the first verified body page unless lookup needs extra CR1 disambiguation.
         const targetHits = query.endsWith(" control register") ? requestedMax : 1;
         const matches: Array<{ page: number; section_path?: string[] }> = [];
@@ -301,7 +394,7 @@ async function runBuiltinPdfSession(
           checked.add(pageNum);
           signal.throwIfAborted();
           const text = await handle.getPageText(pageNum);
-          if (!text || !evidence(text, query)) return false;
+          if (!text || !evidence(text, query, termRe)) return false;
           const sec = pickBestSection(sections, pageNum);
           matches.push({
             page: pageNum,
@@ -422,7 +515,10 @@ export class LocalPdfSessions {
       }
       await work(async (name, args) => {
         signal.throwIfAborted();
-        const result = await client.callTool({ name, arguments: args }, undefined, { timeout: 15000, signal })
+        const forwardedArgs = "_batch_terms" in args
+          ? Object.fromEntries(Object.entries(args).filter(([k]) => k !== "_batch_terms"))
+          : args;
+        const result = await client.callTool({ name, arguments: forwardedArgs }, undefined, { timeout: 15000, signal })
           .catch(error => { healthy = false; throw error; });
         if (result.isError) throw new PdfFailure("PDF-MCP 工具调用失败");
         if (result.structuredContent) return result.structuredContent;
@@ -441,7 +537,7 @@ export class LocalPdfSessions {
       }
     } finally {
       this.active.delete(client);
-      if (this.idle?.client !== client) await client.close();
+      if (this.idle?.client !== client) await client.close().catch(() => {});
     }
   };
 }
@@ -466,25 +562,34 @@ function checked(data: unknown) {
 const contents = /^(?:table of contents|contents|index|目\s*录|索引)(?:\s|$)/i;
 const clean = (text: string) => text.replace(/[\u0000-\u001f\u007f\s]+/g, " ").trim();
 
-function isContentsPage(text: string): boolean {
-  const headLines = text
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter(Boolean)
-    .slice(0, 3);
-  return headLines.some((l) => contents.test(l));
+function isContentsLines(lines: readonly string[]): boolean {
+  let seen = 0;
+  for (let i = 0; i < lines.length && seen < 3; i += 1) {
+    const trimmed = lines[i]!.trim();
+    if (!trimmed) continue;
+    seen += 1;
+    if (contents.test(trimmed)) return true;
+  }
+  return false;
 }
 
-function evidence(text: string, term: string) {
-  if (isContentsPage(text)) return;
-  const exact = buildTermRegex(term);
+function evidence(text: string, term: string, compiledRe?: RegExp) {
+  const exact = compiledRe ?? buildTermRegex(term);
+  if (!exact.test(text)) return;
   const lines = text.split(/\r?\n/);
+  if (isContentsLines(lines)) return;
   const lineIdx = lines.findIndex(l => exact.test(l) && !/(?:\.{3,}|…+|·{3,})\s*\d+\s*$/.test(l));
   if (lineIdx === -1) return;
   const line = lines[lineIdx]!;
   const at = Math.max(0, line.search(exact) - 55);
-  const heading = lines.slice(0, lineIdx + 1).reverse()
-    .find(l => /^\s*\d{1,3}(?:\.\d{1,3}){1,4}\s+\S.{1,95}$/.test(l) && !/\.{3,}|…/.test(l));
+  let heading: string | undefined;
+  for (let i = lineIdx; i >= 0; i -= 1) {
+    const l = lines[i]!;
+    if (/^\s*\d{1,3}(?:\.\d{1,3}){1,4}\s+\S.{1,95}$/.test(l) && !/\.{3,}|…/.test(l)) {
+      heading = l;
+      break;
+    }
+  }
   return { excerpt: clean(line.slice(at, at + 190)), heading };
 }
 
@@ -510,7 +615,13 @@ async function lookup(call: PdfCall, asset: AssetRecord, terms: string[], curren
       // Some documents / older servers have no usable section index.
       if (!(error instanceof PdfFailure || error instanceof z.ZodError)) throw error;
     }
-    const { matches } = matchSchema.parse(await run("pdf_search", { ...args, granularity: "page" }));
+    const { matches } = matchSchema.parse(
+      await run("pdf_search", {
+        ...args,
+        granularity: "page",
+        ...(terms.length > 1 ? { _batch_terms: terms } : {}),
+      }),
+    );
     const hits = matches.filter(m => !m.hidden_text && m.page <= info.page_count &&
       !m.section_path?.some(s => contents.test(s))).slice(0, 3);
     if (!hits.length) continue;

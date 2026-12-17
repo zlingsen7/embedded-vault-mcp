@@ -75,6 +75,8 @@ function ensurePdfWorkerConfigured(): void {
   }
 }
 
+const MAX_PDF_DOCUMENT_BYTES = 256 * 1024 * 1024;
+
 async function openPdfDocument(pdfPath: string): Promise<{
   doc: PdfDocument;
   close: () => Promise<void>;
@@ -82,16 +84,21 @@ async function openPdfDocument(pdfPath: string): Promise<{
   sizeBytes: number;
 }> {
   const absPath = path.resolve(pdfPath);
-  if (!fs.existsSync(absPath)) {
+  const stat = fs.lstatSync(absPath, { throwIfNoEntry: false });
+  if (!stat) {
     throw new Error(`PDF file not found: "${absPath}"`);
   }
-  const stat = fs.statSync(absPath);
-  if (!stat.isFile()) {
-    throw new Error(`Path is not a file: "${absPath}"`);
+  if (stat.isSymbolicLink() || !stat.isFile()) {
+    throw new Error(`Path is not a regular file: "${absPath}"`);
+  }
+  if (stat.size > MAX_PDF_DOCUMENT_BYTES) {
+    throw new Error(
+      `PDF file "${absPath}" exceeds maximum size limit (${MAX_PDF_DOCUMENT_BYTES} bytes)`,
+    );
   }
 
   ensurePdfWorkerConfigured();
-  const buf = fs.readFileSync(absPath);
+  const buf = await fs.promises.readFile(absPath);
   const data = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
   const pdfJsDir = resolvePdfJsDir(import.meta.url);
   const cMapDir = path.join(pdfJsDir, "cmaps");
@@ -142,6 +149,7 @@ export interface OpenedPdfSession {
   pageCount: number;
   getOutline(): Promise<PdfOutlineItem[]>;
   getPageText(pageNum: number): Promise<string>;
+  isClosed(): boolean;
   close(): Promise<void>;
 }
 
@@ -151,11 +159,15 @@ export async function openPdfSession(pdfPath: string): Promise<OpenedPdfSession>
   const { doc, close, absPath, sizeBytes } = await openPdfDocument(pdfPath);
   const pageCache = new Map<number, string>();
   let outlineCache: PdfOutlineItem[] | null = null;
+  let closed = false;
 
   return {
     absPath,
     sizeBytes,
     pageCount: doc.numPages,
+    isClosed() {
+      return closed;
+    },
     async getOutline() {
       if (outlineCache) return outlineCache;
       const rawOutline = (await doc.getOutline()) as PdfOutlineNode[] | null;
@@ -181,7 +193,12 @@ export async function openPdfSession(pdfPath: string): Promise<OpenedPdfSession>
       pageCache.set(pageNum, text);
       return text;
     },
-    close,
+    async close() {
+      if (closed) return;
+      closed = true;
+      pageCache.clear();
+      await close();
+    },
   };
 }
 

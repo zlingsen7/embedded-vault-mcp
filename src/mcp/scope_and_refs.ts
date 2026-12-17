@@ -221,24 +221,13 @@ export function verifyAssetFileSafe(
     if (parsedPack.kind !== "project") {
       throw new Error(`Invalid local asset origin for "${asset.packId}:${asset.relPath}"`);
     }
-    const manifest = vault.readManifest();
-    const project = Object.hasOwn(manifest.projects, parsedPack.slug)
-      ? manifest.projects[parsedPack.slug]
-      : undefined;
-    const bindings = project
-      ? asset.category === "sdk"
-        ? project.localAssets.sdk
-        : asset.category === "svd"
-          ? project.localAssets.svd
-          : asset.category === "example"
-            ? project.localAssets.examples
-            : asset.category === "note"
-              ? project.localAssets.notes
-              : project.localAssets.pdfs
-      : [];
+    const { roots: bindings, workspacePath } = vault.getLocalAssetRoots(
+      parsedPack.slug,
+      asset.category,
+    );
     const realFile = fs.realpathSync.native(file);
     const resolvedFile = path.resolve(file);
-    const resolvedWs = project?.workspacePath ? path.resolve(project.workspacePath) : null;
+    const resolvedWs = workspacePath ? path.resolve(workspacePath) : null;
     const isAllowed = bindings.some((rawRoot) => {
       const resolvedRoot = path.resolve(rawRoot);
       const rel = path.relative(resolvedRoot, resolvedFile);
