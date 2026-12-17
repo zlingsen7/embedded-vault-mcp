@@ -4,6 +4,9 @@ import { RegisterInput } from "../storage/db.js";
 
 const ARRAY_TAGS = new Set(["peripheral", "register", "field", "cluster"]);
 const MAX_SVD_DIM = 4096;
+const MAX_SVD_TOTAL_REGISTERS = 50_000;
+const MAX_SVD_FIELDS_PER_REGISTER = 256;
+const MAX_SVD_CLUSTER_DEPTH = 16;
 
 const svdParser = new XMLParser({
   ignoreAttributes: false,
@@ -193,6 +196,19 @@ interface ResolvedRegisterTemplate {
   fields: RegisterField[];
 }
 
+interface SvdParseBudget {
+  registers: number;
+}
+
+function consumeRegisterBudget(budget: SvdParseBudget, count = 1): void {
+  budget.registers += count;
+  if (budget.registers > MAX_SVD_TOTAL_REGISTERS) {
+    throw new Error(
+      `SVD exceeds maximum total register expansion limit (${MAX_SVD_TOTAL_REGISTERS})`,
+    );
+  }
+}
+
 function collectClusterRegisters(
   container: RawXmlRecord,
   prefixName: string,
@@ -201,8 +217,13 @@ function collectClusterRegisters(
   defaultAccess: string | null,
   peripheralName: string,
   resolvedPeripheralRegs: ReadonlyMap<string, RegisterInput[]>,
-): RegisterInput[] {
-  const out: RegisterInput[] = [];
+  out: RegisterInput[],
+  budget: SvdParseBudget,
+  depth: number,
+): void {
+  if (depth > MAX_SVD_CLUSTER_DEPTH) {
+    throw new Error(`SVD exceeds maximum cluster nesting depth (${MAX_SVD_CLUSTER_DEPTH})`);
+  }
   const rawRegisters = toRecordArray(container["register"]);
   const localByName = new Map<string, RawXmlRecord>();
   for (const reg of rawRegisters) {
@@ -259,12 +280,23 @@ function collectClusterRegisters(
 
     const fieldsNode = asRecord(reg["fields"]);
     const rawFields = fieldsNode ? toRecordArray(fieldsNode["field"]) : [];
-    const fields =
-      rawFields.length > 0
-        ? rawFields
-            .flatMap((field) => parseFieldList(field, access))
-            .sort((a, b) => a.bitOffset - b.bitOffset)
-        : baseTemplate.fields.map((f) => ({ ...f }));
+    let fields: RegisterField[];
+    if (rawFields.length > 0) {
+      fields = [];
+      for (const field of rawFields) {
+        for (const expanded of parseFieldList(field, access)) {
+          if (fields.length >= MAX_SVD_FIELDS_PER_REGISTER) {
+            throw new Error(
+              `SVD register "${regName ?? ""}" exceeds maximum field limit (${MAX_SVD_FIELDS_PER_REGISTER})`,
+            );
+          }
+          fields.push(expanded);
+        }
+      }
+      fields.sort((a, b) => a.bitOffset - b.bitOffset);
+    } else {
+      fields = baseTemplate.fields.map((f) => ({ ...f }));
+    }
 
     const resolved: ResolvedRegisterTemplate = { sizeBits, access, resetValue, description, fields };
     if (regName) templateCache.set(regName, resolved);
@@ -283,6 +315,7 @@ function collectClusterRegisters(
     const dimSpec = readDimSpec(reg);
 
     if (dimSpec && offsetNum !== null) {
+      consumeRegisterBudget(budget, dimSpec.indices.length);
       for (const [i, idxToken] of dimSpec.indices.entries()) {
         const itemName = formatDimName(regName, idxToken);
         const totalOffset = baseOffset + offsetNum + i * dimSpec.increment;
@@ -302,6 +335,7 @@ function collectClusterRegisters(
       continue;
     }
 
+    consumeRegisterBudget(budget, 1);
     const formattedOffset =
       baseOffset > 0 && offsetNum !== null
         ? `0x${(baseOffset + offsetNum).toString(16).toUpperCase()}`
@@ -331,16 +365,17 @@ function collectClusterRegisters(
         const expandedName = formatDimName(clusterName, idxToken);
         const nextPrefix =
           prefixName && expandedName ? `${prefixName}_${expandedName}` : expandedName || prefixName;
-        out.push(
-          ...collectClusterRegisters(
-            cluster,
-            nextPrefix,
-            baseOffset + clusterOffset + i * dimSpec.increment,
-            nextSize,
-            nextAccess,
-            peripheralName,
-            resolvedPeripheralRegs,
-          ),
+        collectClusterRegisters(
+          cluster,
+          nextPrefix,
+          baseOffset + clusterOffset + i * dimSpec.increment,
+          nextSize,
+          nextAccess,
+          peripheralName,
+          resolvedPeripheralRegs,
+          out,
+          budget,
+          depth + 1,
         );
       }
       continue;
@@ -348,20 +383,19 @@ function collectClusterRegisters(
 
     const nextPrefix =
       prefixName && clusterName ? `${prefixName}_${clusterName}` : clusterName || prefixName;
-    out.push(
-      ...collectClusterRegisters(
-        cluster,
-        nextPrefix,
-        baseOffset + clusterOffset,
-        nextSize,
-        nextAccess,
-        peripheralName,
-        resolvedPeripheralRegs,
-      ),
+    collectClusterRegisters(
+      cluster,
+      nextPrefix,
+      baseOffset + clusterOffset,
+      nextSize,
+      nextAccess,
+      peripheralName,
+      resolvedPeripheralRegs,
+      out,
+      budget,
+      depth + 1,
     );
   }
-
-  return out;
 }
 
 export function parseSvdRegisters(xmlContent: string): RegisterInput[] {
@@ -392,6 +426,7 @@ export function parseSvdRegisters(xmlContent: string): RegisterInput[] {
   }
 
   const resolvedCache = new Map<string, RegisterInput[]>();
+  const budget: SvdParseBudget = { registers: 0 };
 
   const resolvePeripheral = (name: string, visiting: Set<string>): RegisterInput[] => {
     const cached = resolvedCache.get(name);
@@ -415,10 +450,25 @@ export function parseSvdRegisters(xmlContent: string): RegisterInput[] {
     const pSize = parseSvdInt(getString(pNode, "size")) ?? deviceSizeBits;
     const pAccess = getString(pNode, "access") ?? deviceAccess;
     const regsNode = asRecord(pNode["registers"]);
-    const ownRegisters = regsNode
-      ? collectClusterRegisters(regsNode, "", 0, pSize, pAccess, name, resolvedCache)
-      : [];
+    const ownRegisters: RegisterInput[] = [];
+    if (regsNode) {
+      collectClusterRegisters(
+        regsNode,
+        "",
+        0,
+        pSize,
+        pAccess,
+        name,
+        resolvedCache,
+        ownRegisters,
+        budget,
+        0,
+      );
+    }
 
+    if (inherited.length > 0) {
+      consumeRegisterBudget(budget, inherited.length);
+    }
     const mergedByName = new Map<string, RegisterInput>();
     for (const reg of inherited) {
       mergedByName.set(reg.registerName, {
@@ -438,7 +488,9 @@ export function parseSvdRegisters(xmlContent: string): RegisterInput[] {
 
   const results: RegisterInput[] = [];
   for (const name of orderedNames) {
-    results.push(...resolvePeripheral(name, new Set<string>()));
+    for (const reg of resolvePeripheral(name, new Set<string>())) {
+      results.push(reg);
+    }
   }
   return results;
 }

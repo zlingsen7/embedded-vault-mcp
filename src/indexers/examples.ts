@@ -204,6 +204,17 @@ function sortKeyFiles(relFiles: readonly string[]): string[] {
     .slice(0, 15);
 }
 
+const MAX_EXAMPLE_FILE_BYTES = 512 * 1024;
+const MAX_EXAMPLE_TOTAL_BYTES = 2 * 1024 * 1024;
+
+function readBoundedExampleText(abs: string, remainingBudget: number): { text: string; bytes: number } | null {
+  if (remainingBudget <= 0) return null;
+  const stat = fs.lstatSync(abs, { throwIfNoEntry: false });
+  if (!stat || stat.isSymbolicLink() || !stat.isFile()) return null;
+  if (stat.size > MAX_EXAMPLE_FILE_BYTES || stat.size > remainingBudget) return null;
+  return { text: fs.readFileSync(abs, "utf8"), bytes: stat.size };
+}
+
 function buildExampleEntry(
   packId: string,
   name: string,
@@ -217,18 +228,25 @@ function buildExampleEntry(
   let readmeSummary: string | null = null;
   let mainCommentSummary: string | null = null;
   const sourceTexts: string[] = [];
+  let remainingBytes = MAX_EXAMPLE_TOTAL_BYTES;
 
   for (const abs of absFiles) {
     const base = path.basename(abs).toLowerCase();
     const ext = path.extname(base);
     if (base.startsWith("readme")) {
-      const text = fs.readFileSync(abs, "utf8");
-      readmeSummary ??= extractReadmeParagraph(text);
+      const read = readBoundedExampleText(abs, remainingBytes);
+      if (read) {
+        remainingBytes -= read.bytes;
+        readmeSummary ??= extractReadmeParagraph(read.text);
+      }
     } else if (SOURCE_EXTENSIONS.has(ext)) {
-      const text = fs.readFileSync(abs, "utf8");
-      sourceTexts.push(text);
-      if (C_ENTRY_FILES.has(base)) {
-        mainCommentSummary ??= extractTopCComment(text);
+      const read = readBoundedExampleText(abs, remainingBytes);
+      if (read) {
+        remainingBytes -= read.bytes;
+        sourceTexts.push(read.text);
+        if (C_ENTRY_FILES.has(base)) {
+          mainCommentSummary ??= extractTopCComment(read.text);
+        }
       }
     }
   }
@@ -266,7 +284,8 @@ export function scanExamples(
   examplesRootDir: string, packId: string, onFile?: (abs: string, relDir: string) => void,
 ): UpsertExampleInput[] {
   const resolvedRoot = path.resolve(examplesRootDir);
-  if (!fs.existsSync(resolvedRoot) || !fs.statSync(resolvedRoot).isDirectory()) {
+  const rootStat = fs.lstatSync(resolvedRoot, { throwIfNoEntry: false });
+  if (!rootStat || rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
     return [];
   }
 
@@ -287,8 +306,8 @@ export function scanExamples(
       if (ext !== ".c" && ext !== ".cpp") {
         return false;
       }
-      const txt = fs.readFileSync(abs, "utf8");
-      return /\b(?:int\s+main|void\s+app_main)\s*\(/.test(txt);
+      const read = readBoundedExampleText(abs, MAX_EXAMPLE_FILE_BYTES);
+      return read ? /\b(?:int\s+main|void\s+app_main)\s*\(/.test(read.text) : false;
     });
 
     const hasEntryFileName = directFiles.some((abs) =>

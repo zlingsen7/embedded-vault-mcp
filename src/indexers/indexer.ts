@@ -74,6 +74,9 @@ const C_PARSE_EXTENSIONS = new Set([
 
 const SVD_EXTENSIONS = new Set([".svd", ".xml"]);
 const MAX_CODE_FTS_FILE_BYTES = 2 * 1024 * 1024;
+const MAX_C_PARSE_BYTES = 8 * 1024 * 1024;
+const MAX_SVD_PARSE_BYTES = 32 * 1024 * 1024;
+const MAX_NOTE_PARSE_BYTES = 4 * 1024 * 1024;
 const MAX_HASH_BUFFER_BYTES = 16 * 1024 * 1024;
 
 export function sha256File(absPath: string): string {
@@ -147,6 +150,47 @@ function localBindingPrefix(
   return `local/${catSubdir}/${idx}-${path.basename(absTarget)}`;
 }
 
+function isSafeLocalTarget(
+  rawPath: string,
+  workspacePath: string | undefined,
+  category: AssetCategory,
+  warnings: string[],
+): { absTarget: string; stat: fs.Stats } | null {
+  if (rawPath.includes("\0")) {
+    warnings.push(`Skipped invalid local ${category} binding containing null byte`);
+    return null;
+  }
+  const absTarget = path.resolve(rawPath);
+  if (!fs.existsSync(absTarget)) {
+    warnings.push(`Local ${category} binding not found on disk: "${absTarget}"`);
+    return null;
+  }
+  const stat = fs.lstatSync(absTarget);
+  if (stat.isSymbolicLink()) {
+    warnings.push(`Skipped symlink local ${category} binding: "${absTarget}"`);
+    return null;
+  }
+  if (workspacePath) {
+    const resolvedWs = path.resolve(workspacePath);
+    const relToWs = path.relative(resolvedWs, absTarget);
+    if (
+      relToWs !== "" &&
+      !path.isAbsolute(relToWs) &&
+      relToWs !== ".." &&
+      !relToWs.startsWith(`..${path.sep}`)
+    ) {
+      try {
+        resolveSafePath(resolvedWs, relToWs);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        warnings.push(`Skipped unsafe local ${category} binding "${absTarget}": ${msg}`);
+        return null;
+      }
+    }
+  }
+  return { absTarget, stat };
+}
+
 function collectProjectLocalCandidates(
   project: ProjectConfig,
   warnings: string[],
@@ -162,16 +206,11 @@ function collectProjectLocalCandidates(
 
   for (const [category, entries] of bindings) {
     for (const [idx, rawPath] of entries.entries()) {
-      const absTarget = path.resolve(rawPath);
-      if (!fs.existsSync(absTarget)) {
-        warnings.push(`Local ${category} binding not found on disk: "${absTarget}"`);
+      const checked = isSafeLocalTarget(rawPath, project.workspacePath, category, warnings);
+      if (!checked) {
         continue;
       }
-      const stat = fs.lstatSync(absTarget);
-      if (stat.isSymbolicLink()) {
-        warnings.push(`Skipped symlink local ${category} binding: "${absTarget}"`);
-        continue;
-      }
+      const { absTarget, stat } = checked;
       const prefix = localBindingPrefix(category, idx, absTarget, project.workspacePath);
       if (stat.isFile()) {
         out.push({
@@ -182,7 +221,14 @@ function collectProjectLocalCandidates(
           origin: "local",
         });
       } else if (stat.isDirectory()) {
+        const realRoot = fs.realpathSync.native(absTarget);
         for (const fileAbs of walkFilesSafe(absTarget)) {
+          const realFile = fs.realpathSync.native(fileAbs);
+          const realRel = path.relative(realRoot, realFile);
+          if (realRel === ".." || realRel.startsWith(`..${path.sep}`) || path.isAbsolute(realRel)) {
+            warnings.push(`Skipped symlink-escaped local ${category} file: "${fileAbs}"`);
+            continue;
+          }
           const subRel = toPosix(path.relative(absTarget, fileAbs));
           out.push({
             category,
@@ -292,7 +338,11 @@ export class VaultIndexer {
           hasExampleCandidates = true;
         }
 
-        const stat = fs.statSync(candidate.absPath);
+        const stat = fs.lstatSync(candidate.absPath, { throwIfNoEntry: false });
+        if (!stat || stat.isSymbolicLink() || !stat.isFile()) {
+          warnings.push(`Skipped unsafe or missing asset "${candidate.relPath}"`);
+          continue;
+        }
         const sizeBytes = stat.size;
         const mtimeMs = stat.mtimeMs;
         const existing = existingByPath.get(candidate.relPath);
@@ -367,7 +417,13 @@ export class VaultIndexer {
         try {
           if (isCodeCategory) {
             const refs: CodeRef[] = [];
-            const shouldParseC = C_PARSE_EXTENSIONS.has(ext);
+            const isCExt = C_PARSE_EXTENSIONS.has(ext);
+            const shouldParseC = isCExt && sizeBytes <= MAX_C_PARSE_BYTES;
+            if (isCExt && sizeBytes > MAX_C_PARSE_BYTES) {
+              warnings.push(
+                `Skipped parsing oversized C/C++ file "${candidate.relPath}" (${sizeBytes} bytes exceeds ${MAX_C_PARSE_BYTES} byte limit)`,
+              );
+            }
             const canIndexCodeFts = sizeBytes <= MAX_CODE_FTS_FILE_BYTES;
             if (shouldParseC || canIndexCodeFts) {
               const fileBuf = buf ?? fs.readFileSync(candidate.absPath);
@@ -394,18 +450,36 @@ export class VaultIndexer {
             this.db.replaceCodeRefs(asset.id, packId, refs, isNewAsset);
           } else if (candidate.category === "svd") {
             if (SVD_EXTENSIONS.has(ext)) {
-              const text = (buf ?? fs.readFileSync(candidate.absPath)).toString("utf8");
-              const registers = parseSvdRegisters(text);
-              registersIndexed += this.db.replaceRegistersForAsset(asset.id, packId, registers, isNewAsset);
+              if (sizeBytes > MAX_SVD_PARSE_BYTES) {
+                warnings.push(
+                  `Skipped oversized SVD file "${candidate.relPath}" (${sizeBytes} bytes exceeds ${MAX_SVD_PARSE_BYTES} byte limit)`,
+                );
+                if (existing) {
+                  this.db.replaceRegistersForAsset(asset.id, packId, []);
+                }
+              } else {
+                const text = (buf ?? fs.readFileSync(candidate.absPath)).toString("utf8");
+                const registers = parseSvdRegisters(text);
+                registersIndexed += this.db.replaceRegistersForAsset(asset.id, packId, registers, isNewAsset);
+              }
             }
           } else if (candidate.category === "note") {
-            const text = (buf ?? fs.readFileSync(candidate.absPath)).toString("utf8");
-            const sections = parseNoteSections(text, candidate.relPath);
-            noteSectionsIndexed += this.db.replaceNoteSectionsForAsset(
-              asset.id,
-              packId,
-              sections,
-            );
+            if (sizeBytes > MAX_NOTE_PARSE_BYTES) {
+              warnings.push(
+                `Skipped oversized note file "${candidate.relPath}" (${sizeBytes} bytes exceeds ${MAX_NOTE_PARSE_BYTES} byte limit)`,
+              );
+              if (existing) {
+                this.db.replaceNoteSectionsForAsset(asset.id, packId, []);
+              }
+            } else {
+              const text = (buf ?? fs.readFileSync(candidate.absPath)).toString("utf8");
+              const sections = parseNoteSections(text, candidate.relPath);
+              noteSectionsIndexed += this.db.replaceNoteSectionsForAsset(
+                asset.id,
+                packId,
+                sections,
+              );
+            }
           }
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
@@ -458,10 +532,9 @@ export class VaultIndexer {
         const exampleRoots: string[] = [this.vault.categoryDir(validKind, validSlug, "example")];
         if (projectConfig) {
           for (const localExPath of projectConfig.localAssets.examples) {
-            const resolved = path.resolve(localExPath);
-            const stat = fs.lstatSync(resolved, { throwIfNoEntry: false });
-            if (stat && !stat.isSymbolicLink() && stat.isDirectory()) {
-              exampleRoots.push(resolved);
+            const checked = isSafeLocalTarget(localExPath, projectConfig.workspacePath, "example", warnings);
+            if (checked && checked.stat.isDirectory()) {
+              exampleRoots.push(checked.absTarget);
             }
           }
         }

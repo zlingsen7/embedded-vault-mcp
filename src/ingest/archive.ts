@@ -1,7 +1,9 @@
 import fs from "node:fs";
 import path from "node:path";
+import { Readable, Transform } from "node:stream";
+import zlib from "node:zlib";
 import { type UnzipFileInfo, unzipSync } from "fflate";
-import { Parser, type ReadEntry } from "tar";
+import { Parser } from "tar";
 import { resolveSafePath } from "../vault/layout.js";
 import { METADATA_FILE } from "../vault/confirmed.js";
 
@@ -322,249 +324,230 @@ async function extractTarSafe(
   let totalSeenEntries = 0;
   let totalBytes = 0;
   let skippedJunk = 0;
-  let activeWrites = 0;
-  let parserClosed = false;
-  let settled = false;
   let openFd: number | null = null;
   let partialPath: string | null = null;
+  let currentCleanRel: string | null = null;
+  let currentEntryBytes = 0;
+  let fatalError: Error | null = null;
 
   const warnings: string[] = [];
   const extractedSet = new Set<string>();
   const maxRawEntries = Math.max(limits.maxFiles * 10, 50_000);
+  const maxStreamBytes =
+    limits.maxTotalBytes + Math.max(64 * 1024, Math.min(maxRawEntries * 1024, 32 * 1024 * 1024));
 
-  return new Promise<ExtractArchiveResult>((resolve, reject) => {
-    const cleanupPartialOnError = (): void => {
-      if (openFd !== null) {
-        const fd = openFd;
-        openFd = null;
-        try {
-          fs.closeSync(fd);
-        } catch {
-        }
-      }
-      if (partialPath) {
-        const target = partialPath;
-        partialPath = null;
-        fs.rmSync(target, { force: true });
-      }
-    };
-
-    let sourceReadStream: fs.ReadStream | null = null;
-    const fail = (err: unknown): void => {
-      if (settled) {
-        return;
-      }
-      settled = true;
-      cleanupPartialOnError();
-      const error = err instanceof Error ? err : new Error(String(err));
-      if (sourceReadStream) {
-        sourceReadStream.destroy();
-      }
-      parser.abort(error);
-      reject(error);
-    };
-
-    const maybeFinish = (): void => {
-      if (!settled && parserClosed && activeWrites === 0) {
-        settled = true;
-        resolve({
-          extractedFiles: Array.from(extractedSet),
-          skippedJunk,
-          warnings,
-        });
-      }
-    };
-
-    const parser = new Parser({
-      gzip: isGzipped ? undefined : false,
-      strict: false,
-      onwarn(code, message) {
-        if (settled) {
-          return;
-        }
-        if (code === "TAR_BAD_ARCHIVE") {
-          const msgUnknown: unknown = message;
-          fail(msgUnknown instanceof Error ? msgUnknown : new Error(String(msgUnknown)));
-          return;
-        }
-        warnings.push(`${code}: ${String(message)}`);
-      },
-    });
-
-    parser.on("error", fail);
-    parser.on("close", () => {
-      parserClosed = true;
-      maybeFinish();
-    });
-
-    parser.on("entry", (entry: ReadEntry) => {
-      if (settled) {
-        entry.resume();
-        return;
-      }
-
-      totalSeenEntries += 1;
-      if (totalSeenEntries > maxRawEntries) {
-        entry.resume();
-        fail(new Error(`Archive exceeds maximum raw entry limit (${maxRawEntries})`));
-        return;
-      }
-
-      let cleanRel: string;
+  const cleanupPartial = (): void => {
+    if (openFd !== null) {
+      const fd = openFd;
+      openFd = null;
       try {
-        cleanRel = validateArchiveEntryPath(entry.path);
-      } catch (err) {
-        entry.resume();
-        fail(err);
+        fs.closeSync(fd);
+      } catch {
+      }
+    }
+    if (partialPath) {
+      const target = partialPath;
+      partialPath = null;
+      fs.rmSync(target, { force: true });
+    }
+    currentCleanRel = null;
+  };
+
+  const parser = new Parser({
+    strict: false,
+    onwarn(code, message) {
+      if (code === "TAR_BAD_ARCHIVE") {
+        fatalError = new Error(String(message));
         return;
       }
+      warnings.push(`${code}: ${String(message)}`);
+    },
+  });
 
-      if (entry.type === "Directory" || cleanRel === "") {
-        if (cleanRel !== "" && isJunkArchivePath(cleanRel)) {
-          skippedJunk += 1;
+  const drainParser = (): void => {
+    for (let ev = parser.next(); ev; ev = parser.next()) {
+      if (fatalError) {
+        throw fatalError;
+      }
+      if (ev.type === "entry") {
+        const entry = ev.entry;
+        totalSeenEntries += 1;
+        if (totalSeenEntries > maxRawEntries) {
+          throw new Error(`Archive exceeds maximum raw entry limit (${maxRawEntries})`);
         }
-        entry.resume();
-        return;
-      }
 
-      if (isJunkArchivePath(cleanRel)) {
-        skippedJunk += 1;
-        entry.resume();
-        return;
-      }
+        const cleanRel = validateArchiveEntryPath(entry.path);
+        const accountSkippedEntrySize = (): void => {
+          const declaredSize = typeof entry.size === "number" && entry.size > 0 ? entry.size : 0;
+          if (declaredSize > limits.maxFileBytes) {
+            throw new Error(
+              `Archive entry "${cleanRel}" exceeds maxFileBytes limit (${limits.maxFileBytes})`,
+            );
+          }
+          if (totalBytes + declaredSize > limits.maxTotalBytes) {
+            throw new Error(`Archive exceeds maxTotalBytes limit (${limits.maxTotalBytes})`);
+          }
+          totalBytes += declaredSize;
+        };
 
-      if (entry.type === "SymbolicLink" || entry.type === "Link") {
-        const target = entry.linkpath ?? "";
-        try {
+        if (entry.type === "Directory" || cleanRel === "") {
+          accountSkippedEntrySize();
+          if (cleanRel !== "" && isJunkArchivePath(cleanRel)) {
+            skippedJunk += 1;
+          }
+          entry.ignore = true;
+          continue;
+        }
+
+        if (isJunkArchivePath(cleanRel)) {
+          accountSkippedEntrySize();
+          skippedJunk += 1;
+          entry.ignore = true;
+          continue;
+        }
+
+        if (entry.type === "SymbolicLink" || entry.type === "Link") {
+          accountSkippedEntrySize();
+          const target = entry.linkpath ?? "";
           if (entry.type === "SymbolicLink") {
             assertSafeSymlinkTarget(resolvedDest, cleanRel, target);
           } else {
             const cleanTarget = validateArchiveEntryPath(target);
             resolveSafePath(resolvedDest, cleanTarget);
           }
-        } catch (err) {
-          entry.resume();
-          fail(err);
-          return;
+          warnings.push(`Skipped link entry "${cleanRel}" -> "${target}"`);
+          entry.ignore = true;
+          continue;
         }
-        warnings.push(`Skipped link entry "${cleanRel}" -> "${target}"`);
-        entry.resume();
-        return;
-      }
 
-      if (
-        entry.type !== "File" &&
-        entry.type !== "OldFile" &&
-        entry.type !== "ContiguousFile"
-      ) {
-        warnings.push(`Skipped special tar entry "${cleanRel}" (type: ${entry.type})`);
-        entry.resume();
-        return;
-      }
+        if (
+          entry.type !== "File" &&
+          entry.type !== "OldFile" &&
+          entry.type !== "ContiguousFile"
+        ) {
+          accountSkippedEntrySize();
+          warnings.push(`Skipped special tar entry "${cleanRel}" (type: ${entry.type})`);
+          entry.ignore = true;
+          continue;
+        }
 
-      fileCount += 1;
-      if (fileCount > limits.maxFiles) {
-        entry.resume();
-        fail(new Error(`Archive exceeds maxFiles limit (${limits.maxFiles})`));
-        return;
-      }
+        fileCount += 1;
+        if (fileCount > limits.maxFiles) {
+          throw new Error(`Archive exceeds maxFiles limit (${limits.maxFiles})`);
+        }
 
-      if (entry.size > limits.maxFileBytes) {
-        entry.resume();
-        fail(
-          new Error(
+        if (entry.size > limits.maxFileBytes) {
+          throw new Error(
             `Archive entry "${cleanRel}" exceeds maxFileBytes limit (${limits.maxFileBytes})`,
-          ),
-        );
-        return;
-      }
+          );
+        }
 
-      if (totalBytes + entry.size > limits.maxTotalBytes) {
-        entry.resume();
-        fail(new Error(`Archive exceeds maxTotalBytes limit (${limits.maxTotalBytes})`));
-        return;
-      }
+        if (totalBytes + entry.size > limits.maxTotalBytes) {
+          throw new Error(`Archive exceeds maxTotalBytes limit (${limits.maxTotalBytes})`);
+        }
 
-      let targetAbs: string;
-      try {
-        targetAbs = resolveSafePath(resolvedDest, cleanRel);
+        const targetAbs = resolveSafePath(resolvedDest, cleanRel);
         fs.mkdirSync(path.dirname(targetAbs), { recursive: true });
         assertTargetDirInsideDest(realDest, targetAbs, cleanRel);
         openFd = fs.openSync(targetAbs, "wx");
         partialPath = targetAbs;
-      } catch (err) {
-        entry.resume();
-        fail(err);
-        return;
+        currentCleanRel = cleanRel;
+        currentEntryBytes = 0;
+        continue;
       }
 
-      activeWrites += 1;
-      let entryBytes = 0;
-
-      entry.on("data", (chunk: Buffer) => {
-        if (settled || openFd === null) {
-          return;
+      if (ev.type === "body") {
+        if (openFd === null || currentCleanRel === null) {
+          continue;
         }
-        entryBytes += chunk.length;
-        totalBytes += chunk.length;
-        if (entryBytes > limits.maxFileBytes) {
-          fail(
-            new Error(
-              `Archive entry "${cleanRel}" exceeds maxFileBytes limit (${limits.maxFileBytes})`,
-            ),
+        currentEntryBytes += ev.data.byteLength;
+        totalBytes += ev.data.byteLength;
+        if (currentEntryBytes > limits.maxFileBytes) {
+          throw new Error(
+            `Archive entry "${currentCleanRel}" exceeds maxFileBytes limit (${limits.maxFileBytes})`,
           );
-          return;
         }
         if (totalBytes > limits.maxTotalBytes) {
-          fail(new Error(`Archive exceeds maxTotalBytes limit (${limits.maxTotalBytes})`));
-          return;
+          throw new Error(`Archive exceeds maxTotalBytes limit (${limits.maxTotalBytes})`);
         }
-        try {
-          fs.writeSync(openFd, chunk);
-        } catch (err) {
-          fail(err);
+        fs.writeSync(openFd, ev.data);
+        continue;
+      }
+
+      if (ev.type === "entryEnd") {
+        if (openFd !== null) {
+          const fd = openFd;
+          openFd = null;
+          fs.closeSync(fd);
         }
-      });
-
-      entry.on("error", (err) => {
-        activeWrites = Math.max(0, activeWrites - 1);
-        fail(err);
-      });
-
-      entry.on("end", () => {
-        activeWrites = Math.max(0, activeWrites - 1);
-        if (!settled) {
-          if (openFd !== null) {
-            const fd = openFd;
-            openFd = null;
-            try {
-              fs.closeSync(fd);
-            } catch (err) {
-              fail(err);
-              return;
-            }
-          }
-          partialPath = null;
-          extractedSet.add(cleanRel);
-          maybeFinish();
+        partialPath = null;
+        if (currentCleanRel !== null) {
+          extractedSet.add(currentCleanRel);
+          currentCleanRel = null;
         }
-      });
+        continue;
+      }
 
-      entry.resume();
-    });
-
-    if (typeof source === "string") {
-      sourceReadStream = fs.createReadStream(source);
-      sourceReadStream.on("error", fail);
-      sourceReadStream.pipe(parser);
-    } else {
-      try {
-        parser.end(source);
-      } catch (err) {
-        fail(err);
+      if (ev.type === "end") {
+        break;
       }
     }
+    if (fatalError) {
+      throw fatalError;
+    }
+  };
+
+  let streamBytes = 0;
+  const byteLimiter = new Transform({
+    transform(chunk: Buffer, _encoding, callback) {
+      streamBytes += chunk.length;
+      if (streamBytes > maxStreamBytes) {
+        callback(
+          new Error(
+            `Archive decompressed stream exceeds maxTotalBytes limit (${limits.maxTotalBytes})`,
+          ),
+        );
+        return;
+      }
+      callback(null, chunk);
+    },
   });
+
+  const inputStream: Readable =
+    typeof source === "string" ? fs.createReadStream(source) : Readable.from([source]);
+  let gunzipStream: zlib.Gunzip | null = null;
+  const outputStream: Readable = isGzipped
+    ? inputStream.pipe((gunzipStream = zlib.createGunzip())).pipe(byteLimiter)
+    : inputStream.pipe(byteLimiter);
+
+  const forwardError = (err: Error): void => {
+    byteLimiter.destroy(err);
+  };
+  inputStream.on("error", forwardError);
+  if (gunzipStream) {
+    gunzipStream.on("error", forwardError);
+  }
+
+  try {
+    for await (const chunk of outputStream) {
+      parser.push(chunk instanceof Uint8Array ? chunk : Buffer.from(chunk as string));
+      drainParser();
+    }
+    parser.end();
+    drainParser();
+    return {
+      extractedFiles: Array.from(extractedSet),
+      skippedJunk,
+      warnings,
+    };
+  } catch (err) {
+    cleanupPartial();
+    throw err;
+  } finally {
+    inputStream.destroy();
+    gunzipStream?.destroy();
+    byteLimiter.destroy();
+  }
 }
 
 export async function extractArchiveSafe(

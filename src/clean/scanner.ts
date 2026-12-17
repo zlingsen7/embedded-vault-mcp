@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { AssetCategory, PdfSubtype } from "../domain/types.js";
 import {
+  type ArchiveLimits,
   extractArchiveSafe,
   isJunkArchivePath,
   isSupportedArchive,
@@ -47,6 +48,7 @@ export interface ScanGroupReport {
 export interface ScanSourceOptions {
   extractArchives?: boolean;
   extractDir?: string;
+  limits?: Partial<ArchiveLimits>;
 }
 
 export interface ScanSourceReport {
@@ -148,12 +150,13 @@ export async function scanRawSource(
   }
 
   const extractArchives = opts?.extractArchives !== false;
-  const limits = resolveArchiveLimits();
+  const limits = resolveArchiveLimits(opts?.limits);
   const warnings: string[] = [];
   const rawEntries: RawEntry[] = [];
   let archiveCount = 0;
   let archiveSeq = 0;
   let extractedDir: string | null = null;
+  let createdTempExtractDir = false;
   let remainingFiles = limits.maxFiles;
   let remainingBytes = limits.maxTotalBytes;
   let warnedMaxFiles = false;
@@ -165,8 +168,8 @@ export async function scanRawSource(
       extractedDir = path.resolve(opts.extractDir);
       fs.mkdirSync(extractedDir, { recursive: true });
     } else {
-      extractedDir = path.join(os.tmpdir(), `emb-vault-scan-${crypto.randomUUID().slice(0, 8)}`);
-      fs.mkdirSync(extractedDir, { recursive: true });
+      extractedDir = fs.mkdtempSync(path.join(os.tmpdir(), "emb-vault-scan-"));
+      createdTempExtractDir = true;
     }
     return extractedDir;
   };
@@ -214,83 +217,123 @@ export async function scanRawSource(
     const destDir = path.join(baseDir, `archive_${archiveSeq}_${stripArchiveExtension(path.basename(archiveAbs)).replace(/[^a-zA-Z0-9._-]/g, "_")}`);
     archiveSeq += 1;
 
-    const res = await extractArchiveSafe(archiveAbs, path.basename(archiveAbs), destDir, {
-      maxFiles: remainingFiles,
-      maxTotalBytes: Math.max(1, remainingBytes),
-      maxFileBytes: limits.maxFileBytes,
-    });
+    let res: Awaited<ReturnType<typeof extractArchiveSafe>>;
+    try {
+      res = await extractArchiveSafe(archiveAbs, path.basename(archiveAbs), destDir, {
+        maxFiles: remainingFiles,
+        maxTotalBytes: Math.max(1, remainingBytes),
+        maxFileBytes: limits.maxFileBytes,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (depth > 0 && /exceeds max(?:TotalBytes|Files|FileBytes) limit/i.test(msg)) {
+        fs.rmSync(destDir, { recursive: true, force: true });
+        warnings.push(`Skipped nested archive "${logicalPath}" due to scan size/file limits: ${msg}`);
+        return;
+      }
+      throw err;
+    }
     archiveCount += 1;
     warnings.push(...res.warnings);
 
+    const nestedArchives: Array<{ extractedAbs: string; logicalRel: string; nestedPrefix: string; sizeBytes: number }> = [];
     for (const rel of res.extractedFiles) {
       const extractedAbs = resolveSafePath(destDir, rel);
+      const stat = fs.lstatSync(extractedAbs, { throwIfNoEntry: false });
+      if (!stat || stat.isSymbolicLink() || !stat.isFile()) {
+        continue;
+      }
       const logicalRel = validateArchiveEntryPath(joinPosix(prefix, rel));
       if (isUnsupportedArchive(rel)) {
+        remainingFiles = Math.max(0, remainingFiles - 1);
+        remainingBytes = Math.max(0, remainingBytes - stat.size);
         warnings.push(unsupportedArchiveWarning(logicalRel));
         continue;
       }
       if (isSupportedArchive(rel)) {
-        if (depth + 1 >= limits.maxDepth) {
-          warnings.push(`Nested archive "${logicalRel}" reached max depth (${limits.maxDepth}).`);
-          continue;
-        }
         const nestedPrefix = validateArchiveEntryPath(joinPosix(prefix, stripArchiveExtension(rel)));
-        await unpackArchive(extractedAbs, logicalRel, nestedPrefix, depth + 1);
+        nestedArchives.push({ extractedAbs, logicalRel, nestedPrefix, sizeBytes: stat.size });
         continue;
       }
-      const stat = fs.statSync(extractedAbs);
       recordFile(logicalRel, extractedAbs, stat.size, path.basename(archiveAbs));
+    }
+
+    for (const nested of nestedArchives) {
+      remainingFiles = Math.max(0, remainingFiles - 1);
+      remainingBytes = Math.max(0, remainingBytes - nested.sizeBytes);
+      if (depth + 1 >= limits.maxDepth) {
+        warnings.push(`Nested archive "${nested.logicalRel}" reached max depth (${limits.maxDepth}).`);
+        fs.rmSync(nested.extractedAbs, { force: true });
+        continue;
+      }
+      if (remainingFiles < 1 || remainingBytes < 1) {
+        warnings.push(`Skipped nested archive "${nested.logicalRel}" due to scan size/file limits.`);
+        fs.rmSync(nested.extractedAbs, { force: true });
+        continue;
+      }
+      try {
+        await unpackArchive(nested.extractedAbs, nested.logicalRel, nested.nestedPrefix, depth + 1);
+      } finally {
+        fs.rmSync(nested.extractedAbs, { force: true });
+      }
     }
   };
 
-  if (topStat.isFile()) {
-    const fileName = path.basename(resolvedSource);
-    if (isUnsupportedArchive(fileName)) {
-      warnings.push(unsupportedArchiveWarning(fileName));
-    } else if (isSupportedArchive(fileName)) {
-      await unpackArchive(resolvedSource, fileName, stripArchiveExtension(fileName), 0);
+  try {
+    if (topStat.isFile()) {
+      const fileName = path.basename(resolvedSource);
+      if (isUnsupportedArchive(fileName)) {
+        warnings.push(unsupportedArchiveWarning(fileName));
+      } else if (isSupportedArchive(fileName)) {
+        await unpackArchive(resolvedSource, fileName, stripArchiveExtension(fileName), 0);
+      } else {
+        recordFile(fileName, resolvedSource, topStat.size, fileName);
+      }
     } else {
-      recordFile(fileName, resolvedSource, topStat.size, fileName);
-    }
-  } else {
-    const realRoot = fs.realpathSync(resolvedSource);
-    const stack: string[] = [resolvedSource];
-    while (stack.length > 0) {
-      const current = stack.pop();
-      if (!current) continue;
-      const entries = fs.readdirSync(current, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
-      for (const entry of entries) {
-        const full = path.join(current, entry.name);
-        if (entry.isSymbolicLink()) {
-          warnings.push(`Skipped symlink: "${full}"`);
-          continue;
-        }
-        const rel = toPosix(path.relative(resolvedSource, full));
-        if (isJunkArchivePath(rel)) continue;
-        if (entry.isDirectory()) {
-          const lowerName = entry.name.toLowerCase();
-          if (lowerName === "node_modules" || lowerName === ".git" || lowerName === "_done") continue;
-          const realChild = fs.realpathSync(full);
-          const relReal = path.relative(realRoot, realChild);
-          if (relReal === ".." || relReal.startsWith(`..${path.sep}`) || path.isAbsolute(relReal)) {
-            warnings.push(`Skipped directory escaping source root: "${full}"`);
+      const realRoot = fs.realpathSync(resolvedSource);
+      const stack: string[] = [resolvedSource];
+      while (stack.length > 0) {
+        const current = stack.pop();
+        if (!current) continue;
+        const entries = fs.readdirSync(current, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+        for (const entry of entries) {
+          const full = path.join(current, entry.name);
+          if (entry.isSymbolicLink()) {
+            warnings.push(`Skipped symlink: "${full}"`);
             continue;
           }
-          stack.push(full);
-        } else if (entry.isFile()) {
-          if (isUnsupportedArchive(rel)) {
-            warnings.push(unsupportedArchiveWarning(rel));
-            continue;
+          const rel = toPosix(path.relative(resolvedSource, full));
+          if (isJunkArchivePath(rel)) continue;
+          if (entry.isDirectory()) {
+            const lowerName = entry.name.toLowerCase();
+            if (lowerName === "node_modules" || lowerName === ".git" || lowerName === "_done") continue;
+            const realChild = fs.realpathSync(full);
+            const relReal = path.relative(realRoot, realChild);
+            if (relReal === ".." || relReal.startsWith(`..${path.sep}`) || path.isAbsolute(relReal)) {
+              warnings.push(`Skipped directory escaping source root: "${full}"`);
+              continue;
+            }
+            stack.push(full);
+          } else if (entry.isFile()) {
+            if (isUnsupportedArchive(rel)) {
+              warnings.push(unsupportedArchiveWarning(rel));
+              continue;
+            }
+            if (isSupportedArchive(rel)) {
+              await unpackArchive(full, rel, stripArchiveExtension(rel), 0);
+              continue;
+            }
+            const stat = fs.statSync(full);
+            recordFile(rel, full, stat.size, path.basename(resolvedSource));
           }
-          if (isSupportedArchive(rel)) {
-            await unpackArchive(full, rel, stripArchiveExtension(rel), 0);
-            continue;
-          }
-          const stat = fs.statSync(full);
-          recordFile(rel, full, stat.size, path.basename(resolvedSource));
         }
       }
     }
+  } catch (err) {
+    if (createdTempExtractDir && extractedDir) {
+      fs.rmSync(extractedDir, { recursive: true, force: true });
+    }
+    throw err;
   }
 
   const batchInputs: BatchClassifyInput[] = rawEntries.map((entry) => ({
