@@ -4,6 +4,7 @@ import { Readable, Transform } from "node:stream";
 import zlib from "node:zlib";
 import { type UnzipFileInfo, unzipSync } from "fflate";
 import { Parser } from "tar";
+import { assertValidWindowsTargetPath } from "../domain/types.js";
 import { resolveSafePath } from "../vault/layout.js";
 import { METADATA_FILE } from "../vault/confirmed.js";
 
@@ -97,7 +98,11 @@ export function validateArchiveEntryPath(rawPath: string): string {
       cleanParts.push(part);
     }
   }
-  return cleanParts.join("/");
+  const clean = cleanParts.join("/");
+  if (clean) {
+    assertValidWindowsTargetPath(clean);
+  }
+  return clean;
 }
 
 export function isJunkArchivePath(relPath: string): boolean {

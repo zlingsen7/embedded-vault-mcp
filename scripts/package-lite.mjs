@@ -17,6 +17,14 @@ const skipInstaller = args.has("--no-installer");
 const rootPkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "package.json"), "utf8"));
 const envVersion = (process.env.RELEASE_VERSION ?? "").trim().replace(/^v/i, "");
 const version = envVersion || rootPkg.version || "0.3.3";
+if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(version)) {
+  throw new Error(`Invalid release version "${version}"`);
+}
+if (bundleNode && (process.platform !== "win32" || process.arch !== "x64")) {
+  throw new Error(
+    `--bundle-node requires win32/x64 host (got ${process.platform}/${process.arch})`,
+  );
+}
 const variantName = bundleNode
   ? "Embedded-Vault-standalone-win-x64"
   : "Embedded-Vault-lite-win-x64";
@@ -145,7 +153,7 @@ function stagePrunedPdfJs(stageDir) {
 
 function buildAndCopyRustShell(stageDir) {
   const desktopLiteDir = path.join(REPO_ROOT, "desktop-lite");
-  execFileSync("cargo", ["build", "--release"], {
+  execFileSync("cargo", ["build", "--release", "--locked"], {
     cwd: desktopLiteDir,
     stdio: "inherit",
   });
@@ -156,6 +164,12 @@ function buildAndCopyRustShell(stageDir) {
     "embedded-vault-desktop.exe",
   );
   copyFileEnsured(builtExe, path.join(stageDir, "Embedded Vault.exe"));
+}
+
+function isValidExecutableFile(filePath) {
+  if (!filePath || !/\.exe$/i.test(filePath)) return false;
+  const stat = fs.statSync(filePath, { throwIfNoEntry: false });
+  return Boolean(stat && stat.isFile());
 }
 
 function findIsccExe() {
@@ -169,14 +183,14 @@ function findIsccExe() {
     "C:\\Program Files\\Inno Setup 6\\ISCC.exe",
   ].filter(Boolean);
   for (const candidate of candidates) {
-    if (fs.existsSync(candidate)) return candidate;
+    if (isValidExecutableFile(candidate)) return candidate;
   }
   try {
     const found = execFileSync("where.exe", ["ISCC.exe"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] })
       .split(/\r?\n/)
       .map((line) => line.trim())
-      .find(Boolean);
-    if (found && fs.existsSync(found)) return found;
+      .find((p) => p && isValidExecutableFile(p) && path.dirname(p).toLowerCase() !== process.cwd().toLowerCase());
+    if (found) return found;
   } catch {
     // ISCC not on PATH.
   }

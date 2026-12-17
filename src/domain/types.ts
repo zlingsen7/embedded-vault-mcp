@@ -26,11 +26,33 @@ export type PdfSubtype = z.infer<typeof PdfSubtypeSchema>;
 export const SymbolKindSchema = z.enum(["function", "struct", "enum", "typedef", "macro"]);
 export type SymbolKind = z.infer<typeof SymbolKindSchema>;
 
+const WINDOWS_RESERVED_DEVICE_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
+const INVALID_PORTABLE_SEGMENT_RE = /[\x00-\x1f:<>\"|?*]|[. ]$/;
+
+export function assertValidWindowsTargetPath(rel: string): void {
+  if (!rel) return;
+  for (const part of rel.split("/")) {
+    if (!part) continue;
+    if (INVALID_PORTABLE_SEGMENT_RE.test(part) || WINDOWS_RESERVED_DEVICE_RE.test(part)) {
+      throw new Error(`Invalid Windows target path "${rel}"`);
+    }
+  }
+}
+
 export const PackSlugSchema = z
   .string()
   .regex(
     /^[a-z0-9][a-z0-9._-]{0,63}$/,
     "Invalid pack slug: must start with [a-z0-9] and be 1-64 chars of [a-z0-9._-]",
+  )
+  .refine(
+    (slug) =>
+      !slug.endsWith(".") &&
+      !WINDOWS_RESERVED_DEVICE_RE.test(slug) &&
+      slug !== "constructor" &&
+      slug !== "prototype" &&
+      slug !== "__proto__",
+    "Invalid pack slug: trailing dots, Windows reserved names, and prototype keys are not allowed",
   );
 export type PackSlug = z.infer<typeof PackSlugSchema>;
 

@@ -258,19 +258,21 @@ export class VaultIndexer {
 
     let projectConfig: ProjectConfig | undefined;
     if (validKind === "chip") {
-      if (!manifest.chips[validSlug]) {
+      if (!Object.hasOwn(manifest.chips, validSlug)) {
         throw new Error(`Chip pack "${validSlug}" not found in vault manifest`);
       }
     } else if (validKind === "component") {
-      if (!manifest.components[validSlug]) {
+      if (!Object.hasOwn(manifest.components, validSlug)) {
         throw new Error(`Component pack "${validSlug}" not found in vault manifest`);
       }
     } else if (validKind === "board") {
-      if (!manifest.boards[validSlug]) {
+      if (!Object.hasOwn(manifest.boards, validSlug)) {
         throw new Error(`Board pack "${validSlug}" not found in vault manifest`);
       }
     } else {
-      projectConfig = manifest.projects[validSlug];
+      projectConfig = Object.hasOwn(manifest.projects, validSlug)
+        ? manifest.projects[validSlug]
+        : undefined;
       if (!projectConfig) {
         throw new Error(`Project pack "${validSlug}" not found in vault manifest`);
       }
@@ -589,9 +591,13 @@ export class VaultIndexer {
     if (!subRel) {
       throw new Error(`Invalid empty note path "${relPath}"`);
     }
-    const packRelPath = `${CATEGORY_SUBDIRS.note}/${subRel}`;
     const notesDir = this.vault.categoryDir(validKind, validSlug, "note");
     const absPath = resolveSafePath(notesDir, subRel);
+    const canonicalSubRel = toPosix(path.relative(notesDir, absPath));
+    if (!canonicalSubRel || canonicalSubRel.startsWith("..")) {
+      throw new Error(`Invalid note path "${relPath}"`);
+    }
+    const packRelPath = `${CATEGORY_SUBDIRS.note}/${canonicalSubRel}`;
     const stat = fs.lstatSync(absPath, { throwIfNoEntry: false });
 
     let indexedAssets = 0;

@@ -13,24 +13,30 @@ export const RESOLVED_CLI_BIN = resolveCliBin(import.meta.url);
 export const RESOLVED_MCP_BIN = resolveMcpBin(import.meta.url);
 export const BUNDLED_CLEAN_SKILL_PATH = resolveCleanSkillPath(import.meta.url);
 
-function quoteCliArg(arg: string, platform: NodeJS.Platform = process.platform): string {
-  if (arg.length === 0) {
-    return '""';
+const SAFE_POSIX_ARG_RE = /^[a-zA-Z0-9._/@:+-]+$/;
+const SAFE_WIN_ARG_RE = /^[a-zA-Z0-9._/:\\-]+$/;
+
+function assertNoControlChars(arg: string): void {
+  if (/[\r\n\0]/.test(arg)) {
+    throw new Error("Invalid setup path or argument: control characters and newlines are not allowed");
   }
-  if (!/[\s"'$`\\|&;<>()^%]/.test(arg)) {
-    return arg;
-  }
-  if (platform !== "win32") {
-    return `'${arg.replace(/'/g, `'\\''`)}'`;
-  }
-  const escaped = arg
-    .replace(/(\\*)"/g, '$1$1\\"')
-    .replace(/(\\+)$/, "$1$1");
-  return `"${escaped}"`;
 }
 
-function replaceLiteral(input: string, search: string, replacement: string): string {
-  return input.split(search).join(replacement);
+function quoteCliArg(arg: string, platform: NodeJS.Platform = process.platform): string {
+  assertNoControlChars(arg);
+  if (arg.length === 0) {
+    return "''";
+  }
+  if (platform === "win32") {
+    if (SAFE_WIN_ARG_RE.test(arg)) {
+      return arg;
+    }
+    return `'${arg.replace(/'/g, "''")}'`;
+  }
+  if (SAFE_POSIX_ARG_RE.test(arg)) {
+    return arg;
+  }
+  return `'${arg.replace(/'/g, `'\\''`)}'`;
 }
 
 export interface ClientMcpConfigs {
@@ -110,13 +116,27 @@ function renderInstalledSkill(
   vaultDir: string,
   inboxDir: string,
 ): string {
-  const nodeInvocation = quoteCliArg(nodeCommand);
-  let out = replaceLiteral(template, 'node "{{CLI_BIN}}"', `${nodeInvocation} "${cliBinPath}"`);
-  out = replaceLiteral(out, "{{NODE_BIN}}", nodeCommand);
-  out = replaceLiteral(out, "{{CLI_BIN}}", cliBinPath);
-  out = replaceLiteral(out, "{{VAULT_DIR}}", vaultDir);
-  out = replaceLiteral(out, "{{INBOX_DIR}}", inboxDir);
-  return out;
+  assertNoControlChars(nodeCommand);
+  assertNoControlChars(cliBinPath);
+  assertNoControlChars(vaultDir);
+  assertNoControlChars(inboxDir);
+  const quotedNode = quoteCliArg(nodeCommand);
+  const quotedCli = quoteCliArg(cliBinPath);
+  const quotedVault = quoteCliArg(vaultDir);
+  const quotedInbox = quoteCliArg(inboxDir);
+  const replacements: Record<string, string> = {
+    'node "{{CLI_BIN}}"': `${quotedNode} ${quotedCli}`,
+    '--vault "{{VAULT_DIR}}"': `--vault ${quotedVault}`,
+    '--inbox "{{INBOX_DIR}}"': `--inbox ${quotedInbox}`,
+    "{{NODE_BIN}}": nodeCommand,
+    "{{CLI_BIN}}": cliBinPath,
+    "{{VAULT_DIR}}": vaultDir,
+    "{{INBOX_DIR}}": inboxDir,
+  };
+  return template.replace(
+    /node "\{\{CLI_BIN\}\}"|--vault "\{\{VAULT_DIR\}\}"|--inbox "\{\{INBOX_DIR\}\}"|\{\{(?:NODE_BIN|CLI_BIN|VAULT_DIR|INBOX_DIR)\}\}/g,
+    (token) => replacements[token] ?? token,
+  );
 }
 
 export function runVaultSetup(opts?: SetupOptions): SetupResult {

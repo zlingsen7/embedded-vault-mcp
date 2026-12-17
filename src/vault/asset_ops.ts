@@ -7,6 +7,7 @@ import {
   AssetRecord,
   PdfSubtype,
   PdfSubtypeSchema,
+  assertValidWindowsTargetPath,
   makePackId,
   parsePackId,
 } from "../domain/types.js";
@@ -85,6 +86,7 @@ export function reclassifyVaultAsset(
   if (!cleanTargetSubRel) {
     throw new Error("Target relative path cannot be empty");
   }
+  assertValidWindowsTargetPath(cleanTargetSubRel);
 
   const destAbs = resolveSafePath(targetCatDir, cleanTargetSubRel);
   const destPackRoot = vault.packRootDir(dstParsed.kind, dstParsed.slug);

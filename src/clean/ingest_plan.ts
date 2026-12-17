@@ -117,6 +117,7 @@ function normalizeCleanNoteSubPath(relPath: string): string {
   }
   const ext = path.posix.extname(sub).toLowerCase();
   const normalized = ext ? sub : `${sub}.md`;
+  assertValidWindowsTargetPath(normalized);
   const finalExt = path.posix.extname(normalized).toLowerCase();
   if (!SAFE_CLEAN_NOTE_EXTENSIONS.has(finalExt)) {
     throw new Error(

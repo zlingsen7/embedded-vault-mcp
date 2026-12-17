@@ -8,6 +8,7 @@ import {
   PackKind,
   PackKindSchema,
   PackSlugSchema,
+  assertValidWindowsTargetPath,
   makePackId,
 } from "../domain/types.js";
 import { PackIndexResult, VaultIndexer } from "../indexers/indexer.js";
@@ -83,6 +84,7 @@ export function normalizeNoteSubPath(rawRelPath: string): string {
   if (!subRel) {
     throw new Error("Note path cannot be empty");
   }
+  assertValidWindowsTargetPath(subRel);
 
   const ext = path.posix.extname(subRel).toLowerCase();
   if (!ALLOWED_NOTE_EXTENSIONS.has(ext)) {

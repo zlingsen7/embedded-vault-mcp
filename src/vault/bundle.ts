@@ -18,6 +18,7 @@ import {
   ProjectUses,
   SharedPackConfig,
   validateManifestPacks,
+  assertValidWindowsTargetPath,
   emptyLocalAssets,
   makePackId,
   parsePackId,
@@ -1010,6 +1011,7 @@ export async function importVaultBundle(
 
       const packFiles = filesByPack.get(item.packId) ?? [];
       for (const file of packFiles) {
+        assertValidWindowsTargetPath(file.subRel);
         const catDir = vault.categoryDir(item.kind, item.slug, file.category);
         const destAbs = resolveSafePath(catDir, file.subRel);
         fs.mkdirSync(path.dirname(destAbs), { recursive: true });

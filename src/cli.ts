@@ -755,7 +755,7 @@ async function main(argv: readonly string[]): Promise<void> {
     printUsage(process.stdout);
     return;
   }
-  const handler = COMMANDS[command];
+  const handler = Object.hasOwn(COMMANDS, command) ? COMMANDS[command] : undefined;
   if (!handler) {
     process.stderr.write(`Unknown command: ${command}\n`);
     printUsage(process.stderr);

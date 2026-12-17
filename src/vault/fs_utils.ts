@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type { AssetCategory } from "../domain/types.js";
+export { assertValidWindowsTargetPath } from "../domain/types.js";
 import { validateArchiveEntryPath } from "../ingest/archive.js";
 
 const SNIPPET_BYTES = 16 * 1024;
@@ -223,15 +224,6 @@ export function readTextSnippet(relPath: string, source: string | Buffer): strin
     }
   } catch {
     return undefined;
-  }
-}
-
-export function assertValidWindowsTargetPath(rel: string): void {
-  if (
-    process.platform === "win32" &&
-    rel.split("/").some((part) => /[:<>"|?*]|[. ]$|^(con|prn|aux|nul|com\d|lpt\d)(\.|$)/i.test(part))
-  ) {
-    throw new Error(`Invalid Windows target path "${rel}"`);
   }
 }
 

@@ -261,13 +261,13 @@ export class VaultManager {
   ): VaultManifest["chips"][string] | VaultManifest["projects"][string] | undefined {
     switch (kind) {
       case "chip":
-        return manifest.chips[slug];
+        return Object.hasOwn(manifest.chips, slug) ? manifest.chips[slug] : undefined;
       case "component":
-        return manifest.components[slug];
+        return Object.hasOwn(manifest.components, slug) ? manifest.components[slug] : undefined;
       case "board":
-        return manifest.boards[slug];
+        return Object.hasOwn(manifest.boards, slug) ? manifest.boards[slug] : undefined;
       case "project":
-        return manifest.projects[slug];
+        return Object.hasOwn(manifest.projects, slug) ? manifest.projects[slug] : undefined;
       default: {
         const _exhaustive: never = kind;
         throw new Error(`Unsupported pack kind: ${String(_exhaustive)}`);
