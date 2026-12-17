@@ -25,6 +25,7 @@ import {
 import { IndexJobs } from "./index_jobs.js";
 import { estimateTokens } from "../mcp/anti_bloat.js";
 import { QueryResult, QueryService } from "../mcp/query_service.js";
+import { verifyAssetFileSafe } from "../mcp/scope_and_refs.js";
 import { LocalPdfSessions } from "../mcp/pdf_bridge.js";
 import {
   MCP_SERVER_INSTRUCTIONS,
@@ -236,11 +237,18 @@ function readAssetPreview(absPath: string, category: string): {
   if (category === "pdf") {
     return { isBinary: true, truncated: false, content: null };
   }
-  const stat = fs.statSync(absPath);
-  const readLen = Math.min(stat.size, MAX_PREVIEW_BYTES);
+  const lstat = fs.lstatSync(absPath);
+  if (lstat.isSymbolicLink() || !lstat.isFile()) {
+    throw new HttpError(403, "Refusing to preview symlink or non-regular file");
+  }
   const fd = fs.openSync(absPath, "r");
-  const buf = Buffer.allocUnsafe(readLen);
   try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile()) {
+      throw new HttpError(403, "Refusing to preview non-regular file");
+    }
+    const readLen = Math.min(stat.size, MAX_PREVIEW_BYTES);
+    const buf = Buffer.allocUnsafe(readLen);
     let offset = 0;
     while (offset < readLen) {
       const n = fs.readSync(fd, buf, offset, readLen - offset, offset);
@@ -261,7 +269,18 @@ function readAssetPreview(absPath: string, category: string): {
   }
 }
 
+const preReadBodies = new WeakMap<http.IncomingMessage, Buffer>();
+
 function readBodyWithLimit(req: http.IncomingMessage, maxBytes: number): Promise<Buffer> {
+  const cached = preReadBodies.get(req);
+  if (cached !== undefined) {
+    if (cached.length > maxBytes) {
+      return Promise.reject(
+        new HttpError(413, `Request body exceeds limit of ${maxBytes} bytes`),
+      );
+    }
+    return Promise.resolve(cached);
+  }
   const contentLengthHeader = req.headers["content-length"];
   if (typeof contentLengthHeader === "string") {
     const declared = Number.parseInt(contentLengthHeader, 10);
@@ -343,8 +362,8 @@ function assertLocalRequestSecurity(
   allowRemoteHost: boolean,
 ): void {
   const hostHeader = req.headers.host;
-  if (!allowRemoteHost && hostHeader && !isLoopbackHostHeader(hostHeader)) {
-    throw new HttpError(403, `Forbidden Host header: "${hostHeader}"`);
+  if (!allowRemoteHost && (!hostHeader || !isLoopbackHostHeader(hostHeader))) {
+    throw new HttpError(403, `Forbidden or missing Host header: "${hostHeader ?? ""}"`);
   }
 
   const secFetchSite = String(req.headers["sec-fetch-site"] ?? "").trim().toLowerCase();
@@ -385,10 +404,7 @@ const SECURITY_HEADERS: http.OutgoingHttpHeaders = {
 const STATIC_CSP =
   "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'";
 
-async function readJsonBody(
-  req: http.IncomingMessage,
-  opts?: { maxBytes?: number; allowEmpty?: boolean },
-): Promise<unknown> {
+function assertJsonContentType(req: http.IncomingMessage): void {
   const contentType = String(req.headers["content-type"] ?? "").trim().toLowerCase();
   const isBrowserRequest = Boolean(req.headers.origin || req.headers["sec-fetch-site"]);
   if (
@@ -401,6 +417,13 @@ async function readJsonBody(
   ) {
     throw new HttpError(415, "Expected Content-Type: application/json");
   }
+}
+
+async function readJsonBody(
+  req: http.IncomingMessage,
+  opts?: { maxBytes?: number; allowEmpty?: boolean },
+): Promise<unknown> {
+  assertJsonContentType(req);
   const buf = await readBodyWithLimit(req, opts?.maxBytes ?? DEFAULT_JSON_BODY_LIMIT);
   const raw = buf.toString("utf8").trim();
   if (!raw) {
@@ -451,18 +474,34 @@ async function readMultipartUploadedFiles(
   return inputs;
 }
 
-const BUNDLE_STAGING_TTL_MS = 24 * 60 * 60 * 1000;
+const BUNDLE_STAGING_TTL_MS = 60 * 60 * 1000;
+const MAX_STAGED_BUNDLE_FILES = 5;
+const MAX_STAGED_BUNDLE_TOTAL_BYTES = 256 * 1024 * 1024;
 
-function cleanupExpiredStagedBundles(stagingRoot: string): void {
+function cleanupExpiredStagedBundles(stagingRoot: string, incomingBytes = 0): void {
   if (!fs.existsSync(stagingRoot)) return;
   const cutoff = Date.now() - BUNDLE_STAGING_TTL_MS;
+  const live: Array<{ filePath: string; mtimeMs: number; size: number }> = [];
   for (const entry of fs.readdirSync(stagingRoot, { withFileTypes: true })) {
     if (!entry.isFile() || !/^bundle-.*\.zip$/i.test(entry.name)) continue;
     const filePath = path.join(stagingRoot, entry.name);
-    const stat = fs.statSync(filePath, { throwIfNoEntry: false });
-    if (stat && stat.mtimeMs < cutoff) {
+    const stat = fs.lstatSync(filePath, { throwIfNoEntry: false });
+    if (!stat || stat.isSymbolicLink() || stat.mtimeMs < cutoff) {
       fs.rmSync(filePath, { force: true });
+      continue;
     }
+    live.push({ filePath, mtimeMs: stat.mtimeMs, size: stat.size });
+  }
+  live.sort((a, b) => a.mtimeMs - b.mtimeMs);
+  let totalBytes = live.reduce((sum, item) => sum + item.size, 0);
+  const maxExistingFiles = incomingBytes > 0 ? Math.max(0, MAX_STAGED_BUNDLE_FILES - 1) : MAX_STAGED_BUNDLE_FILES;
+  while (
+    live.length > 0 &&
+    (live.length > maxExistingFiles || totalBytes + incomingBytes > MAX_STAGED_BUNDLE_TOTAL_BYTES)
+  ) {
+    const oldest = live.shift()!;
+    fs.rmSync(oldest.filePath, { force: true });
+    totalBytes -= oldest.size;
   }
 }
 
@@ -476,7 +515,7 @@ async function stageInspectedBundle(
     return null;
   }
   vault.ensureLayout();
-  cleanupExpiredStagedBundles(stagingRoot);
+  cleanupExpiredStagedBundles(stagingRoot, zipBuffer.length);
   fs.mkdirSync(stagingRoot, { recursive: true });
   const bundleId = crypto.randomUUID();
   const stagedPath = resolveSafePath(stagingRoot, `bundle-${bundleId}.zip`);
@@ -1064,8 +1103,14 @@ export function createPanelServer(opts: PanelServerOptions): PanelServerHandle {
       if (!asset) {
         throw new HttpError(404, `Asset "${relPath}" not found in "${packId}"`);
       }
-      if (!fs.existsSync(asset.absPath)) {
-        throw new HttpError(404, `Asset file missing on disk: "${asset.absPath}"`);
+      try {
+        verifyAssetFileSafe(vault, asset);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (/missing on disk/i.test(msg)) {
+          throw new HttpError(404, msg);
+        }
+        throw new HttpError(403, msg);
       }
 
       const preview = readAssetPreview(asset.absPath, asset.category);
@@ -1142,6 +1187,7 @@ export function createPanelServer(opts: PanelServerOptions): PanelServerHandle {
   ];
 
   const allowRemoteHost = process.env.EMB_ALLOW_REMOTE_PANEL === "1";
+  const remoteAuthToken = allowRemoteHost ? (process.env.EMB_PANEL_TOKEN ?? "").trim() : "";
 
   const server = http.createServer(async (req, res) => {
     try {
@@ -1164,6 +1210,22 @@ export function createPanelServer(opts: PanelServerOptions): PanelServerHandle {
           process.emit("SIGTERM" as NodeJS.Signals);
         });
         return;
+      }
+
+      if (allowRemoteHost && url.pathname.startsWith("/api/")) {
+        if (!remoteAuthToken) {
+          throw new HttpError(403, "Remote panel access requires EMB_PANEL_TOKEN");
+        }
+        const authHeader = String(req.headers.authorization ?? "");
+        const provided = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+        const expectedBuf = Buffer.from(remoteAuthToken, "utf8");
+        const providedBuf = Buffer.from(provided, "utf8");
+        if (
+          expectedBuf.length !== providedBuf.length ||
+          !crypto.timingSafeEqual(expectedBuf, providedBuf)
+        ) {
+          throw new HttpError(401, "Missing or invalid Bearer token");
+        }
       }
 
       if (method === "GET" && !url.pathname.startsWith("/api/")) {
@@ -1219,6 +1281,14 @@ export function createPanelServer(opts: PanelServerOptions): PanelServerHandle {
       ) {
         await serve();
       } else {
+        if (method !== "GET" && method !== "HEAD") {
+          const isBundleInspect = url.pathname === "/api/bundle/inspect";
+          if (!isBundleInspect) {
+            assertJsonContentType(req);
+          }
+          const maxBytes = isBundleInspect ? MAX_UPLOAD_BODY_LIMIT : DEFAULT_JSON_BODY_LIMIT;
+          preReadBodies.set(req, await readBodyWithLimit(req, maxBytes));
+        }
         await jobs.serialize(serve);
       }
     } catch (err) {
@@ -1255,10 +1325,18 @@ export async function startPanelServer(
   opts: StartPanelServerOptions = {},
 ): Promise<StartedPanelServer> {
   const host = opts.host ?? "127.0.0.1";
-  if (!isLoopbackBindHost(host) && process.env.EMB_ALLOW_REMOTE_PANEL !== "1") {
-    throw new Error(
-      `Refusing to bind unauthenticated panel server to non-loopback host "${host}". Set EMB_ALLOW_REMOTE_PANEL=1 to override.`,
-    );
+  if (!isLoopbackBindHost(host)) {
+    if (process.env.EMB_ALLOW_REMOTE_PANEL !== "1") {
+      throw new Error(
+        `Refusing to bind unauthenticated panel server to non-loopback host "${host}". Set EMB_ALLOW_REMOTE_PANEL=1 and EMB_PANEL_TOKEN to override.`,
+      );
+    }
+    const remoteToken = (process.env.EMB_PANEL_TOKEN ?? "").trim();
+    if (remoteToken.length < 16) {
+      throw new Error(
+        `Refusing to bind remote panel server to "${host}" without a strong EMB_PANEL_TOKEN (>= 16 chars).`,
+      );
+    }
   }
   const port = opts.port ?? 4173;
   const vault =
