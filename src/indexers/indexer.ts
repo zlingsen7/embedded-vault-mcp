@@ -78,6 +78,7 @@ const MAX_C_PARSE_BYTES = 8 * 1024 * 1024;
 const MAX_SVD_PARSE_BYTES = 32 * 1024 * 1024;
 const MAX_NOTE_PARSE_BYTES = 4 * 1024 * 1024;
 const MAX_HASH_BUFFER_BYTES = 16 * 1024 * 1024;
+const INDEX_WRITE_BATCH_SIZE = 200;
 
 export function sha256File(absPath: string): string {
   const hash = crypto.createHash("sha256");
@@ -318,22 +319,142 @@ export class VaultIndexer {
     let examplesIndexed = 0;
     let noteSectionsIndexed = 0;
 
-    this.db.runInTransaction(() => {
-      const existingAssets = this.db.listAssets({ packIds: [packId] });
-      const existingByPath = new Map<string, AssetRecord>();
-      for (const existingAsset of existingAssets) {
-        existingByPath.set(existingAsset.relPath, existingAsset);
-      }
+    const existingAssets = this.db.listAssets({ packIds: [packId] });
+    const existingByPath = new Map<string, AssetRecord>();
+    for (const existingAsset of existingAssets) {
+      existingByPath.set(existingAsset.relPath, existingAsset);
+    }
 
-      const existingExampleCount = this.db.countExamplesForPack(packId);
-      const incrementalCode = !opts?.force && existingAssets.some(a => a.category === "sdk" || a.category === "example");
-      const needsCodeFtsBackfill = incrementalCode && !this.db.hasAnyCodeFts([packId]);
-      const missingRefs = incrementalCode ? this.db.missingRefFiles(packId) : undefined;
+    const existingExampleCount = this.db.countExamplesForPack(packId);
+    const incrementalCode = !opts?.force && existingAssets.some(a => a.category === "sdk" || a.category === "example");
+    const needsCodeFtsBackfill = incrementalCode && !this.db.hasAnyCodeFts([packId]);
+    const missingRefs = incrementalCode ? this.db.missingRefFiles(packId) : undefined;
 
-      let hasExampleCandidates = false;
-      let exampleCategoryTouched =
-        Boolean(opts?.force) ||
-        (projectConfig !== undefined && projectConfig.localAssets.examples.length > 0);
+    let hasExampleCandidates = false;
+    let exampleCategoryTouched = Boolean(opts?.force);
+
+    type PreparedAction =
+      | {
+          kind: "touch_only";
+          existing: AssetRecord;
+          mtimeMs: number;
+          codeFtsText: string | null;
+          category: AssetCategory;
+        }
+      | {
+          kind: "upsert";
+          candidate: CandidateAsset;
+          existing: AssetRecord | undefined;
+          sizeBytes: number;
+          mtimeMs: number;
+          contentHash: string;
+          pdfSubtype: PdfSubtype | null;
+          parseError: string | null;
+          codeFtsText: string | null;
+          clearCodeFts: boolean;
+          symbols: ReturnType<typeof parseCSymbols> | null;
+          refs: CodeRef[] | null;
+          registers: ReturnType<typeof parseSvdRegisters> | null;
+          clearRegisters: boolean;
+          noteSections: ReturnType<typeof parseNoteSections> | null;
+          clearNotes: boolean;
+        };
+
+    const flushBatch = (actions: PreparedAction[]): void => {
+      if (actions.length === 0) return;
+      this.db.runInTransaction(() => {
+        for (const action of actions) {
+          if (action.kind === "touch_only") {
+            if (action.existing.mtimeMs !== action.mtimeMs) {
+              this.db.upsertAsset({ ...action.existing, mtimeMs: action.mtimeMs });
+            }
+            if (action.codeFtsText !== null) {
+              this.db.replaceCodeContentForAsset(
+                action.existing.id,
+                packId,
+                action.category,
+                action.codeFtsText,
+              );
+            }
+            continue;
+          }
+
+          const { candidate, existing } = action;
+          const isCodeCategory = candidate.category === "sdk" || candidate.category === "example";
+          if (existing && existing.category !== candidate.category) {
+            this.db.deleteAssetById(existing.id);
+          }
+
+          const asset = this.db.upsertAsset({
+            packId,
+            category: candidate.category,
+            relPath: candidate.relPath,
+            absPath: candidate.absPath,
+            sizeBytes: action.sizeBytes,
+            mtimeMs: action.mtimeMs,
+            contentHash: action.contentHash,
+            pdfSubtype: action.pdfSubtype,
+            summary: action.pdfSubtype ? `PDF (${action.pdfSubtype}): ${path.basename(candidate.absPath)}` : null,
+            origin: candidate.origin,
+          });
+
+          const isNewAsset = !existing;
+          if (action.parseError !== null) {
+            if (isCodeCategory) {
+              this.db.deleteCodeContentForAsset(asset.id);
+              this.db.replaceSymbolsForAsset(asset.id, packId, []);
+              this.db.replaceCodeRefs(asset.id, packId, []);
+            } else if (candidate.category === "svd") {
+              this.db.replaceRegistersForAsset(asset.id, packId, []);
+            } else if (candidate.category === "note") {
+              this.db.replaceNoteSectionsForAsset(asset.id, packId, []);
+            }
+            this.db.upsertAsset({
+              ...asset,
+              mtimeMs: -1,
+              contentHash: "",
+            });
+            continue;
+          }
+
+          if (isCodeCategory) {
+            if (action.codeFtsText !== null) {
+              this.db.replaceCodeContentForAsset(asset.id, packId, candidate.category, action.codeFtsText);
+            } else if (action.clearCodeFts && existing) {
+              this.db.deleteCodeContentForAsset(asset.id);
+            }
+            if (action.symbols !== null) {
+              symbolsIndexed += this.db.replaceSymbolsForAsset(asset.id, packId, action.symbols, isNewAsset);
+            } else if (existing) {
+              this.db.replaceSymbolsForAsset(asset.id, packId, []);
+            }
+            this.db.replaceCodeRefs(asset.id, packId, action.refs ?? [], isNewAsset);
+          } else if (candidate.category === "svd") {
+            if (action.registers !== null) {
+              registersIndexed += this.db.replaceRegistersForAsset(asset.id, packId, action.registers, isNewAsset);
+            } else if (action.clearRegisters && existing) {
+              this.db.replaceRegistersForAsset(asset.id, packId, []);
+            }
+          } else if (candidate.category === "note") {
+            if (action.noteSections !== null) {
+              noteSectionsIndexed += this.db.replaceNoteSectionsForAsset(asset.id, packId, action.noteSections);
+            } else if (action.clearNotes && existing) {
+              this.db.replaceNoteSectionsForAsset(asset.id, packId, []);
+            }
+          }
+          indexedAssets += 1;
+        }
+      });
+    };
+
+    const runIndexBody = (): void => {
+      const pendingBatch: PreparedAction[] = [];
+      const flushIfNeeded = (): void => {
+        if (pendingBatch.length >= INDEX_WRITE_BATCH_SIZE) {
+          flushBatch(pendingBatch);
+          pendingBatch.length = 0;
+        }
+      };
 
       for (const candidate of dedupedCandidates.values()) {
         if (candidate.category === "example") {
@@ -371,54 +492,50 @@ export class VaultIndexer {
         }
 
         if (reusable && existing.contentHash === contentHash) {
-          // Keep PDF freshness checks and the next incremental scan in sync after a touch.
-          if (existing.mtimeMs !== mtimeMs) this.db.upsertAsset({ ...existing, mtimeMs });
+          let codeFtsText: string | null = null;
           if (needsCodeFtsBackfill && isCodeCategory && sizeBytes <= MAX_CODE_FTS_FILE_BYTES) {
             const codeBuf = buf ?? fs.readFileSync(candidate.absPath);
             if (!codeBuf.subarray(0, 4096).includes(0)) {
-              this.db.replaceCodeContentForAsset(
-                existing.id,
-                packId,
-                candidate.category,
-                codeBuf.toString("utf8"),
-              );
+              codeFtsText = codeBuf.toString("utf8");
             }
+          }
+          if (existing.mtimeMs !== mtimeMs || codeFtsText !== null) {
+            pendingBatch.push({
+              kind: "touch_only",
+              existing,
+              mtimeMs,
+              codeFtsText,
+              category: candidate.category,
+            });
+            flushIfNeeded();
           }
           skippedAssets += 1;
           continue;
         }
 
-        if (existing && existing.category !== candidate.category) {
-          if (existing.category === "example") {
-            exampleCategoryTouched = true;
-          }
-          this.db.deleteAssetById(existing.id);
+        if (existing && existing.category !== candidate.category && existing.category === "example") {
+          exampleCategoryTouched = true;
         }
 
         const ext = path.extname(candidate.absPath).toLowerCase();
-
         const pdfSubtype = candidate.category === "pdf"
           ? pdfOverride ?? classifyPdfSubtype(candidate.relPath)
           : null;
         if (candidate.category === "example") exampleCategoryTouched = true;
 
-        const asset = this.db.upsertAsset({
-          packId,
-          category: candidate.category,
-          relPath: candidate.relPath,
-          absPath: candidate.absPath,
-          sizeBytes,
-          mtimeMs,
-          contentHash,
-          pdfSubtype,
-          summary: pdfSubtype ? `PDF (${pdfSubtype}): ${path.basename(candidate.absPath)}` : null,
-          origin: candidate.origin,
-        });
+        let parseError: string | null = null;
+        let codeFtsText: string | null = null;
+        let clearCodeFts = false;
+        let symbols: ReturnType<typeof parseCSymbols> | null = null;
+        let refs: CodeRef[] | null = null;
+        let registers: ReturnType<typeof parseSvdRegisters> | null = null;
+        let clearRegisters = false;
+        let noteSections: ReturnType<typeof parseNoteSections> | null = null;
+        let clearNotes = false;
 
-        const isNewAsset = !existing;
         try {
           if (isCodeCategory) {
-            const refs: CodeRef[] = [];
+            refs = [];
             const isCExt = C_PARSE_EXTENSIONS.has(ext);
             const shouldParseC = isCExt && sizeBytes <= MAX_C_PARSE_BYTES;
             if (isCExt && sizeBytes > MAX_C_PARSE_BYTES) {
@@ -434,35 +551,27 @@ export class VaultIndexer {
               const text = isBinary ? "" : fileBuf.toString("utf8");
 
               if (shouldIndexCodeFts) {
-                this.db.replaceCodeContentForAsset(asset.id, packId, candidate.category, text);
-              } else if (existing) {
-                this.db.deleteCodeContentForAsset(asset.id);
+                codeFtsText = text;
+              } else {
+                clearCodeFts = true;
               }
 
               if (shouldParseC && !isBinary) {
-                const symbols = parseCSymbols(text, candidate.relPath, refs);
-                symbolsIndexed += this.db.replaceSymbolsForAsset(asset.id, packId, symbols, isNewAsset);
-              } else if (existing) {
-                this.db.replaceSymbolsForAsset(asset.id, packId, []);
+                symbols = parseCSymbols(text, candidate.relPath, refs);
               }
-            } else if (existing) {
-              this.db.deleteCodeContentForAsset(asset.id);
-              this.db.replaceSymbolsForAsset(asset.id, packId, []);
+            } else {
+              clearCodeFts = true;
             }
-            this.db.replaceCodeRefs(asset.id, packId, refs, isNewAsset);
           } else if (candidate.category === "svd") {
             if (SVD_EXTENSIONS.has(ext)) {
               if (sizeBytes > MAX_SVD_PARSE_BYTES) {
                 warnings.push(
                   `Skipped oversized SVD file "${candidate.relPath}" (${sizeBytes} bytes exceeds ${MAX_SVD_PARSE_BYTES} byte limit)`,
                 );
-                if (existing) {
-                  this.db.replaceRegistersForAsset(asset.id, packId, []);
-                }
+                clearRegisters = true;
               } else {
                 const text = (buf ?? fs.readFileSync(candidate.absPath)).toString("utf8");
-                const registers = parseSvdRegisters(text);
-                registersIndexed += this.db.replaceRegistersForAsset(asset.id, packId, registers, isNewAsset);
+                registers = parseSvdRegisters(text);
               }
             }
           } else if (candidate.category === "note") {
@@ -470,17 +579,10 @@ export class VaultIndexer {
               warnings.push(
                 `Skipped oversized note file "${candidate.relPath}" (${sizeBytes} bytes exceeds ${MAX_NOTE_PARSE_BYTES} byte limit)`,
               );
-              if (existing) {
-                this.db.replaceNoteSectionsForAsset(asset.id, packId, []);
-              }
+              clearNotes = true;
             } else {
               const text = (buf ?? fs.readFileSync(candidate.absPath)).toString("utf8");
-              const sections = parseNoteSections(text, candidate.relPath);
-              noteSectionsIndexed += this.db.replaceNoteSectionsForAsset(
-                asset.id,
-                packId,
-                sections,
-              );
+              noteSections = parseNoteSections(text, candidate.relPath);
             }
           }
         } catch (err) {
@@ -488,34 +590,42 @@ export class VaultIndexer {
           if (opts?.importedPaths?.has(candidate.relPath)) {
             throw new Error(`Failed to index "${candidate.relPath}": ${msg}`, { cause: err });
           }
-          if (isCodeCategory) {
-            this.db.deleteCodeContentForAsset(asset.id);
-            this.db.replaceSymbolsForAsset(asset.id, packId, []);
-            this.db.replaceCodeRefs(asset.id, packId, []);
-          } else if (candidate.category === "svd") {
-            this.db.replaceRegistersForAsset(asset.id, packId, []);
-          } else if (candidate.category === "note") {
-            this.db.replaceNoteSectionsForAsset(asset.id, packId, []);
-          }
-          this.db.upsertAsset({
-            ...asset,
-            mtimeMs: -1,
-            contentHash: "",
-          });
+          parseError = msg;
           warnings.push(`Failed to index "${candidate.relPath}": ${msg}`);
-          continue;
         }
 
-        indexedAssets += 1;
+        pendingBatch.push({
+          kind: "upsert",
+          candidate,
+          existing,
+          sizeBytes,
+          mtimeMs,
+          contentHash,
+          pdfSubtype,
+          parseError,
+          codeFtsText,
+          clearCodeFts,
+          symbols,
+          refs,
+          registers,
+          clearRegisters,
+          noteSections,
+          clearNotes,
+        });
+        flushIfNeeded();
       }
 
+      if (pendingBatch.length > 0) {
+        flushBatch(pendingBatch);
+        pendingBatch.length = 0;
+      }
+
+      const removedIds: number[] = [];
       for (const existing of existingAssets) {
         if (!dedupedCandidates.has(existing.relPath)) {
-          if (this.db.deleteAssetById(existing.id)) {
-            removedAssets += 1;
-            if (existing.category === "example") {
-              exampleCategoryTouched = true;
-            }
+          removedIds.push(existing.id);
+          if (existing.category === "example") {
+            exampleCategoryTouched = true;
           }
         }
       }
@@ -529,6 +639,8 @@ export class VaultIndexer {
         }
       }
 
+      let scannedExamplesByDir: Map<string, ReturnType<typeof scanExamples>[number]> | null = null;
+      let exampleDirs: Map<string, string> | null = null;
       examplesIndexed = existingExampleCount;
       if (exampleCategoryTouched) {
         const exampleRoots: string[] = [this.vault.categoryDir(validKind, validSlug, "example")];
@@ -541,27 +653,47 @@ export class VaultIndexer {
           }
         }
 
-        const scannedExamplesByDir = new Map<string, ReturnType<typeof scanExamples>[number]>();
-        const exampleDirs = new Map<string, string>();
+        scannedExamplesByDir = new Map<string, ReturnType<typeof scanExamples>[number]>();
+        exampleDirs = new Map<string, string>();
         for (const [rootIdx, exRoot] of exampleRoots.entries()) {
           const scopedDir = (dir: string) => rootIdx === 0 ? dir : `local/${rootIdx - 1}/${dir}`;
-          for (const ex of scanExamples(exRoot, packId, (abs, dir) => exampleDirs.set(abs, scopedDir(dir)))) {
+          for (const ex of scanExamples(exRoot, packId, (abs, dir) => exampleDirs!.set(abs, scopedDir(dir)))) {
             const relDir = scopedDir(ex.relDir);
             if (!scannedExamplesByDir.has(relDir)) {
               scannedExamplesByDir.set(relDir, { ...ex, relDir });
             }
           }
         }
-
-        this.db.deleteExamplesForPack(packId);
-        for (const ex of scannedExamplesByDir.values()) {
-          this.db.upsertExample(ex);
-        }
-        examplesIndexed = scannedExamplesByDir.size;
-        this.db.syncExampleRefs(packId, exampleDirs);
       }
-      this.db.syncConfirmed(packId, readConfirmed(packRoot));
-    });
+
+      const confirmed = readConfirmed(packRoot);
+      this.db.runInTransaction(() => {
+        for (const id of removedIds) {
+          if (this.db.deleteAssetById(id)) {
+            removedAssets += 1;
+          }
+        }
+        if (scannedExamplesByDir && exampleDirs) {
+          this.db.deleteExamplesForPack(packId);
+          for (const ex of scannedExamplesByDir.values()) {
+            this.db.upsertExample(ex);
+          }
+          examplesIndexed = scannedExamplesByDir.size;
+          this.db.syncExampleRefs(packId, exampleDirs);
+        }
+        this.db.syncConfirmed(packId, confirmed);
+      });
+    };
+
+    if (opts?.importedPaths && opts.importedPaths.size > 0) {
+      this.db.runInTransaction(runIndexBody);
+    } else {
+      runIndexBody();
+    }
+
+    if (indexedAssets > 0 || removedAssets > 0) {
+      this.db.optimize();
+    }
 
     return {
       packId,

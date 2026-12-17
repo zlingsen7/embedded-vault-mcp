@@ -341,10 +341,13 @@ export function copyAssetIntoPack(
       continue;
     }
 
-    const srcHash = sha256File(item.srcAbs);
+    let srcHash: string | null = null;
+    const getSrcHash = (): string => (srcHash ??= sha256File(item.srcAbs));
     if (targetState === "file") {
-      const dstHash = sha256File(destAbs);
-      if (dstHash === srcHash) {
+      const srcStat = fs.statSync(item.srcAbs);
+      const dstStat = fs.statSync(destAbs);
+      const sameContent = srcStat.size === dstStat.size && sha256File(destAbs) === getSrcHash();
+      if (sameContent) {
         skipped += 1;
       } else if (replace) {
         copyFileAtomicReplace(item.srcAbs, destAbs);
@@ -370,7 +373,7 @@ export function copyAssetIntoPack(
     if (hasNewMetadata && opts.entry.metadata) {
       confirmedEntries.push({
         relPath,
-        sha256: srcHash,
+        sha256: getSrcHash(),
         values: opts.entry.metadata,
       });
     }

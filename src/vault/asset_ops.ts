@@ -121,8 +121,13 @@ export function reclassifyVaultAsset(
           }
 
           const indexResult = indexer.indexPack(dstParsed.kind, dstParsed.slug, {
-            force: Boolean(pdfSubtype),
-            ...(pdfSubtype ? { pdfSubtypeOverrides: { [newRelPath]: pdfSubtype } } : {}),
+            force: false,
+            ...(pdfSubtype
+              ? {
+                  importedPaths: new Set([newRelPath]),
+                  pdfSubtypeOverrides: { [newRelPath]: pdfSubtype },
+                }
+              : {}),
           });
 
           if (srcPackId !== dstPackId) {
