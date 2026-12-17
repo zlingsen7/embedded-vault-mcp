@@ -69,6 +69,11 @@ export function resolveCallScope(
     return vault.resolveScope({ packId, project, workspaceDir });
   }
   const baseScope = vault.resolveScope(defaultScope);
+  if (defaultScope.workspaceDir && baseScope.mode !== "workspace") {
+    throw new Error(
+      `Workspace scope error: "${defaultScope.workspaceDir}" does not contain a valid .embedded-mcp.yaml.`,
+    );
+  }
 
   if (!packId && !project && !workspaceDir) {
     return baseScope;
@@ -212,24 +217,67 @@ export function verifyAssetFileSafe(
     if (relCheck === ".." || relCheck.startsWith(`..${path.sep}`) || path.isAbsolute(relCheck)) {
       throw new Error(`Path traversal rejected for "${asset.packId}:${asset.relPath}"`);
     }
-  } else if (opts.requirePdf) {
-    if (asset.origin !== "local" || parsedPack.kind !== "project") {
-      throw new Error(`Invalid PDF origin for "${asset.packId}:${asset.relPath}"`);
+  } else if (asset.origin === "local") {
+    if (parsedPack.kind !== "project") {
+      throw new Error(`Invalid local asset origin for "${asset.packId}:${asset.relPath}"`);
     }
-    const bindings = vault.readManifest().projects[parsedPack.slug]?.localAssets.pdfs ?? [];
-    if (
-      !bindings.some((root) => {
-        const rel = path.relative(root, file);
-        return (
-          !path.isAbsolute(rel) &&
-          rel !== ".." &&
-          !rel.startsWith(".." + path.sep) &&
-          resolveSafePath(root, rel) === file
-        );
-      })
-    ) {
+    const manifest = vault.readManifest();
+    const project = Object.hasOwn(manifest.projects, parsedPack.slug)
+      ? manifest.projects[parsedPack.slug]
+      : undefined;
+    const bindings = project
+      ? asset.category === "sdk"
+        ? project.localAssets.sdk
+        : asset.category === "svd"
+          ? project.localAssets.svd
+          : asset.category === "example"
+            ? project.localAssets.examples
+            : asset.category === "note"
+              ? project.localAssets.notes
+              : project.localAssets.pdfs
+      : [];
+    const realFile = fs.realpathSync.native(file);
+    const resolvedFile = path.resolve(file);
+    const resolvedWs = project?.workspacePath ? path.resolve(project.workspacePath) : null;
+    const isAllowed = bindings.some((rawRoot) => {
+      const resolvedRoot = path.resolve(rawRoot);
+      const rel = path.relative(resolvedRoot, resolvedFile);
+      if (path.isAbsolute(rel) || rel === ".." || rel.startsWith(`..${path.sep}`)) {
+        return false;
+      }
+      try {
+        const rootLstat = fs.lstatSync(resolvedRoot);
+        if (rootLstat.isSymbolicLink()) {
+          return false;
+        }
+        if (resolvedWs) {
+          const wsRel = path.relative(resolvedWs, resolvedRoot);
+          if (
+            wsRel !== "" &&
+            !path.isAbsolute(wsRel) &&
+            wsRel !== ".." &&
+            !wsRel.startsWith(`..${path.sep}`)
+          ) {
+            resolveSafePath(resolvedWs, wsRel);
+          }
+        }
+        if (rel === "") {
+          return fs.realpathSync.native(resolvedRoot) === realFile;
+        }
+        if (resolveSafePath(resolvedRoot, rel) !== resolvedFile) {
+          return false;
+        }
+        const realRel = path.relative(fs.realpathSync.native(resolvedRoot), realFile);
+        return realRel !== ".." && !realRel.startsWith(`..${path.sep}`) && !path.isAbsolute(realRel);
+      } catch {
+        return false;
+      }
+    });
+    if (!isAllowed) {
       throw new Error(`Path traversal rejected for "${asset.packId}:${asset.relPath}"`);
     }
+  } else {
+    throw new Error(`Invalid asset origin for "${asset.packId}:${asset.relPath}"`);
   }
 
   if (opts.verifyDigest) {

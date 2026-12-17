@@ -212,6 +212,8 @@ describe("VaultManager layout, workspace sync, and scope isolation", () => {
         "component:mpu6050",
       ]);
       expect(wsScope.localAssets.sdk).toEqual([path.resolve(wsA, "drivers")]);
+      expect(freshManager.readManifest().projects["drone-fc"]).toBeUndefined();
+      freshManager.syncWorkspaceConfig({ direction: "read", workspaceDir: wsA });
       expect(freshManager.readManifest().projects["drone-fc"]).toBeDefined();
     } finally {
       if (prevEnv === undefined) {

@@ -909,6 +909,13 @@ export class QueryService {
       targetPeripheral,
       initialSkippedLarge: candidates?.skipped ?? 0,
       countAssetRecordSizeSkips: !candidates,
+      verifyAsset: (asset) => {
+        try {
+          return verifyAssetFileSafe(this.vault, asset);
+        } catch {
+          return null;
+        }
+      },
     });
 
     if (matches.length === 0) {

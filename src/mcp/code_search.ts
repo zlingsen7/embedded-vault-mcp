@@ -4,6 +4,9 @@ import { detectPeripheral } from "../ingest/classifier.js";
 
 export const MAX_CODE_SEARCH_FILE_BYTES = 2 * 1024 * 1024;
 export const MAX_CODE_REGEX_LENGTH = 500;
+const MAX_CODE_REGEX_QUANTIFIERS = 12;
+const MAX_CODE_SEARCH_LINE_CHARS = 16_384;
+const MAX_CODE_SEARCH_MS = 5_000;
 
 const WORD_CHAR_RE = /^[A-Za-z0-9_]$/;
 const QUANTIFIER_BRACE_RE = /^\{(\d+)(?:,(\d*))?\}/;
@@ -88,11 +91,25 @@ function readRepeatingQuantifier(pattern: string, idx: number): number {
 }
 
 export function hasNestedQuantifier(pattern: string): boolean {
-  const stack: boolean[] = [false];
+  interface GroupFrame {
+    hadQuant: boolean;
+    hadOptional: boolean;
+    hadAlt: boolean;
+    hadLookaround: boolean;
+  }
+  const stack: GroupFrame[] = [{ hadQuant: false, hadOptional: false, hadAlt: false, hadLookaround: false }];
   let inCharClass = false;
+  let totalRepeating = 0;
+
   for (let i = 0; i < pattern.length; ) {
     const ch = pattern[i]!;
     if (ch === "\\") {
+      if (!inCharClass) {
+        const esc = pattern[i + 1];
+        if ((esc && esc >= "1" && esc <= "9") || (esc === "k" && pattern[i + 2] === "<")) {
+          return true;
+        }
+      }
       i = skipRegexEscape(pattern, i);
       continue;
     }
@@ -107,28 +124,85 @@ export function hasNestedQuantifier(pattern: string): boolean {
       continue;
     }
     if (ch === "(") {
-      stack.push(false);
+      let hadLookaround = false;
+      let next = i + 1;
+      if (pattern[next] === "?") {
+        const marker = pattern[next + 1];
+        if (marker === ":") {
+          next += 2;
+        } else if (marker === "=" || marker === "!") {
+          hadLookaround = true;
+          next += 2;
+        } else if (marker === "<") {
+          const afterLt = pattern[next + 2];
+          if (afterLt === "=" || afterLt === "!") {
+            hadLookaround = true;
+            next += 3;
+          } else {
+            const closeAngle = pattern.indexOf(">", next + 2);
+            next = closeAngle !== -1 ? closeAngle + 1 : next + 2;
+          }
+        }
+      }
+      stack.push({ hadQuant: false, hadOptional: false, hadAlt: false, hadLookaround });
+      i = next;
+      continue;
+    }
+    if (ch === "|") {
+      stack[stack.length - 1]!.hadAlt = true;
       i += 1;
       continue;
     }
     if (ch === ")") {
-      const innerHadQuant = stack.length > 1 ? stack.pop()! : false;
+      const inner =
+        stack.length > 1
+          ? stack.pop()!
+          : { hadQuant: false, hadOptional: false, hadAlt: false, hadLookaround: false };
+      const parent = stack[stack.length - 1]!;
       i += 1;
       const q = readRepeatingQuantifier(pattern, i);
       if (q > 0) {
-        if (innerHadQuant) return true;
-        stack[stack.length - 1] = true;
+        totalRepeating += 1;
+        if (totalRepeating > MAX_CODE_REGEX_QUANTIFIERS) return true;
+        if (inner.hadQuant || inner.hadOptional || inner.hadAlt || inner.hadLookaround) {
+          return true;
+        }
+        parent.hadQuant = true;
         i += q;
-      } else if (innerHadQuant) {
-        stack[stack.length - 1] = true;
+      } else {
+        if (inner.hadQuant) parent.hadQuant = true;
+        if (inner.hadOptional) parent.hadOptional = true;
+        if (inner.hadAlt) parent.hadAlt = true;
+        if (inner.hadLookaround) parent.hadLookaround = true;
       }
       continue;
     }
     const q = readRepeatingQuantifier(pattern, i);
     if (q > 0) {
-      stack[stack.length - 1] = true;
+      totalRepeating += 1;
+      if (totalRepeating > MAX_CODE_REGEX_QUANTIFIERS) return true;
+      stack[stack.length - 1]!.hadQuant = true;
       i += q;
       continue;
+    }
+    if (ch === "?") {
+      stack[stack.length - 1]!.hadOptional = true;
+      i += pattern[i + 1] === "?" ? 2 : 1;
+      continue;
+    }
+    if (ch === "{") {
+      const match = pattern.slice(i).match(QUANTIFIER_BRACE_RE);
+      if (match && match[1] !== undefined) {
+        const min = Number.parseInt(match[1], 10);
+        const hasComma = match[0].includes(",");
+        const max = match[2] ? Number.parseInt(match[2], 10) : Number.POSITIVE_INFINITY;
+        if (min === 0 && hasComma && max === 1) {
+          stack[stack.length - 1]!.hadOptional = true;
+          const len = match[0].length;
+          i += pattern[i + len] === "?" ? len + 1 : len;
+          continue;
+        }
+      }
     }
     i += 1;
   }
@@ -143,7 +217,7 @@ export function compileSearchRegex(pattern: string): {
     throw new Error(`Search pattern exceeds maximum length of ${MAX_CODE_REGEX_LENGTH} characters.`);
   }
   if (hasNestedQuantifier(pattern)) {
-    throw new Error("Search pattern rejected: nested quantifiers are not allowed.");
+    throw new Error("Search pattern rejected: unsafe backtracking regex constructs are not allowed.");
   }
 
   let regex: RegExp | null = null;
@@ -153,8 +227,13 @@ export function compileSearchRegex(pattern: string): {
     regex = null;
   }
   const literalLower = pattern.toLowerCase();
-  const lineMatches = (line: string): boolean =>
-    regex ? regex.test(line) : line.toLowerCase().includes(literalLower);
+  const lineMatches = (line: string): boolean => {
+    if (!regex) {
+      return line.toLowerCase().includes(literalLower);
+    }
+    const bounded = line.length > MAX_CODE_SEARCH_LINE_CHARS ? line.slice(0, MAX_CODE_SEARCH_LINE_CHARS) : line;
+    return regex.test(bounded);
+  };
   return { regex, lineMatches };
 }
 
@@ -334,20 +413,32 @@ export function scanCodeAssets(
     targetPeripheral?: string;
     initialSkippedLarge: number;
     countAssetRecordSizeSkips: boolean;
+    verifyAsset?: (asset: AssetRecord) => fs.Stats | null;
   },
 ): CodeScanResult {
   const matches: CodeMatch[] = [];
   let hasMore = false;
   let skippedLarge = opts.initialSkippedLarge;
+  const deadlineMs = performance.now() + MAX_CODE_SEARCH_MS;
 
   for (const asset of assets) {
+    if (performance.now() > deadlineMs) {
+      hasMore = true;
+      break;
+    }
     if (asset.sizeBytes > MAX_CODE_SEARCH_FILE_BYTES) {
       if (opts.countAssetRecordSizeSkips) {
         skippedLarge += 1;
       }
       continue;
     }
-    const stat = fs.statSync(asset.absPath, { throwIfNoEntry: false });
+    let stat: fs.Stats | null | undefined;
+    if (opts.verifyAsset) {
+      stat = opts.verifyAsset(asset);
+    } else {
+      const lstat = fs.lstatSync(asset.absPath, { throwIfNoEntry: false });
+      stat = lstat && !lstat.isSymbolicLink() && lstat.isFile() ? lstat : null;
+    }
     if (!stat?.isFile()) continue;
     if (stat.size > MAX_CODE_SEARCH_FILE_BYTES) {
       skippedLarge += 1;
@@ -369,6 +460,10 @@ export function scanCodeAssets(
 
     const lines = content.replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
     for (let idx = 0; idx < lines.length; idx += 1) {
+      if ((idx & 1023) === 0 && idx > 0 && performance.now() > deadlineMs) {
+        hasMore = true;
+        break;
+      }
       const line = lines[idx] ?? "";
       if (!opts.lineMatches(line)) {
         continue;

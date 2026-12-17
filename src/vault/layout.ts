@@ -74,6 +74,22 @@ export function resolveSafePath(baseDir: string, relPath: string): string {
   return resolvedTarget;
 }
 
+function isSameWorkspaceDir(a: string, b: string): boolean {
+  const resolveCanonical = (dir: string): string => {
+    const resolved = path.resolve(dir);
+    try {
+      return fs.realpathSync.native(resolved);
+    } catch {
+      return resolved;
+    }
+  };
+  const normA = resolveCanonical(a);
+  const normB = resolveCanonical(b);
+  return process.platform === "win32"
+    ? normA.toLowerCase() === normB.toLowerCase()
+    : normA === normB;
+}
+
 function dedupStrings(items: readonly string[]): string[] {
   return Array.from(new Set(items));
 }
@@ -608,10 +624,11 @@ export class VaultManager {
     return project;
   }
 
-  private importWorkspaceConfig(
+  private buildWorkspaceProjectView(
     workspaceDir: string,
+    manifest: VaultManifest,
     expectedProjectSlug?: string,
-  ): ProjectConfig | null {
+  ): { project: ProjectConfig; isNew: boolean; changed: boolean } | null {
     const resolvedWs = path.resolve(workspaceDir);
     const link = this.readWorkspaceConfig(resolvedWs);
     if (!link) {
@@ -625,8 +642,9 @@ export class VaultManager {
     }
 
     const resolvedLocalAssets = resolveWorkspaceLocalAssets(resolvedWs, link.local_assets);
-    const manifest = this.readManifest();
-    const existing = manifest.projects[link.project];
+    const existing = Object.hasOwn(manifest.projects, link.project)
+      ? manifest.projects[link.project]
+      : undefined;
     const now = new Date().toISOString();
 
     if (!existing) {
@@ -641,10 +659,13 @@ export class VaultManager {
         createdAt: now,
         updatedAt: now,
       };
-      this.ensurePackDirs("project", link.project);
-      manifest.projects[link.project] = created;
-      this.writeManifest(manifest);
-      return created;
+      return { project: created, isNew: true, changed: true };
+    }
+
+    if (existing.workspacePath && !isSameWorkspaceDir(existing.workspacePath, resolvedWs)) {
+      throw new Error(
+        `Workspace conflict: project "${link.project}" is already bound to "${existing.workspacePath}", refusing to rebind to "${resolvedWs}".`,
+      );
     }
 
     const normalizeExistingList = (entries: string[]): string[] =>
@@ -680,13 +701,26 @@ export class VaultManager {
       JSON.stringify(merged.uses) !== JSON.stringify(existing.uses) ||
       JSON.stringify(merged.localAssets) !== JSON.stringify(existing.localAssets);
 
-    if (changed) {
-      this.ensurePackDirs("project", link.project);
-      manifest.projects[link.project] = merged;
+    return { project: merged, isNew: false, changed };
+  }
+
+  private importWorkspaceConfig(
+    workspaceDir: string,
+    expectedProjectSlug?: string,
+  ): ProjectConfig | null {
+    const manifest = this.readManifest();
+    const view = this.buildWorkspaceProjectView(workspaceDir, manifest, expectedProjectSlug);
+    if (!view) {
+      return null;
+    }
+
+    if (view.isNew || view.changed) {
+      this.ensurePackDirs("project", view.project.slug);
+      manifest.projects[view.project.slug] = view.project;
       this.writeManifest(manifest);
     }
 
-    return merged;
+    return view.project;
   }
 
   resolveScope(opts?: ResolveScopeOptions): ResolvedScope {
@@ -728,15 +762,15 @@ export class VaultManager {
 
     if (opts?.workspaceDir) {
       const resolvedWs = path.resolve(opts.workspaceDir);
-      const imported = this.importWorkspaceConfig(resolvedWs);
-      if (imported) {
+      const view = this.buildWorkspaceProjectView(resolvedWs, manifest);
+      if (view) {
         return {
           mode: "workspace",
-          projectSlug: imported.slug,
+          projectSlug: view.project.slug,
           workspaceDir: resolvedWs,
-          allowedPackIds: collectProjectPackIds(imported),
-          localAssets: imported.localAssets,
-          description: `Scoped to workspace "${resolvedWs}" linked to project "${imported.slug}" via ${WORKSPACE_LINK_FILENAME}.`,
+          allowedPackIds: collectProjectPackIds(view.project),
+          localAssets: structuredClone(view.project.localAssets),
+          description: `Scoped to workspace "${resolvedWs}" linked to project "${view.project.slug}" via ${WORKSPACE_LINK_FILENAME}.`,
         };
       }
     }
